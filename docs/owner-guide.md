@@ -3,6 +3,10 @@
 Everything here runs on the Mac that has the VM, in your own account. Example values: the VM is called `demo`, the
 control port is `7777`, and clients dial `vm.example.org`.
 
+Every command block can be pasted into zsh as it is. Values you choose are shell variables set at the top of a
+block; a later block in the same terminal reuses them. Two terminals are used: one runs the access service in the
+foreground, the other is for everything else.
+
 ## What must be true while people use it
 
 - The Mac is on and awake. The control service keeps it awake while it runs (`caffeinate`), and lets it sleep again
@@ -19,18 +23,23 @@ control port is `7777`, and clients dial `vm.example.org`.
 `utm-cli` keeps memory for the Mac itself: 10 GiB on a Mac with 16 GiB or more, half of the memory on a smaller
 one. An instance gets what its image asks for, but not more than fits beside that reserve (6 GiB on a 16 GiB Mac),
 and `instance start` refuses a start that would break the rule. A Mac that swaps makes every guest slow, and a
-remote desktop first: typing lags by seconds. Change one instance with `utm-cli instance memory <name> <MiB>` or
+remote desktop first: typing lags by seconds. Change one instance with `utm-cli instance memory demo 6144` or
 `--memory` at creation, start once anyway with `--overcommit`, or set the reserve with the environment variable
 `UTM_CLI_HOST_RESERVE_MIB`.
 
 ## 1. Prepare the VM
 
 ```sh
-utm-cli instance create demo --image <image> --network isolated
+IMAGE="llama.cpp-ubuntu-26.04-v1.1.1-r4"
+MODEL="$HOME/Downloads/model.gguf"
+utm-cli instance create demo --image "$IMAGE" --network isolated
 utm-cli instance start demo
-utm-cli model add demo ~/Downloads/your-model.gguf
+utm-cli model add demo "$MODEL"
 utm-cli verify demo
 ```
+
+`IMAGE` is a name from `utm-cli image list`; for a macOS guest it is `llama.cpp-macos-27-v1.1.1-r5`, without
+`--network`.
 
 `--network isolated` (the default, Ubuntu guests) lets the guest open no connection at all: not to the Mac, not to
 your network, not to the internet. `--network outbound` lets it reach the internet; the guest's own firewall then
@@ -39,14 +48,18 @@ still refuses private addresses. A macOS guest uses UTM's shared network and its
 
 ## 2. Set up the control endpoint (once)
 
+In the first terminal:
+
 ```sh
-utm-cli access init --port 7777 --endpoint vm.example.org:7777
-utm-cli access serve                 # in a terminal; Ctrl-C stops it
+ENDPOINT="vm.example.org:7777"
+utm-cli access init --port 7777 --endpoint "$ENDPOINT"
+utm-cli access serve
 ```
 
 `init` makes a host key and writes the settings of a separate SSH server. It changes nothing else: Remote Login
 stays as it is, the firewall and the router are not touched. `serve` starts that server on the port, as your user,
-without root.
+without root. It runs in the foreground: leave this terminal open, and stop it with Ctrl-C when you are done. Run
+every later command of this guide in a second terminal.
 
 - **Internet clients.** Forward TCP port 7777 on your router to this Mac yourself. Forward nothing else: not the
   Mac's own SSH, not Screen Sharing, not the guest's ports.
@@ -56,12 +69,14 @@ without root.
   tailnet address to `--listen`. `utm-cli` does not set up or change Tailscale.
 - If the macOS firewall asks whether `sshd` may accept incoming connections, that is this server.
 
-To keep the service running whenever you are logged in:
+To keep the service running whenever you are logged in, instead of `serve` in a terminal:
 
 ```sh
-utm-cli access service install       # a LaunchAgent in your account; "uninstall" removes it
+utm-cli access service install
 utm-cli access service status
 ```
+
+This installs a LaunchAgent in your account; `utm-cli access service uninstall` removes it.
 
 ## 3. Grant access to one person
 
@@ -69,10 +84,16 @@ Ask the person for their **public** key (one line starting with `ssh-ed25519`), 
 them over a call or a message thread you trust: `ssh-keygen -lf their-key.pub`.
 
 ```sh
-utm-cli access grant demo --key their-key.pub --label "Alex" --expires 2h \
-        --control status,start,stop,restart --guest shell,desktop,api
-utm-cli access profile <grant> --output ~/Desktop/demo-for-alex
+KEY="$HOME/Downloads/alex.pub"
+PROFILE="$HOME/Desktop/demo-for-alex"
+ssh-keygen -lf "$KEY"
+utm-cli access grant demo --key "$KEY" --label Alex --expires 2h --control status,start,stop,restart --guest shell,desktop,api
+GRANT="$(utm-cli access list | awk -F '\t' '$2 == "active" && $4 == "Alex" { print $1 }')"
+utm-cli access profile "$GRANT" --output "$PROFILE"
 ```
+
+`grant` prints the grant's identifier; the `GRANT=` line reads it back from `utm-cli access list` by the label, so
+later blocks can use `"$GRANT"`.
 
 - `--control` is what they may ask the Mac to do with this VM. `--guest` is what their key may do inside the guest:
   `shell`, the `desktop` tunnel, the `api` tunnel. Either can be `none`.
@@ -87,9 +108,12 @@ would let administer the VM. `desktop` and `api` without `shell` give tunnels on
 ## 4. The desktop
 
 ```sh
-utm-cli desktop enable demo          # switches the guest's desktop service on and sets a fresh password
-utm-cli desktop status demo --print  # shows the password, to pass to the viewer over the other channel
+utm-cli desktop enable demo
+utm-cli desktop status demo --print
 ```
+
+`enable` switches the guest's desktop service on and sets a fresh password. `status --print` shows that password,
+to pass to the viewer over the other channel.
 
 - The desktop password is made new for this instance, kept in the instance's private folder and sent to the guest
   on standard input. It is not an SSH credential: the guest's SSH accepts keys only.
@@ -118,13 +142,24 @@ that instance, at the Mac, after `desktop enable` has set the password:
 
 The permission stays with that instance across restarts. Nothing else needs the window afterwards.
 
-## 5. Watch, disconnect, revoke
+## 5. While people are connected
 
 ```sh
-utm-cli access list                  # grants and their state
-utm-cli access sessions              # open streams per grant
-utm-cli access disconnect <grant>    # cut the open streams; the grant stays valid
-utm-cli access revoke <grant>        # end it now
+utm-cli access list
+utm-cli access sessions
+utm-cli access disconnect "$GRANT"
+```
+
+`list` shows the grants and their state, `sessions` the open streams per grant. `disconnect` cuts a grant's open
+streams and leaves the grant valid: the person can connect again.
+
+## 6. End access
+
+When the person is done, or at any moment you choose:
+
+```sh
+utm-cli access revoke "$GRANT"
+utm-cli access list
 ```
 
 Revoking cuts the person's shells, tunnels and desktop connection within about a second, removes their key from
@@ -135,24 +170,28 @@ restored at start.
 After revoking a desktop viewer, change the desktop password: `utm-cli desktop enable demo --new-credential`
 (and restart a macOS instance afterwards).
 
-## 6. Clean up
+## 7. Clean up
+
+After every grant is revoked or has expired:
 
 ```sh
+ID="$(utm-cli instance list | awk -F '\t' '$1 == "demo" { print $4 }')"
 utm-cli desktop disable demo
 utm-cli instance stop demo
-utm-cli instance remove demo --confirm <identifier>    # the identifier is in: utm-cli instance status demo
-utm-cli access service uninstall                       # if installed; or stop "serve" with Ctrl-C
+utm-cli instance remove demo --confirm "$ID"
 ```
 
-Then remove the port forward on your router.
+`remove` needs the instance's identifier, which the `ID=` line reads from `utm-cli instance list`; a name alone is
+not enough. Then stop the service: Ctrl-C in the first terminal, or `utm-cli access service uninstall` if you
+installed it. Last, remove the port forward on your router.
 
 ## Troubleshooting
 
 | What you see | What to do |
 | --- | --- |
 | `UTM refused the request: ... not allowed to control UTM` | Allow it under Privacy & Security, Automation, then retry |
-| `UTM does not list instance ...` | Open UTM. If it was removed there by hand: `open ~/.utm-cli/instances/<name>/vm.utm` |
-| `was not ready after 300 s` | Look at the VM's window in UTM. `utm-cli ssh <name>` works as soon as SSH answers |
+| `UTM does not list instance ...` | Open UTM. If it was removed there by hand: `open "$HOME/.utm-cli/instances/demo/vm.utm"` |
+| `was not ready after 300 s` | Look at the VM's window in UTM. `utm-cli ssh demo` works as soon as SSH answers |
 | A client gets `unavailable` | The service is not running: `utm-cli access service status`, `utm-cli access serve` |
 | A client times out | The service is stopped (with the macOS firewall in stealth mode a closed port does not answer), the port forward, the `--listen` address, or the Mac is asleep or logged out |
 | Log of the service | `~/.utm-cli/access/serve.log` (requests, grants, streams) and `sshd.log` (the SSH server) |

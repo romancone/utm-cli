@@ -52,37 +52,58 @@ UTM 5.0.9) with a second Mac on another network as the remote client. See [Known
 ## Install
 
 ```sh
-git clone https://github.com/romancone/utm-cli.git && cd utm-cli
-make build                      # .build/release/utm-cli
-make test                       # offline tests and the control-endpoint test (no VM needed)
-sudo make install               # one file: /usr/local/bin/utm-cli
+git clone https://github.com/romancone/utm-cli.git
+cd utm-cli
+make build
+make test
+sudo make install
 ```
 
-The executable is called `utm-cli` everywhere. Nothing named `utm` is installed and `utmctl` is not replaced.
+`make build` writes `.build/release/utm-cli`. `make test` runs the offline tests and the control-endpoint test; no VM
+is needed. `make install` installs one file, `/usr/local/bin/utm-cli`. The executable is called `utm-cli` everywhere:
+nothing named `utm` is installed and `utmctl` is not replaced.
 
-## First run
+Every command block on this page can be pasted into zsh as it is. Values you choose are set as shell variables at
+the top of a block.
+
+## Quick start
+
+Build the recommended Ubuntu image, run one instance of it and check that the model runs on the GPU. Set `MODEL` to
+a GGUF model file of your own.
 
 ```sh
-git clone https://github.com/romancone/utm-recipes.git ~/src/utm-recipes
-utm-cli doctor                                           # what this Mac has and lacks
-export UTM_RECIPES=~/src/utm-recipes                     # the recipe source tree
+git clone https://github.com/romancone/utm-recipes.git "$HOME/src/utm-recipes"
+export UTM_RECIPES="$HOME/src/utm-recipes"
+MODEL="$HOME/Downloads/model.gguf"
+utm-cli doctor
 utm-cli recipe list
-utm-cli image build llama.cpp --guest ubuntu-26.04       # builds and registers the recommended version
-utm-cli instance create demo --image llama.cpp-ubuntu-26.04-<version>
-utm-cli instance start demo                              # waits until the guest says it is ready
-utm-cli model add demo ~/Downloads/your-model.gguf       # models are yours; none is shipped
-utm-cli verify demo                                      # answer, GPU device, layers offloaded
+utm-cli image build llama.cpp --guest ubuntu-26.04
+utm-cli instance create demo --image llama.cpp-ubuntu-26.04-v1.1.1-r4
+utm-cli instance start demo
+utm-cli model add demo "$MODEL"
+utm-cli verify demo
 utm-cli bench demo --cold --json > bench.json
 utm-cli instance stop demo
 ```
+
+| Command | What it does |
+| --- | --- |
+| `utm-cli doctor` | says what this Mac has and lacks |
+| `utm-cli recipe list` | lists the catalog with each version's status |
+| `utm-cli image build` | builds the recommended version (`v1.1.1-r4` for Ubuntu 26.04) and registers the sealed image |
+| `utm-cli instance create`, `start` | makes a writable copy of the image, starts it and waits until the guest says it is ready |
+| `utm-cli model add` | copies your model into the guest and checks its digest there; no model is shipped |
+| `utm-cli verify` | one real completion: the answer, the GPU device and the layers on the GPU |
+| `utm-cli bench` | reproducible benchmark; `--cold` also measures start-up |
 
 macOS asks once whether your terminal may control UTM (System Settings, Privacy & Security, Automation). Allow it.
 
 Building is local: `image build` runs the recipe's own `build.sh`, which creates a VM in UTM, installs the guest and
 exports a sealed package with a build record. The Ubuntu build takes about ten minutes unattended. The macOS build
-installs macOS from Apple through UTM (about half an hour) and asks a person for one step in the build VM's window.
-An image you built elsewhere is added with `utm-cli image register <package.utm>`. The image is only ever read;
-every instance is a copy.
+(`--guest macos-27`, image `llama.cpp-macos-27-v1.1.1-r5`) installs macOS from Apple through UTM in about half an
+hour and asks a person for one step in the build VM's window. An image you built elsewhere is added with
+`utm-cli image register` followed by the path of the `.utm` package. The image is only ever read; every instance is
+a copy.
 
 > **macOS guests.** Personal, non-commercial use, built locally on a Mac you own or control that already runs
 > macOS. Apple's licence allows two additional macOS copies or instances per Mac, so `utm-cli` keeps to one image
@@ -92,27 +113,68 @@ every instance is a copy.
 
 ## Remote access in short
 
-On the Mac that has the VM (the full walk-through is [docs/owner-guide.md](docs/owner-guide.md)):
+Three places are involved: a terminal on the owner's Mac that runs the access service, a second terminal there for
+administration, and the other person's computer. The full walk-throughs are [docs/owner-guide.md](docs/owner-guide.md)
+and [docs/client-guide.md](docs/client-guide.md).
+
+### 1. Owner's Mac, first terminal: the access service
+
+Set `ENDPOINT` to the address and port clients will dial. `init` is needed once; `serve` runs in the foreground
+until you press Ctrl-C, so leave this terminal open.
 
 ```sh
-utm-cli access init --port 7777 --endpoint vm.example.org:7777   # a separate SSH server, run without root
-utm-cli access serve                                             # or: utm-cli access service install
-utm-cli access grant demo --key their-key.pub --label "Alex" --expires 2h --guest shell,desktop,api
-utm-cli access profile <grant> --output ~/Desktop/demo-for-alex  # three small text files, no secret
-utm-cli access revoke <grant>                                    # cuts open sessions within about a second
+ENDPOINT="vm.example.org:7777"
+utm-cli access init --port 7777 --endpoint "$ENDPOINT"
+utm-cli access serve
 ```
 
-You forward that one TCP port on your router yourself. Nothing else is exposed: not the Mac's own SSH, not its
-screen, not the guest's desktop or API.
+Forward that one TCP port on your router to this Mac yourself. Nothing else is exposed: not the Mac's own SSH, not
+its screen, not the guest's desktop or API.
 
-On the other computer, with nothing but OpenSSH (the full walk-through is
-[docs/client-guide.md](docs/client-guide.md)):
+### 2. Owner's Mac, second terminal: grant access
+
+`KEY` is the public key file the other person sent you. The last command writes a small folder for them: OpenSSH
+settings and two public host keys, no secret.
 
 ```sh
-ssh -F ssh_config demo-control start                               # status, start, restart, stop
-ssh -F ssh_config demo                                             # shell in the guest
-ssh -F ssh_config -N -L 127.0.0.1:18080:127.0.0.1:8080 demo        # llama.cpp API on http://127.0.0.1:18080
+KEY="$HOME/Downloads/alex.pub"
+PROFILE="$HOME/Desktop/demo-for-alex"
+utm-cli instance start demo
+utm-cli access grant demo --key "$KEY" --label Alex --expires 2h --guest shell,desktop,api
+GRANT="$(utm-cli access list | awk -F '\t' '$2 == "active" && $4 == "Alex" { print $1 }')"
+utm-cli access profile "$GRANT" --output "$PROFILE"
 ```
+
+Send them the folder, and read the two fingerprints that `profile` printed to them over another channel.
+
+### 3. The other computer: use the VM
+
+Only OpenSSH is needed. Run these inside the profile folder. The last command is a tunnel: it keeps running, and the
+llama.cpp API answers on `http://127.0.0.1:18080` while it does.
+
+```sh
+cd "$HOME/Downloads/demo-for-alex"
+ssh -F ssh_config demo-control status
+ssh -F ssh_config demo-control start
+ssh -F ssh_config demo hostname
+ssh -F ssh_config -N -L 127.0.0.1:18080:127.0.0.1:8080 demo
+```
+
+`demo-control` accepts only `status`, `start`, `restart` and `stop`. `ssh -F ssh_config demo` without a command
+opens a shell in the guest.
+
+### 4. Owner's Mac, second terminal: clean up
+
+When the other person is done, end the grant. Open shells, tunnels and desktop connections are cut within about a
+second, and the key is removed on the Mac and in the guest.
+
+```sh
+utm-cli access revoke "$GRANT"
+utm-cli access list
+utm-cli instance stop demo
+```
+
+Then stop the service with Ctrl-C in the first terminal, and remove the port forward on your router.
 
 ## Security assumptions
 
@@ -153,11 +215,17 @@ sharing, also remove the port forward on your router, and ask clients to delete 
 
 ## Uninstall
 
+Remove every instance first (repeat the first four lines for each name in `utm-cli instance list`), then the
+login-session service if you installed it, then the binary, and the state folder last.
+
 ```sh
-utm-cli access service uninstall      # only if you installed the login-session service
-utm-cli instance list                 # remove each instance: utm-cli instance remove <name> --confirm <identifier>
-sudo make uninstall                   # removes /usr/local/bin/utm-cli
-rm -rf ~/.utm-cli                     # keys, grants and records; do this last
+NAME=demo
+ID="$(utm-cli instance list | awk -F '\t' -v n="$NAME" '$1 == n { print $4 }')"
+utm-cli instance stop "$NAME"
+utm-cli instance remove "$NAME" --confirm "$ID"
+utm-cli access service uninstall
+sudo make uninstall
+rm -rf "$HOME/.utm-cli"
 ```
 
 Images you built stay where you put them (by default `~/utm-images`); delete them yourself when you no longer want
