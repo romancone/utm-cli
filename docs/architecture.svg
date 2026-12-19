@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 640" width="1040" height="640" role="img" aria-labelledby="t d" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">utm-cli remote access: owner, client, control path, guest SSH, desktop and API</title>
+  <desc id="d">A client on another network connects to one forwarded port on the owner's Mac. A restricted SSH control endpoint passes control requests to the owner's control service, which asks stock UTM to start or stop one VM, and carries one fixed stream per grant to that VM's own SSH server. Inside that second SSH session the client opens tunnels to the guest's desktop and to the llama.cpp API, which listen on the guest's loopback only.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1f2937"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1d4ed8"/></marker>
+    <marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#6b7280"/></marker>
+  </defs>
+  <rect width="1040" height="640" fill="#ffffff"/>
+
+  <!-- client -->
+  <rect x="20" y="60" width="270" height="470" rx="10" fill="#f8fafc" stroke="#94a3b8"/>
+  <text x="36" y="86" font-size="15" font-weight="600" fill="#0f172a">Client computer</text>
+  <text x="36" y="104" font-size="12" fill="#475569">another network · accepts no connections</text>
+
+  <rect x="36" y="124" width="238" height="74" rx="6" fill="#ffffff" stroke="#64748b"/>
+  <text x="48" y="145" font-size="13" font-weight="600" fill="#0f172a">OpenSSH client</text>
+  <text x="48" y="163" font-size="12" fill="#334155">own private key (never leaves)</text>
+  <text x="48" y="180" font-size="12" fill="#334155">profile: settings + 2 pinned host keys</text>
+
+  <rect x="36" y="214" width="238" height="92" rx="6" fill="#ffffff" stroke="#64748b"/>
+  <text x="48" y="235" font-size="13" font-weight="600" fill="#0f172a">Loopback tunnels (ssh -L)</text>
+  <text x="48" y="254" font-size="12" fill="#334155">127.0.0.1:13389 → guest desktop (RDP)</text>
+  <text x="48" y="271" font-size="12" fill="#334155">127.0.0.1:15900 → guest Screen Sharing</text>
+  <text x="48" y="288" font-size="12" fill="#334155">127.0.0.1:18080 → llama.cpp API</text>
+
+  <rect x="36" y="322" width="238" height="54" rx="6" fill="#ffffff" stroke="#64748b" stroke-dasharray="5 4"/>
+  <text x="48" y="343" font-size="13" font-weight="600" fill="#0f172a">Desktop viewer <tspan font-weight="400" fill="#6b7280">(optional)</tspan></text>
+  <text x="48" y="361" font-size="12" fill="#334155">any RDP client · macOS Screen Sharing</text>
+
+  <rect x="36" y="392" width="238" height="54" rx="6" fill="#ffffff" stroke="#64748b" stroke-dasharray="5 4"/>
+  <text x="48" y="413" font-size="13" font-weight="600" fill="#0f172a">utm-cli remote <tspan font-weight="400" fill="#6b7280">(optional)</tspan></text>
+  <text x="48" y="431" font-size="12" fill="#334155">short forms of the same ssh commands</text>
+
+  <text x="36" y="474" font-size="12" fill="#475569">Needs: OpenSSH. No agent, no installer,</text>
+  <text x="36" y="490" font-size="12" fill="#475569">no UTM, no inbound port.</text>
+
+  <!-- network -->
+  <rect x="312" y="232" width="104" height="96" rx="8" fill="#fefce8" stroke="#ca8a04"/>
+  <text x="364" y="256" font-size="12" font-weight="600" text-anchor="middle" fill="#713f12">Router</text>
+  <text x="364" y="274" font-size="11" text-anchor="middle" fill="#713f12">one TCP port</text>
+  <text x="364" y="289" font-size="11" text-anchor="middle" fill="#713f12">forwarded by</text>
+  <text x="364" y="304" font-size="11" text-anchor="middle" fill="#713f12">the owner</text>
+  <text x="364" y="350" font-size="11" text-anchor="middle" fill="#6b7280">or: same network</text>
+  <text x="364" y="365" font-size="11" text-anchor="middle" fill="#6b7280">or: existing tailnet</text>
+  <text x="364" y="380" font-size="11" text-anchor="middle" fill="#6b7280">(optional routes)</text>
+
+  <!-- owner's Mac -->
+  <rect x="438" y="20" width="582" height="600" rx="10" fill="#f8fafc" stroke="#94a3b8"/>
+  <text x="454" y="46" font-size="15" font-weight="600" fill="#0f172a">Owner's Mac</text>
+  <text x="454" y="64" font-size="12" fill="#475569">awake · owner logged in · Remote Login, host Screen Sharing and firewall untouched</text>
+
+  <rect x="454" y="84" width="250" height="118" rx="6" fill="#ffffff" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="466" y="105" font-size="13" font-weight="600" fill="#0f172a">Control endpoint (sshd, no root)</text>
+  <text x="466" y="123" font-size="12" fill="#334155">keys only · one line per grant:</text>
+  <text x="466" y="140" font-size="12" fill="#334155">restrict · forced command (gate)</text>
+  <text x="466" y="157" font-size="12" fill="#334155">one permitted forward · expiry</text>
+  <text x="466" y="176" font-size="12" fill="#b91c1c">no shell · no files · no other forward</text>
+  <text x="466" y="193" font-size="12" fill="#b91c1c">no terminal · no agent</text>
+
+  <rect x="734" y="84" width="270" height="118" rx="6" fill="#ffffff" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="746" y="105" font-size="13" font-weight="600" fill="#0f172a">Control service (utm-cli access serve)</text>
+  <text x="746" y="123" font-size="12" fill="#334155">grants: key → one VM, rights, expiry</text>
+  <text x="746" y="140" font-size="12" fill="#334155">status · start · stop · restart only</text>
+  <text x="746" y="157" font-size="12" fill="#334155">ends grants at expiry or revocation</text>
+  <text x="746" y="174" font-size="12" fill="#334155">writes the guest's granted keys once</text>
+  <text x="746" y="191" font-size="12" fill="#334155">the guest reports this boot ready</text>
+
+  <rect x="454" y="232" width="250" height="78" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="466" y="253" font-size="13" font-weight="600" fill="#1e3a8a">Stream per grant (loopback port)</text>
+  <text x="466" y="271" font-size="12" fill="#1e3a8a">fixed target: this VM's SSH server</text>
+  <text x="466" y="288" font-size="12" fill="#1e3a8a">cut from here when a grant ends</text>
+  <text x="466" y="303" font-size="11" fill="#1e3a8a">(shells, tunnels and desktop end with it)</text>
+
+  <rect x="734" y="232" width="270" height="78" rx="6" fill="#ffffff" stroke="#64748b"/>
+  <text x="746" y="253" font-size="13" font-weight="600" fill="#0f172a">Stock UTM (unmodified)</text>
+  <text x="746" y="271" font-size="12" fill="#334155">driven through its scripting interface</text>
+  <text x="746" y="288" font-size="12" fill="#334155">may show the VM's window: the owner</text>
+  <text x="746" y="303" font-size="12" fill="#334155">can always reach the console</text>
+
+  <!-- guest -->
+  <rect x="454" y="340" width="550" height="262" rx="8" fill="#f0fdf4" stroke="#15803d" stroke-width="1.5"/>
+  <text x="596" y="362" font-size="14" font-weight="600" fill="#14532d">Guest VM: one disposable instance of a verified image</text>
+  <text x="596" y="379" font-size="12" fill="#166534">Ubuntu 26.04 + Vulkan or macOS 27 + Metal · firewall: SSH in only</text>
+
+  <rect x="470" y="394" width="250" height="118" rx="6" fill="#ffffff" stroke="#15803d"/>
+  <text x="482" y="415" font-size="13" font-weight="600" fill="#14532d">Guest SSH server</text>
+  <text x="482" y="433" font-size="12" fill="#334155">own host key (pinned in the profile)</text>
+  <text x="482" y="450" font-size="12" fill="#334155">keys only, checked again here</text>
+  <text x="482" y="467" font-size="12" fill="#334155">owner key: from the read-only seed</text>
+  <text x="482" y="484" font-size="12" fill="#334155">granted keys: rights + expiry per key,</text>
+  <text x="482" y="501" font-size="12" fill="#334155">emptied at every boot</text>
+
+  <rect x="750" y="394" width="238" height="52" rx="6" fill="#ffffff" stroke="#15803d"/>
+  <text x="762" y="415" font-size="13" font-weight="600" fill="#14532d">Desktop, guest loopback only</text>
+  <text x="762" y="433" font-size="12" fill="#334155">Xfce over RDP · Screen Sharing</text>
+
+  <rect x="750" y="460" width="238" height="52" rx="6" fill="#ffffff" stroke="#15803d"/>
+  <text x="762" y="481" font-size="13" font-weight="600" fill="#14532d">llama.cpp API, 127.0.0.1:8080</text>
+  <text x="762" y="499" font-size="12" fill="#334155">GPU: Vulkan (Venus) or Metal</text>
+
+  <rect x="470" y="528" width="518" height="60" rx="6" fill="#ffffff" stroke="#15803d" stroke-dasharray="5 4"/>
+  <text x="482" y="549" font-size="12" font-weight="600" fill="#14532d">Supplied by the owner, never part of an image</text>
+  <text x="482" y="567" font-size="12" fill="#334155">access seed (owner's public key, read-only disk) · model file · desktop password (per instance)</text>
+  <text x="482" y="582" font-size="11" fill="#6b7280">Desktop is an option the owner switches on per instance.</text>
+
+  <!-- arrows -->
+  <path d="M274 160 H364 V230" stroke="#1f2937" stroke-width="2" fill="none" marker-end="url(#a)"/>
+  <text x="300" y="152" font-size="11" fill="#1f2937">1 SSH, control port</text>
+  <path d="M416 262 H430 V143 H452" stroke="#1f2937" stroke-width="2" fill="none" marker-end="url(#a)"/>
+  <path d="M704 120 H732" stroke="#1f2937" stroke-width="2" fill="none" marker-end="url(#a)"/>
+  <text x="708" y="113" font-size="10" fill="#1f2937">gate</text>
+  <path d="M869 202 V230" stroke="#1f2937" stroke-width="2" fill="none" marker-end="url(#a)"/>
+  <path d="M869 310 V338" stroke="#6b7280" stroke-width="1.5" fill="none" marker-end="url(#c)"/>
+  <text x="877" y="328" font-size="10" fill="#6b7280">start · stop</text>
+
+  <path d="M579 202 V230" stroke="#1d4ed8" stroke-width="2" fill="none" marker-end="url(#b)"/>
+  <path d="M579 310 V392" stroke="#1d4ed8" stroke-width="2" fill="none" marker-end="url(#b)"/>
+  <text x="440" y="330" font-size="11" fill="#1d4ed8" text-anchor="start" transform="translate(22 0)">2 SSH, inside 1</text>
+  <path d="M720 420 H748" stroke="#1d4ed8" stroke-width="2" fill="none" marker-end="url(#b)"/>
+  <path d="M720 486 H748" stroke="#1d4ed8" stroke-width="2" fill="none" marker-end="url(#b)"/>
+  <text x="722" y="455" font-size="10" fill="#1d4ed8">3</text>
+  <path d="M736 258 H706" stroke="#6b7280" stroke-width="1.5" fill="none" stroke-dasharray="4 3" marker-end="url(#c)"/>
+
+  <!-- legend -->
+  <rect x="20" y="546" width="396" height="74" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+  <line x1="34" y1="566" x2="64" y2="566" stroke="#1f2937" stroke-width="2"/><text x="72" y="570" font-size="12" fill="#0f172a">1 control: authenticated by the control endpoint</text>
+  <line x1="34" y1="586" x2="64" y2="586" stroke="#1d4ed8" stroke-width="2"/><text x="72" y="590" font-size="12" fill="#0f172a">2 guest SSH, 3 tunnels: authenticated again by the guest</text>
+  <line x1="34" y1="606" x2="64" y2="606" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4"/><text x="72" y="610" font-size="12" fill="#0f172a">dashed box: optional component</text>
+</svg>

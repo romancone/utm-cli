@@ -1,0 +1,21 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build (release)
+        run: swift build -c release
+      - name: Offline tests
+        run: swift run -c release utm-cli-tests
+      - name: Control endpoint test (real sshd on loopback, no VM)
+        run: sh tests/control-endpoint.sh .build/release/utm-cli

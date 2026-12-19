@@ -1,0 +1,16 @@
+utm-cli
+Copyright 2026 the utm-cli authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+utm-cli is an independent command-line tool for UTM. It is not part of UTM, is not affiliated with or endorsed by
+the UTM project or its authors, and uses no UTM logo. It talks to an unmodified UTM through UTM's documented
+scripting interface and bundles no part of UTM, QEMU or their dependencies.
+
+Programs utm-cli runs but does not contain (each under its own licence, installed separately):
+  UTM            https://mac.getutm.app            Apache-2.0
+  OpenSSH        part of macOS (ssh, sshd, ssh-keygen, scp)
+  macOS tools    osascript, hdiutil, caffeinate, launchctl
+
+utm-cli contains no third-party source code. Guest images, operating-system installers and models are not part of
+this source tree and are never distributed with it.
