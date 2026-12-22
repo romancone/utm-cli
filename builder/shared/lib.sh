@@ -9,6 +9,11 @@ BUILDER_VERSION="$(tr -d ' \n' < "$SHARED_DIR/VERSION")"
 say() { printf '%s\n' "$*" >&2; }
 die() { say "error: $*"; exit 1; }
 now() { date +%s; }
+lower() { tr 'A-F' 'a-f'; }
+# Progress line with the seconds since T0, also appended to the log file LOG.
+step() { say "[$(( $(now) - T0 ))s] $*"; echo "[$(( $(now) - T0 ))s] $*" >> "$LOG"; }
+# fact <file> <key>: the value of one key=value line.
+fact() { awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print}' "$1"; }
 
 # Stock UTM through its AppleScript interface. One verb per call; see utm.applescript.
 utm() { osascript "$SHARED_DIR/utm.applescript" "$@"; }
@@ -39,7 +44,7 @@ free_port() {
 
 # A locally administered unicast MAC address.
 new_mac() {
-  local h; h=$(uuidgen | tr -d - | tr 'A-F' 'a-f')
+  local h; h=$(uuidgen | tr -d - | lower)
   printf '52:54:%s:%s:%s:%s\n' "${h:0:2}" "${h:2:2}" "${h:4:2}" "${h:6:2}" | tr 'a-f' 'A-F'
 }
 
@@ -68,8 +73,9 @@ wait_status() { # <vm id> <status> <seconds>
   return 1
 }
 
-# NoCloud seed disk (volume label cidata) from a folder holding user-data, meta-data and optionally network-config.
+# NoCloud seed disk (volume label cidata) from a folder holding user-data and meta-data; DHCP on the first adapter.
 make_seed() { # <folder> <output.iso>
+  printf 'version: 2\nethernets:\n  primary:\n    match:\n      name: "en*"\n    dhcp4: true\n' > "$1/network-config"
   rm -f "$2"
   hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o "$2" "$1"
 }

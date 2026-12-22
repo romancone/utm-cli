@@ -188,7 +188,6 @@ UTM's Clone gives a VM a new identifier. A clone made before the first boot ther
 - **Machine ID.** Copies that keep the archive's UTM identifier share a machine ID; see [Machine ID](#machine-id). Clones of an unbooted template do not.
 - **Clone keeps the MAC.** UTM 5.0.9's Clone copies the template's MAC address; give each clone a new one before its first start.
 - **Packages.** The cloud image is pinned; packages that cloud-init installs come from the Ubuntu archive at build time and are not. Every installed version is in the manifest.
-
 - **Warm and cold inference.** The first request after llama.cpp starts is several times slower than later ones; `verify` records both.
 
 ## Tests
@@ -197,4 +196,4 @@ UTM's Clone gives a VM a new identifier. A clone made before the first boot ther
 Tests/builder/run
 ```
 
-Runs without UTM, a virtual machine or the network: the archive checks against every rejected layout, archive packing in two time zones, the build's argument checks and its rejection of a wrong source digest, and the identity gate of `verify --clone` (reused VM UUIDs and MAC addresses are refused). A change to the build or the guest scripts also needs a real build and `builder/ubuntu/verify` on an Apple Silicon Mac.
+Run it on the Mac before every commit; there is no hosted CI, because the tests use macOS tools and the real checks need UTM and Apple Silicon. It ends with `<n> passed, 0 failed` and exit status 0. It runs without a virtual machine or the network: the archive checks against every rejected layout, archive packing in two time zones, the build's argument checks and its rejection of a wrong source digest, and the identity gate of `verify --clone` (reused VM UUIDs and MAC addresses are refused). A change to the build or the guest scripts also needs a real build and `builder/ubuntu/verify` on an Apple Silicon Mac.
