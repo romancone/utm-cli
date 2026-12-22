@@ -81,7 +81,8 @@ cleanup() {
     [ "$(utm status "$id" 2>/dev/null)" = stopped ] || { utm stop "$id" force >/dev/null 2>&1 || true; wait_status "$id" stopped 30 || true; }
     [ $KEEP -eq 1 ] || utm delete "$id" >/dev/null 2>&1 || true
   done
-  [ $KEEP -eq 1 ] || rm -rf "$WORK"/copy-*/extract "$WORK"/copy-*/seed.iso
+  # The copies are gone from UTM: their extractions, seed disks and login keys go too.
+  [ $KEEP -eq 1 ] || rm -rf "$WORK"/copy-*/extract "$WORK"/copy-*/seed.iso "$WORK"/copy-*/key "$WORK"/copy-*/known_hosts
   [ $rc -eq 0 ] || say "verification stopped with an error; results so far: $RESULTS"
 }
 trap cleanup EXIT
