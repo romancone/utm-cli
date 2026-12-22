@@ -128,7 +128,12 @@ for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archiv
   expect 0 "bash -n $(basename "$f")" bash -n "$f"
 done
 for f in "$ROOT"/builder/ubuntu/guest/*.sh "$ROOT"/builder/ubuntu/guest/files/utm-image-machine-id; do expect 0 "sh -n $(basename "$f")" sh -n "$f"; done
-expect 0 "AppleScript compiles" osacompile -o "$T/utm.scpt" "$ROOT/builder/shared/utm.applescript"
+# Compiling needs UTM's scripting dictionary, so only where UTM is installed (not on CI runners).
+if [ -d /Applications/UTM.app ]; then
+  expect 0 "AppleScript compiles" osacompile -o "$T/utm.scpt" "$ROOT/builder/shared/utm.applescript"
+else
+  echo "skip  AppleScript compiles: UTM is not installed, so its scripting terms are unknown"
+fi
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
