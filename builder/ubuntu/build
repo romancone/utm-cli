@@ -233,15 +233,11 @@ step "guest: $(fact os), kernel $(fact kernel), Docker $(fact docker), Compose $
 step "sealing"
 utm exec "$VM" 30 /bin/true > "$WORK/agent-check.txt" 2>&1 && grep -qx 'exit=0' "$WORK/agent-check.txt" \
   || { cat "$WORK/agent-check.txt" >&2; die "the QEMU guest agent does not answer in the build machine"; }
-g 'sudo install -d -m 0700 /root/image-files'
-for f in "$UBUNTU_DIR"/guest/files/*; do
-  g "cat > /tmp/image-file && sudo install -m 0600 /tmp/image-file /root/image-files/$(basename "$f") && rm /tmp/image-file" < "$f"
-done
 g 'cat > /tmp/image-seal' < "$UBUNTU_DIR/guest/seal.sh"
 g 'sudo install -m 0700 /tmp/image-seal /root/image-seal.sh && rm /tmp/image-seal'
 KEY_BODY=$(awk '{print $2}' "$WORK/build_key.pub")
 utm exec "$VM" 900 /bin/sh /root/image-seal.sh "$KEY_BODY" > "$WORK/seal.txt" 2>&1 || true
-SEAL_CHECKS="build-account build-sudo build-key authorized-keys ssh-host-keys build-seed cloud-init-logs machine-id machine-id-unit cloud-init-enabled container-state journal seal-script"
+SEAL_CHECKS="build-account build-sudo build-key authorized-keys ssh-host-keys build-seed cloud-init-logs machine-id cloud-init-enabled container-state journal seal-script"
 missing=""
 for c in $SEAL_CHECKS; do grep -qx "sealed $c" "$WORK/seal.txt" || missing="$missing $c"; done
 if ! grep -qx 'exit=0' "$WORK/seal.txt" || [ -n "$missing" ] || ! grep -qx "SEAL COMPLETE $(echo $SEAL_CHECKS | wc -w | tr -d ' ')" "$WORK/seal.txt"; then
@@ -293,7 +289,7 @@ chmod a-w "$ZIP"
 
 # 12. Manifest and SHA256SUMS.
 step "writing the manifest"
-( cd "$UBUNTU_DIR/guest" && shasum -a 256 seal.sh facts.sh files/* ) > "$WORK/guest-scripts.sha256"
+( cd "$UBUNTU_DIR/guest" && shasum -a 256 seal.sh facts.sh ) > "$WORK/guest-scripts.sha256"
 jq -n \
   --arg name "$NAME" --arg os "$OS" --arg release "$RELEASE" --arg arch "$ARCH" --arg revision "$REVISION" \
   --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson seconds "$(( $(now) - T0 ))" \

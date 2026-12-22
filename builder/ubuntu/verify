@@ -221,8 +221,9 @@ UD
   record "$C" "Vulkan device" "$(fact "$D/facts.txt" vulkan_device) / $(fact "$D/facts.txt" vulkan_driver)"
   record "$C" "machine id" "$(fact "$D/facts.txt" machine_id)"
   FIRMWARE=$(gs 'sudo cat /sys/class/dmi/id/product_uuid' | tr -d - | tr 'A-F' 'a-f')
-  check "$C" "machine id is not the firmware UUID (UTM identifier)" "$([ "$(fact "$D/facts.txt" machine_id)" != "$FIRMWARE" ] && echo yes || echo no)" yes
-  record "$C" "first-boot machine ID unit" "$(gs 'journalctl -b -u utm-image-machine-id.service -o cat --no-pager 2>/dev/null | grep -m1 "machine ID" || echo "no log"')"
+  # Documented limit: systemd takes the machine ID from the firmware UUID, which UTM sets from its identifier.
+  check "$C" "machine id is the firmware UUID (UTM identifier), as documented" "$(fact "$D/facts.txt" machine_id)" "$FIRMWARE"
+  check "$C" "firmware UUID is the UTM identifier" "$FIRMWARE" "$(echo "$ID" | tr -d - | tr 'A-F' 'a-f')"
   record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
   check "$C" "journal holds only this copy's machine ID (nothing from the build)" "$(fact "$D/facts.txt" journal_folders | xargs)" "$(fact "$D/facts.txt" machine_id)"
   record "$C" "Docker / Compose" "$(fact "$D/facts.txt" docker) / $(fact "$D/facts.txt" compose)"
@@ -299,13 +300,19 @@ UD
   fi
 done
 
-# 3. Independence: identities differ between copies, though each was a first import of the same archive.
+# 3. Independence: identities from the first-boot data differ between copies, though each was a first
+# import of the same archive. The machine ID follows the UTM identifier (documented limit), so copies that
+# UTM gave the same identifier share it.
 if [ "$COPIES" -ge 2 ]; then
-  for k in machine_id host_key_ed25519 instance_id hostname; do
+  for k in host_key_ed25519 instance_id hostname; do
     n=$(for i in $(seq "$COPIES"); do fact "$WORK/copy-$i/facts.txt" "$k"; done | sort -u | wc -l | tr -d ' ')
     check all "distinct $k across copies" "$n" "$COPIES"
   done
-  record all "distinct UTM identifiers across copies" "$(for i in $(seq "$COPIES"); do cat "$WORK/copy-$i/id"; done | sort -u | wc -l | tr -d ' ')"
+  N_UTM=$(for i in $(seq "$COPIES"); do cat "$WORK/copy-$i/id"; done | sort -u | wc -l | tr -d ' ')
+  N_MID=$(for i in $(seq "$COPIES"); do fact "$WORK/copy-$i/facts.txt" machine_id; done | sort -u | wc -l | tr -d ' ')
+  record all "distinct UTM identifiers across copies" "$N_UTM"
+  record all "distinct machine ids across copies" "$N_MID"
+  check all "distinct machine ids equal distinct UTM identifiers (documented limit)" "$N_MID" "$N_UTM"
 fi
 
 # 4. The tested bytes are unchanged.

@@ -19,6 +19,6 @@ Thank you for helping. Contributions are accepted under the [Apache-2.0 license]
 | Path | Content |
 | --- | --- |
 | `builder/shared/` | Shared shell functions, UTM automation (`utm.applescript`), archive packing and the archive check. |
-| `builder/ubuntu/` | The Ubuntu build and verify commands, the scripts run inside the build machine and the files the seal installs in the image. |
+| `builder/ubuntu/` | The Ubuntu build and verify commands and the scripts run inside the build machine. |
 | `Tests/` | Tests that run without a virtual machine. |
 | `docs/` | Guides. |

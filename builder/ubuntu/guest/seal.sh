@@ -9,19 +9,10 @@
 # cloud-init stays enabled, so each copy applies its own first-boot data as a new instance.
 set -eu
 KEY=${1:-}
-FILES=/root/image-files
 SELF=$0
 fail() { echo "SEAL FAILED: $*"; exit 1; }
 step() { echo "step  $*"; }
 [ -n "$KEY" ] || fail "no build key given"
-[ -d "$FILES" ] || fail "no image files in $FILES"
-
-step "first-boot machine ID unit"
-install -m 0755 "$FILES/utm-image-machine-id" /usr/local/sbin/utm-image-machine-id
-install -m 0644 "$FILES/utm-image-machine-id.service" /etc/systemd/system/utm-image-machine-id.service
-systemctl daemon-reload
-systemctl enable --quiet utm-image-machine-id.service
-rm -rf "$FILES"
 
 step "stop services that keep state"
 for u in docker.socket docker.service containerd.service unattended-upgrades.service; do
@@ -79,7 +70,6 @@ ok() { echo "sealed $1"; n=$((n + 1)); }
   && ! grep -rqs BUILDER-PART-BOUNDARY /etc /var; } && ok build-seed || fail "build seed or instance data still present"
 { [ ! -s /var/log/cloud-init.log ] && [ ! -s /var/log/cloud-init-output.log ]; } && ok cloud-init-logs || fail "cloud-init logs still present"
 [ "$(cat /etc/machine-id)" = uninitialized ] && ok machine-id || fail "machine ID is not uninitialized"
-[ "$(systemctl is-enabled utm-image-machine-id.service)" = enabled ] && ok machine-id-unit || fail "first-boot machine ID unit not enabled"
 [ ! -e /etc/cloud/cloud-init.disabled ] && ok cloud-init-enabled || fail "cloud-init is disabled"
 { [ ! -e /var/lib/docker ] && [ ! -e /var/lib/containerd ]; } && ok container-state || fail "container engine state still present"
 [ -z "$(find /var/log/journal -type f -print -quit 2>/dev/null)" ] && ok journal || fail "journal files still present"
