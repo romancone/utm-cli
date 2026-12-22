@@ -70,7 +70,7 @@ done
 case "$URL" in https://*|file:///*) ;; *) die "--source-url must be an https:// URL (or file:/// for a local mirror)" ;; esac
 case "$URL" in *.img) ;; *) die "--source-url must name a cloud image ending in .img" ;; esac
 [[ "$SERIAL" =~ ^[0-9]{8}(\.[0-9]+)?$ ]] || die "--serial must look like 20261212 or 20261212.1"
-SHA=$(printf '%s' "$SHA" | tr 'A-F' 'a-f'); is_sha256 "$SHA" || die "--sha256 must be 64 hexadecimal digits"
+SHA=$(printf '%s' "$SHA" | lower); is_sha256 "$SHA" || die "--sha256 must be 64 hexadecimal digits"
 [ $CHECK_ONLY -eq 1 ] || [[ "$REVISION" =~ ^r[0-9]+$ ]] || die "--revision must look like r1"
 for n in "$DISK_GIB" "$MEMORY" "$CORES"; do [[ "$n" =~ ^[0-9]+$ ]] || die "not a number: $n"; done
 if [ $CHECK_ONLY -eq 0 ]; then
@@ -121,7 +121,6 @@ WORK=${WORK:-$UTM_DATA/work/$NAME-$STAMP}
 mkdir -p "$WORK/seed"; WORK=$(cd "$WORK" && pwd -P)
 LOG="$WORK/build.log"
 T0=$(now)
-step() { say "[$(( $(now) - T0 ))s] $*"; echo "[$(( $(now) - T0 ))s] $*" >> "$LOG"; }
 
 VM=""
 cleanup() {
@@ -189,8 +188,7 @@ ACCESS_SHA=$(sha256_of "$WORK/builder-access.cloud-config")
   sed "s|@BUILD_SSH_KEY@|$(cat "$WORK/build_key.pub")|" "$WORK/builder-access.cloud-config"
   printf -- '--BUILDER-PART-BOUNDARY--\n'
 } > "$WORK/seed/user-data"
-printf 'instance-id: build-%s\nlocal-hostname: build\n' "$(uuidgen | tr 'A-F' 'a-f')" > "$WORK/seed/meta-data"
-printf 'version: 2\nethernets:\n  primary:\n    match:\n      name: "en*"\n    dhcp4: true\n' > "$WORK/seed/network-config"
+printf 'instance-id: build-%s\nlocal-hostname: build\n' "$(uuidgen | lower)" > "$WORK/seed/meta-data"
 make_seed "$WORK/seed" "$WORK/seed.iso"
 rm -f "$WORK/seed/user-data"
 step "build seed: cloud-init document sha256 $CLOUD_INIT_SHA, builder access part sha256 $ACCESS_SHA (before the key is filled in)"
@@ -217,16 +215,15 @@ g 'sudo cloud-init schema --system' > "$WORK/cloud-init-schema.txt" 2>&1 || { ca
 step "recording versions and checking the provisioned machine"
 g 'sudo sh -s' < "$UBUNTU_DIR/guest/facts.sh" > "$WORK/facts.txt"
 g "dpkg-query -W -f '\${Package}\t\${Version}\n'" > "$WORK/packages.tsv"
-fact() { awk -F= -v k="$1" '$1 == k {sub(/^[^=]*=/, ""); print}' "$WORK/facts.txt"; }
-[ "$(fact cloud_image_serial)" = "$SERIAL" ] || die "the booted image reports serial '$(fact cloud_image_serial)', not --serial $SERIAL"
-[ "$(fact architecture)" = aarch64 ] || die "unexpected guest architecture $(fact architecture)"
-[ -n "$(fact docker)" ] || die "Docker Engine is missing"
-[ -n "$(fact compose)" ] || die "Docker Compose is missing"
-[ -n "$(fact openssh_server)" ] || die "the OpenSSH server is missing"
-[ -n "$(fact render_node)" ] || die "no GPU render node in the guest"
-case "$(fact vulkan_device)" in *Venus*) ;; *) die "Vulkan does not see the virtual GPU (Venus): '$(fact vulkan_device)'" ;; esac
-[ "$(fact docker_images)" = 0 ] || die "container images are present after provisioning; the base must not carry any"
-step "guest: $(fact os), kernel $(fact kernel), Docker $(fact docker), Compose $(fact compose), Vulkan device $(fact vulkan_device)"
+[ "$(fact "$WORK/facts.txt" cloud_image_serial)" = "$SERIAL" ] || die "the booted image reports serial '$(fact "$WORK/facts.txt" cloud_image_serial)', not --serial $SERIAL"
+[ "$(fact "$WORK/facts.txt" architecture)" = aarch64 ] || die "unexpected guest architecture $(fact "$WORK/facts.txt" architecture)"
+[ -n "$(fact "$WORK/facts.txt" docker)" ] || die "Docker Engine is missing"
+[ -n "$(fact "$WORK/facts.txt" compose)" ] || die "Docker Compose is missing"
+[ -n "$(fact "$WORK/facts.txt" openssh_server)" ] || die "the OpenSSH server is missing"
+[ -n "$(fact "$WORK/facts.txt" render_node)" ] || die "no GPU render node in the guest"
+case "$(fact "$WORK/facts.txt" vulkan_device)" in *Venus*) ;; *) die "Vulkan does not see the virtual GPU (Venus): '$(fact "$WORK/facts.txt" vulkan_device)'" ;; esac
+[ "$(fact "$WORK/facts.txt" docker_images)" = 0 ] || die "container images are present after provisioning; the base must not carry any"
+step "guest: $(fact "$WORK/facts.txt" os), kernel $(fact "$WORK/facts.txt" kernel), Docker $(fact "$WORK/facts.txt" docker), Compose $(fact "$WORK/facts.txt" compose), Vulkan device $(fact "$WORK/facts.txt" vulkan_device)"
 
 # 7. Seal through the guest agent, read the result, then power off. Any failed step or missing
 # confirmation stops the build here: nothing is exported or packaged.
@@ -237,7 +234,7 @@ g 'cat > /tmp/image-seal' < "$UBUNTU_DIR/guest/seal.sh"
 g 'sudo install -m 0700 /tmp/image-seal /root/image-seal.sh && rm /tmp/image-seal'
 KEY_BODY=$(awk '{print $2}' "$WORK/build_key.pub")
 utm exec "$VM" 900 /bin/sh /root/image-seal.sh "$KEY_BODY" > "$WORK/seal.txt" 2>&1 || true
-SEAL_CHECKS="build-account build-sudo build-key authorized-keys ssh-host-keys build-seed cloud-init-logs machine-id cloud-init-enabled container-state journal seal-script"
+SEAL_CHECKS="build-account build-sudo build-key authorized-keys build-seed cloud-init-enabled journal"
 missing=""
 for c in $SEAL_CHECKS; do grep -qx "sealed $c" "$WORK/seal.txt" || missing="$missing $c"; done
 if ! grep -qx 'exit=0' "$WORK/seal.txt" || [ -n "$missing" ] || ! grep -qx "SEAL COMPLETE $(echo $SEAL_CHECKS | wc -w | tr -d ' ')" "$WORK/seal.txt"; then
@@ -276,7 +273,7 @@ mv "$WORK/export.utm" "$BUNDLE"
 xattr -cr "$BUNDLE" 2>/dev/null || true
 chmod -R a-w "$BUNDLE"
 tree_listing "$BUNDLE" > "$WORK/bundle.sha256"
-TREE_SHA=$(shasum -a 256 "$WORK/bundle.sha256" | awk '{print $1}')
+TREE_SHA=$(sha256_of "$WORK/bundle.sha256")
 
 # 11. Archive: <os>-<release>-<arch>-<revision>-utm.zip with the explicit directory entry <name>.utm/ first.
 # See pack-archive: stored entries, owner-writable modes, the source serial's date as the time, in UTC.

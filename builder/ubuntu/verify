@@ -73,7 +73,6 @@ WORK=${WORK:-$UTM_DATA/work/verify-$NAME-$STAMP}
 mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd -P)
 LOG="$WORK/verify.log"; RESULTS="$WORK/results.tsv"; : > "$RESULTS"
 T0=$(now)
-step() { say "[$(( $(now) - T0 ))s] $*"; echo "[$(( $(now) - T0 ))s] $*" >> "$LOG"; }
 FAIL=0
 check() { # <copy> <name> <observed> <expected>
   local line
@@ -111,31 +110,21 @@ check archive "digest and entries (check-archive)" "$(tail -1 "$WORK/check-archi
 [ $FAIL -eq 0 ] || die "the archive is rejected; nothing was extracted"
 zipinfo -l "$ZIP" > "$WORK/zip-entries.txt"
 
-# Facts of a running copy, as key=value lines.
+# Facts of a running copy, as key=value lines, in addition to the build's guest/facts.sh
+# (Docker, Compose and the Vulkan device come from there).
 FACTS='
 echo "hostname=$(hostname)"
 echo "machine_id=$(cat /etc/machine-id)"
 echo "instance_id=$(cloud-init query instance-id 2>/dev/null || cat /var/lib/cloud/data/instance-id)"
 echo "cloud_init_status=$(cloud-init status | awk "/^status:/ {print \$2}")"
 echo "cloud_init_instances=$(ls /var/lib/cloud/instances | wc -l)"
-echo "boots_in_journal=$(journalctl --list-boots --no-pager 2>/dev/null | grep -c .)"
 echo "host_key_ed25519=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk "{print \$2}")"
 echo "build_account=$(getent passwd builder >/dev/null && echo present || echo absent)"
-echo "root_device=$(findmnt -no SOURCE /)"
 echo "root_mode=$(findmnt -no OPTIONS / | cut -d, -f1)"
-echo "root_size_kb=$(df -k --output=size / | tail -1 | tr -d " ")"
-echo "disk=$(lsblk -dno NAME,SIZE /dev/vda 2>/dev/null | tr -s " " ":")"
-echo "seed_files=$(ls /var/lib/cloud/seed 2>/dev/null | tr "\n" " ")"
-echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null)"
-echo "compose=$(docker compose version --short 2>/dev/null)"
-echo "vulkan_device=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceName/ {print \$2; exit}")"
-echo "vulkan_device_type=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceType/ {print \$2; exit}")"
 echo "vulkan_driver=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/driverName/ {print \$2; exit}")"
 echo "mac_addresses=$(cat /sys/class/net/en*/address 2>/dev/null | tr "\n" " ")"
 echo "journal_folders=$(ls /var/log/journal 2>/dev/null | tr "\n" " ")"
-echo "firewall_tables=$(sudo nft list tables 2>/dev/null | awk "{printf \"%s%s %s\", (NR>1?\",\":\"\"), \$2, \$3}")"
 '
-fact() { awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print}' "$1"; }
 
 # The Compose check: one service, a public image, a fetch of a public HTTPS address from inside the container.
 compose_file() {
@@ -168,7 +157,6 @@ services:
 C
 }
 
-lower() { tr 'A-F' 'a-f'; }
 joined() { tr '\n' ' ' | xargs; }
 
 # With --clone: one import of the archive, without first-boot data, that is never started.
@@ -220,8 +208,7 @@ users:
     ssh_authorized_keys:
       - "$(cat "$D/key.pub")"
 UD
-  printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$HOST" "$(uuidgen | tr 'A-F' 'a-f')" "$HOST" > "$D/seed/meta-data"
-  printf 'version: 2\nethernets:\n  primary:\n    match:\n      name: "en*"\n    dhcp4: true\n' > "$D/seed/network-config"
+  printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$HOST" "$(uuidgen | lower)" "$HOST" > "$D/seed/meta-data"
   make_seed "$D/seed" "$D/seed.iso"
 
   if [ $CLONE -eq 0 ]; then
@@ -288,11 +275,12 @@ UD
   step "$C: starting"
   S0=$(now); utm start "$ID"
   gs() { guest_ssh "$D/key" "$PORT" "$D/known_hosts" ubuntu "$@"; }
+  power_off() { gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true; wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }; }
   wait_ssh 600 gs || die "$C did not answer on SSH"
   record "$C" "first SSH after seconds" "$(( $(now) - S0 ))"
   gs 'cloud-init status --wait >/dev/null 2>&1; true'
   record "$C" "first boot complete after seconds" "$(( $(now) - S0 ))"
-  gs 'sudo sh -s' <<< "$FACTS" > "$D/facts.txt"
+  { cat "$BUILDER_ROOT/ubuntu/guest/facts.sh"; printf '%s\n' "$FACTS"; } | gs 'sudo sh -s' > "$D/facts.txt"
   cat "$D/facts.txt" >> "$LOG"
   check "$C" "cloud-init" "$(fact "$D/facts.txt" cloud_init_status)" done
   check "$C" "cloud-init instances" "$(fact "$D/facts.txt" cloud_init_instances | tr -d ' ')" 1
@@ -304,10 +292,10 @@ UD
   check "$C" "Vulkan device type" "$(fact "$D/facts.txt" vulkan_device_type)" PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
   record "$C" "Vulkan device" "$(fact "$D/facts.txt" vulkan_device) / $(fact "$D/facts.txt" vulkan_driver)"
   record "$C" "machine id" "$(fact "$D/facts.txt" machine_id)"
-  FIRMWARE=$(gs 'sudo cat /sys/class/dmi/id/product_uuid' | tr -d - | tr 'A-F' 'a-f')
+  FIRMWARE=$(gs 'sudo cat /sys/class/dmi/id/product_uuid' | tr -d - | lower)
   # Documented limit: systemd takes the machine ID from the firmware UUID, which UTM sets from its identifier.
   check "$C" "machine id is the firmware UUID (UTM identifier), as documented" "$(fact "$D/facts.txt" machine_id)" "$FIRMWARE"
-  check "$C" "firmware UUID is the UTM identifier" "$FIRMWARE" "$(echo "$ID" | tr -d - | tr 'A-F' 'a-f')"
+  check "$C" "firmware UUID is the UTM identifier" "$FIRMWARE" "$(echo "$ID" | tr -d - | lower)"
   check "$C" "MAC addresses in the guest are the configured ones" "$(fact "$D/facts.txt" mac_addresses | lower | xargs)" "$(utm macs "$ID" | joined | lower)"
   record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
   check "$C" "journal holds only this copy's machine ID (nothing from the build)" "$(fact "$D/facts.txt" journal_folders | xargs)" "$(fact "$D/facts.txt" machine_id)"
@@ -371,8 +359,7 @@ UD
 
   # A restart: the copy keeps its data, host key and machine ID, and first boot does not run again.
   step "$C: restarting"
-  gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
-  wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+  power_off
   utm start "$ID"; wait_ssh 600 gs || die "$C did not answer on SSH after a restart"
   check "$C" "marker after a restart" "$(gs 'cat /var/lib/copy-marker')" "$C"
   check "$C" "data written before the restart" "$(gs 'sha256sum /var/tmp/write-test | cut -c1-16')" "$(cat "$D/write.txt")"
@@ -383,8 +370,7 @@ UD
   check "$C" "cloud-init instances after a restart" "$(gs 'ls /var/lib/cloud/instances | wc -l' | tr -d ' ')" 1
 
   step "$C: shutting down"
-  gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
-  wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+  power_off
   if [ $KEEP -eq 0 ]; then
     utm delete "$ID"; rm -rf "$D/extract" "$D/seed.iso" "$D/key" "$D/known_hosts"
     step "$C: removed from UTM before the next import"

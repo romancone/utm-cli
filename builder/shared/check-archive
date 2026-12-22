@@ -11,9 +11,7 @@
 #   - config.plist: QEMU backend, aarch64, one drive naming that disk, no removable or seed drive,
 #     no port forward, no host path.
 # Exit 0 when every check passes; 1 otherwise. Prints one line per check.
-set -euo pipefail
-
-say() { printf '%s\n' "$*" >&2; }
+. "$(dirname "$0")/lib.sh"
 [ $# -ge 1 ] || { say "usage: check-archive <name>-utm.zip [--sha256 <hex>]"; exit 2; }
 ZIP=$1; shift
 WANT_SHA=""
@@ -37,7 +35,7 @@ esac
 [ -n "$BUNDLE" ] && ok "archive name $FILE names bundle $BUNDLE/"
 
 if [ -n "$WANT_SHA" ]; then
-  GOT=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+  GOT=$(sha256_of "$ZIP")
   if [ "$GOT" = "$WANT_SHA" ]; then ok "archive sha256 $GOT"; else bad "archive sha256 $GOT, expected $WANT_SHA"; fi
 fi
 
