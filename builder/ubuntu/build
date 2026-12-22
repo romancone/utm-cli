@@ -1,0 +1,333 @@
+#!/bin/bash
+# Builds a sealed Ubuntu ARM64 base image for stock UTM on Apple Silicon and packs it as a UTM VM archive.
+# Run `build --help` for the options; docs/ubuntu-image-builder.md explains each step.
+. "$(cd "$(dirname "$0")/../shared" && pwd -P)/lib.sh"
+UBUNTU_DIR="$BUILDER_ROOT/ubuntu"
+
+usage() {
+  cat <<'U'
+usage: builder/ubuntu/build --source-url <url> --serial <serial> --sha256 <hex>
+                            --cloud-init <file> --revision <rN> --output <folder> [options]
+
+Required
+  --source-url <url>     Ubuntu cloud image (ARM64 server .img) published by Canonical
+  --serial <serial>      release serial of that image, e.g. 20261212; checked against the booted image
+  --sha256 <hex>         expected SHA-256 of the image; checked before anything boots
+  --cloud-init <file>    build-only cloud-init document (#cloud-config); applied once, to the build machine
+  --revision <rN>        image revision, e.g. r1
+  --output <folder>      where the sealed bundle, archive, manifest and SHA256SUMS are written
+
+Options
+  --release <version>    Ubuntu release (default 26.04; the only one supported)
+  --cache <folder>       download cache (default $UTM_DATA/cache, UTM_DATA defaults to ~/utm-data)
+  --work <folder>        build workspace (default $UTM_DATA/work/<name>-<time>)
+  --keep-work            keep the workspace after a successful build
+  --disk-gib <n>         virtual disk size (default 24)
+  --memory-mib <n>       memory of the image (default 6144)
+  --cpu-cores <n>        CPU cores of the image (default 4)
+  --source-commit <sha>  commit of the repository the cloud-init document comes from, recorded in the manifest
+                         (default: detected when the document is in a Git checkout)
+  --no-publisher-check   do not require the publisher's SHA256SUMS next to the image to list the same digest
+  --check-source         download and verify the source image, then stop
+  --version              print the builder version
+U
+}
+
+RELEASE=26.04; ARCH=arm64; OS=ubuntu
+URL=""; SERIAL=""; SHA=""; CLOUD_INIT=""; REVISION=""; OUT=""
+UTM_DATA=${UTM_DATA:-$HOME/utm-data}
+CACHE=""; WORK=""; KEEP=0; DISK_GIB=24; MEMORY=6144; CORES=4; SOURCE_COMMIT=""; PUBLISHER_CHECK=1; CHECK_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source-url) URL=$2; shift 2 ;;
+    --serial) SERIAL=$2; shift 2 ;;
+    --sha256) SHA=$2; shift 2 ;;
+    --cloud-init) CLOUD_INIT=$2; shift 2 ;;
+    --revision) REVISION=$2; shift 2 ;;
+    --output) OUT=$2; shift 2 ;;
+    --release) RELEASE=$2; shift 2 ;;
+    --cache) CACHE=$2; shift 2 ;;
+    --work) WORK=$2; shift 2 ;;
+    --keep-work) KEEP=1; shift ;;
+    --disk-gib) DISK_GIB=$2; shift 2 ;;
+    --memory-mib) MEMORY=$2; shift 2 ;;
+    --cpu-cores) CORES=$2; shift 2 ;;
+    --source-commit) SOURCE_COMMIT=$2; shift 2 ;;
+    --no-publisher-check) PUBLISHER_CHECK=0; shift ;;
+    --check-source) CHECK_ONLY=1; shift ;;
+    --version) echo "$BUILDER_VERSION"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+
+# Arguments.
+[ -n "$URL" ] || die "--source-url is required"
+[ -n "$SERIAL" ] || die "--serial is required"
+[ -n "$SHA" ] || die "--sha256 is required"
+[ $CHECK_ONLY -eq 1 ] || { [ -n "$CLOUD_INIT" ] || die "--cloud-init is required"; [ -n "$REVISION" ] || die "--revision is required"; [ -n "$OUT" ] || die "--output is required"; }
+[ "$RELEASE" = 26.04 ] || die "unsupported release: $RELEASE (supported: 26.04)"
+case "$URL" in https://*|file:///*) ;; *) die "--source-url must be an https:// URL (or file:/// for a local mirror)" ;; esac
+case "$URL" in *.img) ;; *) die "--source-url must name a cloud image ending in .img" ;; esac
+[[ "$SERIAL" =~ ^[0-9]{8}(\.[0-9]+)?$ ]] || die "--serial must look like 20261212 or 20261212.1"
+SHA=$(printf '%s' "$SHA" | tr 'A-F' 'a-f'); is_sha256 "$SHA" || die "--sha256 must be 64 hexadecimal digits"
+[ $CHECK_ONLY -eq 1 ] || [[ "$REVISION" =~ ^r[0-9]+$ ]] || die "--revision must look like r1"
+for n in "$DISK_GIB" "$MEMORY" "$CORES"; do [[ "$n" =~ ^[0-9]+$ ]] || die "not a number: $n"; done
+if [ $CHECK_ONLY -eq 0 ]; then
+  [ -f "$CLOUD_INIT" ] && [ ! -L "$CLOUD_INIT" ] || die "--cloud-init must be a regular file: $CLOUD_INIT"
+  [ "$(head -1 "$CLOUD_INIT" | tr -d '\r')" = "#cloud-config" ] || die "--cloud-init must start with the line #cloud-config"
+  ! grep -q 'BUILDER-PART-BOUNDARY' "$CLOUD_INIT" || die "--cloud-init must not contain the text BUILDER-PART-BOUNDARY"
+fi
+need curl shasum awk
+
+CACHE=${CACHE:-$UTM_DATA/cache}
+mkdir -p "$CACHE"
+
+# 1. Source image: download once, verify against the given digest and the publisher's SHA256SUMS.
+SRC_FILE=$(basename "$URL")
+IMG="$CACHE/${SRC_FILE%.img}-$SERIAL.img"
+if [ ! -f "$IMG" ]; then
+  say "downloading $URL"
+  curl -fL --proto '=https,file' --retry 3 -o "$IMG.part" "$URL" || { rm -f "$IMG.part"; die "download failed: $URL"; }
+  mv "$IMG.part" "$IMG"
+fi
+say "verifying the source image against --sha256"
+GOT=$(sha256_of "$IMG")
+[ "$GOT" = "$SHA" ] || die "source image digest $GOT does not match --sha256 $SHA ($IMG); nothing was booted"
+if [ $PUBLISHER_CHECK -eq 1 ]; then
+  SUMS_URL="${URL%/*}/SHA256SUMS"
+  SUMS=$(curl -fsS --proto '=https,file' "$SUMS_URL") || die "could not fetch $SUMS_URL (use --no-publisher-check for a mirror without it)"
+  PUBLISHED=$(printf '%s\n' "$SUMS" | awk -v f="$SRC_FILE" '$2 == "*" f || $2 == f {print $1}')
+  [ -n "$PUBLISHED" ] || die "$SUMS_URL does not list $SRC_FILE"
+  [ "$PUBLISHED" = "$SHA" ] || die "the publisher's SHA256SUMS lists $PUBLISHED for $SRC_FILE, not --sha256 $SHA"
+  CHECKSUM_CHECK="equal to --sha256 and to the publisher's SHA256SUMS at $SUMS_URL, fetched at build time"
+else
+  CHECKSUM_CHECK="equal to --sha256; the publisher's SHA256SUMS was not compared (--no-publisher-check)"
+fi
+say "source image: $CHECKSUM_CHECK"
+if [ $CHECK_ONLY -eq 1 ]; then echo "source ok  $SHA  $IMG"; exit 0; fi
+
+# 2. Everything else the build needs.
+need osascript hdiutil ssh ssh-keygen jq plutil uuidgen nc zip zipinfo unzip git
+need_utm
+command -v qemu-img >/dev/null || die "qemu-img is needed to resize and compact the disk (e.g. brew install qemu)"
+
+NAME="$OS-$RELEASE-$ARCH-$REVISION"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -P)
+BUNDLE="$OUT/$NAME.utm"; ZIP="$OUT/$NAME-utm.zip"; MANIFEST="$OUT/$NAME.manifest.json"
+for f in "$BUNDLE" "$ZIP" "$MANIFEST" "$OUT/SHA256SUMS"; do [ -e "$f" ] && die "$f exists already; choose another --output"; done
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+WORK=${WORK:-$UTM_DATA/work/$NAME-$STAMP}
+mkdir -p "$WORK/seed"; WORK=$(cd "$WORK" && pwd -P)
+LOG="$WORK/build.log"
+T0=$(now)
+step() { say "[$(( $(now) - T0 ))s] $*"; echo "[$(( $(now) - T0 ))s] $*" >> "$LOG"; }
+
+VM=""
+cleanup() {
+  local rc=$?
+  if [ -n "$VM" ]; then
+    utm stop "$VM" kill >/dev/null 2>&1 || true
+    sleep 2
+    utm delete "$VM" >/dev/null 2>&1 || true
+  fi
+  rm -f "$WORK/build_key" "$WORK/build_key.pub" "$WORK/known_hosts" "$WORK/seed/user-data"
+  [ $rc -eq 0 ] || say "build failed; workspace kept: $WORK"
+}
+trap cleanup EXIT
+
+CLOUD_INIT_SHA=$(sha256_of "$CLOUD_INIT")
+if [ -z "$SOURCE_COMMIT" ] && git -C "$(dirname "$CLOUD_INIT")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  SOURCE_COMMIT=$(git -C "$(dirname "$CLOUD_INIT")" rev-parse HEAD)
+  [ -z "$(git --no-optional-locks -C "$(dirname "$CLOUD_INIT")" status --porcelain -- "$(basename "$CLOUD_INIT")")" ] \
+    || die "the cloud-init document has uncommitted changes in its repository; commit them or pass --source-commit"
+fi
+BUILDER_COMMIT=""; BUILDER_DIRTY=null
+if BUILDER_COMMIT=$(git -C "$BUILDER_ROOT" rev-parse HEAD 2>/dev/null); then
+  BUILDER_DIRTY=$(git --no-optional-locks -C "$BUILDER_ROOT" status --porcelain -- . | wc -l | tr -d ' ')
+  [ "$BUILDER_DIRTY" = 0 ] || say "warning: the builder has $BUILDER_DIRTY uncommitted files; the manifest records that"
+else
+  BUILDER_COMMIT=""; say "warning: the builder is not a Git checkout; the manifest records no builder commit"
+fi
+step "builder $BUILDER_VERSION ${BUILDER_COMMIT:-(no Git checkout)}, image $NAME, workspace $WORK"
+
+# 3. Disk: a copy of the source image, enlarged. cloud-init grows the root filesystem at first boot.
+step "preparing a $DISK_GIB GiB disk"
+cp -c "$IMG" "$WORK/disk.qcow2" 2>/dev/null || cp "$IMG" "$WORK/disk.qcow2"
+[ "$(qemu-img info --output=json "$WORK/disk.qcow2" | jq -r .format)" = qcow2 ] || die "the source image is not a qcow2 disk"
+qemu-img resize -q "$WORK/disk.qcow2" "${DISK_GIB}G"
+
+# 4. Build seed: the given document, unchanged, plus a second part with the temporary build account.
+# Both parts are cloud-config; the builder's part is appended to lists and never replaces a key.
+ssh-keygen -q -t ed25519 -N '' -C "build-$STAMP" -f "$WORK/build_key"
+cat > "$WORK/builder-access.cloud-config" <<'ACCESS'
+#cloud-config
+# Temporary build account of the image builder. Removed again when the image is sealed.
+merge_how:
+  - name: list
+    settings: [append]
+  - name: dict
+    settings: [no_replace, recurse_list]
+users:
+  - name: builder
+    gecos: Temporary build account
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "@BUILD_SSH_KEY@"
+ACCESS
+ACCESS_SHA=$(sha256_of "$WORK/builder-access.cloud-config")
+{
+  printf 'Content-Type: multipart/mixed; boundary="BUILDER-PART-BOUNDARY"\nMIME-Version: 1.0\n\n'
+  printf -- '--BUILDER-PART-BOUNDARY\nContent-Type: text/cloud-config; charset="utf-8"\nMIME-Version: 1.0\nContent-Disposition: attachment; filename="cloud-init.yaml"\n\n'
+  cat "$CLOUD_INIT"; printf '\n'
+  printf -- '--BUILDER-PART-BOUNDARY\nContent-Type: text/cloud-config; charset="utf-8"\nMIME-Version: 1.0\nContent-Disposition: attachment; filename="builder-access.yaml"\n\n'
+  sed "s|@BUILD_SSH_KEY@|$(cat "$WORK/build_key.pub")|" "$WORK/builder-access.cloud-config"
+  printf -- '--BUILDER-PART-BOUNDARY--\n'
+} > "$WORK/seed/user-data"
+printf 'instance-id: build-%s\nlocal-hostname: build\n' "$(uuidgen | tr 'A-F' 'a-f')" > "$WORK/seed/meta-data"
+printf 'version: 2\nethernets:\n  primary:\n    match:\n      name: "en*"\n    dhcp4: true\n' > "$WORK/seed/network-config"
+make_seed "$WORK/seed" "$WORK/seed.iso"
+rm -f "$WORK/seed/user-data"
+step "build seed: cloud-init document sha256 $CLOUD_INIT_SHA, builder access part sha256 $ACCESS_SHA (before the key is filled in)"
+
+# 5. Build machine in stock UTM.
+PORT=$(free_port)
+step "creating the build machine in UTM ($CORES cores, $MEMORY MiB, virtio-gpu-gl-pci, emulated network)"
+VM=$(utm create "build-$NAME-$STAMP" aarch64 "$MEMORY" "$CORES" virtio-gpu-gl-pci "$WORK/disk.qcow2" "$WORK/seed.iso" "$PORT")
+rm -f "$WORK/seed.iso"   # UTM imported its own copy into the build machine
+utm start "$VM"
+g() { guest_ssh "$WORK/build_key" "$PORT" "$WORK/known_hosts" builder "$@"; }
+step "waiting for SSH on 127.0.0.1:$PORT"
+wait_ssh 600 g || die "the build machine did not answer on SSH"
+step "provisioning with cloud-init"
+g 'sudo cloud-init status --wait >/dev/null 2>&1; sudo cloud-init status --long' > "$WORK/cloud-init-status.txt" 2>&1 || true
+if ! grep -q '^status: done' "$WORK/cloud-init-status.txt" || grep -q '^extended_status: error' "$WORK/cloud-init-status.txt"; then
+  cat "$WORK/cloud-init-status.txt" >&2
+  g 'sudo tail -60 /var/log/cloud-init-output.log' >&2 || true
+  die "build provisioning did not finish cleanly"
+fi
+g 'sudo cloud-init schema --system' > "$WORK/cloud-init-schema.txt" 2>&1 || { cat "$WORK/cloud-init-schema.txt" >&2; die "the provisioned cloud-init configuration does not validate"; }
+
+# 6. Facts and gates: the right source, GPU support, Docker, Compose, SSH.
+step "recording versions and checking the provisioned machine"
+g 'sudo sh -s' < "$UBUNTU_DIR/guest/facts.sh" > "$WORK/facts.txt"
+g "dpkg-query -W -f '\${Package}\t\${Version}\n'" > "$WORK/packages.tsv"
+fact() { awk -F= -v k="$1" '$1 == k {sub(/^[^=]*=/, ""); print}' "$WORK/facts.txt"; }
+[ "$(fact cloud_image_serial)" = "$SERIAL" ] || die "the booted image reports serial '$(fact cloud_image_serial)', not --serial $SERIAL"
+[ "$(fact architecture)" = aarch64 ] || die "unexpected guest architecture $(fact architecture)"
+[ -n "$(fact docker)" ] || die "Docker Engine is missing"
+[ -n "$(fact compose)" ] || die "Docker Compose is missing"
+[ -n "$(fact openssh_server)" ] || die "the OpenSSH server is missing"
+[ -n "$(fact render_node)" ] || die "no GPU render node in the guest"
+case "$(fact vulkan_device)" in *Venus*) ;; *) die "Vulkan does not see the virtual GPU (Venus): '$(fact vulkan_device)'" ;; esac
+[ "$(fact docker_images)" = 0 ] || die "container images are present after provisioning; the base must not carry any"
+step "guest: $(fact os), kernel $(fact kernel), Docker $(fact docker), Compose $(fact compose), Vulkan device $(fact vulkan_device)"
+
+# 7. Seal and power off.
+step "sealing"
+g 'cat > /tmp/seal.sh' < "$UBUNTU_DIR/guest/seal.sh"
+g 'sudo install -m 0700 /tmp/seal.sh /root/seal.sh && rm /tmp/seal.sh && sudo systemd-run --quiet --unit image-seal sh -c "sh /root/seal.sh; rm -f /root/seal.sh"' || true
+wait_status "$VM" stopped 300 || die "the build machine did not power off after sealing"
+
+# 8. Bundle: keep UTM's own configuration; drop the seed drive and the port forward; export.
+step "exporting the bundle from UTM"
+utm strip "$VM" "$NAME"
+utm describe "$VM" > "$WORK/utm-configuration.txt"
+rm -rf "$WORK/export.utm"
+utm export "$VM" "$WORK/export.utm"
+for _ in $(seq 120); do [ -f "$WORK/export.utm/config.plist" ] && break; sleep 1; done
+[ -f "$WORK/export.utm/config.plist" ] || die "UTM did not export the bundle"
+utm delete "$VM"; VM=""
+
+# 9. Compact the disk; check that nothing of the build or of a running machine is in the bundle.
+# UTM saves a screenshot of the display into the bundle when a machine stops. It is not part of the image.
+if [ -e "$WORK/export.utm/screenshot.png" ]; then rm -f "$WORK/export.utm/screenshot.png"; step "removed UTM's screenshot.png from the bundle"; fi
+step "compacting the disk"
+DISKS=("$WORK/export.utm/Data/"*.qcow2)
+[ ${#DISKS[@]} = 1 ] && [ -f "${DISKS[0]}" ] || die "expected exactly one disk in the exported bundle"
+qemu-img convert -c -O qcow2 "${DISKS[0]}" "${DISKS[0]}.compact" && mv "${DISKS[0]}.compact" "${DISKS[0]}"
+qemu-img check -q "${DISKS[0]}"
+EXTRA=$(cd "$WORK/export.utm" && find . -mindepth 1 ! -path ./config.plist ! -path ./Data ! -path "./Data/$(basename "${DISKS[0]}")" ! -path ./Data/efi_vars.fd)
+[ -z "$EXTRA" ] || die "unexpected files in the exported bundle: $EXTRA"
+[ -z "$(find "$WORK/export.utm" -type l)" ] || die "symlinks in the exported bundle"
+
+# 10. Seal the bundle in place (read-only) and record its digest.
+step "sealing the bundle"
+mv "$WORK/export.utm" "$BUNDLE"
+xattr -cr "$BUNDLE" 2>/dev/null || true
+chmod -R a-w "$BUNDLE"
+tree_listing "$BUNDLE" > "$WORK/bundle.sha256"
+TREE_SHA=$(shasum -a 256 "$WORK/bundle.sha256" | awk '{print $1}')
+
+# 11. Archive: <os>-<release>-<arch>-<revision>-utm.zip with the explicit directory entry <name>.utm/ first.
+# Files are stored uncompressed (the disk is compressed already), with owner-writable modes and a fixed
+# time, so that the archive depends only on the bundle's bytes.
+step "writing $NAME-utm.zip"
+STAGE="$WORK/archive"; rm -rf "$STAGE"; mkdir -p "$STAGE"
+cp -cR "$BUNDLE" "$STAGE/" 2>/dev/null || cp -R "$BUNDLE" "$STAGE/"
+chmod -R u+w "$STAGE"
+find "$STAGE" -type d -exec chmod 0755 {} +
+find "$STAGE" -type f -exec chmod 0644 {} +
+find "$STAGE" -exec touch -h -t "${SERIAL:0:8}0000" {} +
+( cd "$STAGE" && { printf '%s\n' "$NAME.utm/" "$NAME.utm/config.plist" "$NAME.utm/Data/"
+                   find "$NAME.utm/Data" -type f | LC_ALL=C sort; } | TZ=UTC zip -X -0 -q -@ "$ZIP" )
+rm -rf "$STAGE"
+"$SHARED_DIR/check-archive" "$ZIP" > "$WORK/check-archive.txt" || { cat "$WORK/check-archive.txt" >&2; die "the archive failed its own checks"; }
+ZIP_SHA=$(sha256_of "$ZIP"); ZIP_BYTES=$(bytes_of "$ZIP")
+zipinfo -l "$ZIP" > "$WORK/zip-entries.txt"
+chmod a-w "$ZIP"
+
+# 12. Manifest and SHA256SUMS.
+step "writing the manifest"
+( cd "$UBUNTU_DIR/guest" && shasum -a 256 seal.sh facts.sh ) > "$WORK/guest-scripts.sha256"
+jq -n \
+  --arg name "$NAME" --arg os "$OS" --arg release "$RELEASE" --arg arch "$ARCH" --arg revision "$REVISION" \
+  --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson seconds "$(( $(now) - T0 ))" \
+  --arg url "$URL" --arg serial "$SERIAL" --arg sha "$SHA" --argjson src_bytes "$(bytes_of "$IMG")" \
+  --arg checksum_check "$CHECKSUM_CHECK" \
+  --arg ci_name "$(basename "$CLOUD_INIT")" --arg ci_sha "$CLOUD_INIT_SHA" --arg access_sha "$ACCESS_SHA" \
+  --arg source_commit "$SOURCE_COMMIT" \
+  --arg builder_commit "$BUILDER_COMMIT" --argjson builder_dirty "$BUILDER_DIRTY" --arg builder_version "$BUILDER_VERSION" \
+  --rawfile guest_scripts "$WORK/guest-scripts.sha256" \
+  --argjson tools "$(tool_versions_json)" \
+  --argjson disk_gib "$DISK_GIB" --argjson memory "$MEMORY" --argjson cores "$CORES" \
+  --arg bundle "$NAME.utm" --arg tree_sha "$TREE_SHA" \
+  --argjson bundle_bytes "$(find "$BUNDLE" -type f -exec stat -f %z {} + | awk '{s+=$1} END {print s}')" \
+  --rawfile bundle_files "$WORK/bundle.sha256" \
+  --arg zip "$NAME-utm.zip" --arg zip_sha "$ZIP_SHA" --argjson zip_bytes "$ZIP_BYTES" \
+  --rawfile utmcfg "$WORK/utm-configuration.txt" --rawfile facts "$WORK/facts.txt" --rawfile packages "$WORK/packages.tsv" \
+  '{
+    name: $name, os: $os, release: $release, arch: $arch, revision: $revision,
+    built_utc: $built, build_seconds: $seconds,
+    source: {url: $url, serial: $serial, sha256: $sha, bytes: $src_bytes, checksum_check: $checksum_check},
+    inputs: {cloud_init: {file: $ci_name, sha256: $ci_sha},
+             builder_access_part_sha256: $access_sha,
+             source_repository_commit: (if $source_commit == "" then null else $source_commit end)},
+    builder: {version: $builder_version, commit: (if $builder_commit == "" then null else $builder_commit end),
+              uncommitted_files: $builder_dirty,
+              guest_scripts: ($guest_scripts | split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add)},
+    tools: $tools,
+    hardware: {architecture: "aarch64", cpu_cores: $cores, memory_mib: $memory, disk_gib: $disk_gib,
+               display: "virtio-gpu-gl-pci", network: "emulated", backend: "QEMU", uefi: true, hypervisor: true},
+    bundle: {name: $bundle, tree_sha256: $tree_sha, bytes: $bundle_bytes,
+             digest_method: "SHA-256 over the sorted `shasum -a 256` lines of every file in the bundle",
+             files: ($bundle_files | split("\n") | map(select(length > 0) | split("  ") | {path: (.[1] | ltrimstr("./")), sha256: .[0]}))},
+    archive: {file: $zip, sha256: $zip_sha, bytes: $zip_bytes, compression: "stored",
+              entries: ([($bundle + "/"), ($bundle + "/config.plist"), ($bundle + "/Data/")] + ($bundle_files | split("\n") | map(select(length > 0) | split("  ")[1] | ltrimstr("./") | select(startswith("Data/")) | $bundle + "/" + .) | sort))},
+    utm_configuration: ($utmcfg | split("\n") | map(select(length > 0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add),
+    guest: ($facts | split("\n") | map(select(length > 0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add),
+    packages: ($packages | split("\n") | map(select(length > 0) | split("\t") | {(.[0]): .[1]}) | add)
+  }' > "$MANIFEST"
+chmod a-w "$MANIFEST"
+( cd "$OUT" && shasum -a 256 "$NAME-utm.zip" "$NAME.manifest.json" ) > "$OUT/SHA256SUMS"
+step "done"
+mkdir -p "$OUT/logs"
+cp "$LOG" "$WORK/check-archive.txt" "$WORK/zip-entries.txt" "$WORK/cloud-init-status.txt" "$WORK/cloud-init-schema.txt" \
+   "$WORK/utm-configuration.txt" "$OUT/logs/"
+[ $KEEP -eq 1 ] || rm -rf "$WORK"
+echo "bundle    $BUNDLE  (tree sha256 $TREE_SHA)"
+echo "archive   $ZIP  ($ZIP_BYTES bytes)"
+echo "sha256    $ZIP_SHA"
+echo "manifest  $MANIFEST"

@@ -1,0 +1,290 @@
+#!/bin/bash
+# Verifies a UTM VM archive made by builder/ubuntu/build on this Mac, the way an operator would use it:
+# check the archive digest and its entries before extraction, extract it into a fresh folder, import the
+# extracted bundle into stock UTM, give it new first-boot data, boot it and check it. Copies are tested
+# one at a time and removed from UTM afterwards. Run `verify --help` for the options.
+. "$(cd "$(dirname "$0")/../shared" && pwd -P)/lib.sh"
+
+usage() {
+  cat <<'U'
+usage: builder/ubuntu/verify --archive <name>-utm.zip --manifest <name>.manifest.json [options]
+
+  --archive <zip>        the archive to test
+  --manifest <json>      its build manifest: expected archive SHA-256, bundle digest and hardware
+  --sha256 <hex>         expected archive SHA-256 instead of the manifest's (both must agree if both given)
+  --sealed <bundle.utm>  the sealed bundle the archive was made from; checked unchanged at the end
+  --copies <n>           number of fresh copies, tested one after another (default 2)
+  --work <folder>        new folder for extractions, keys and results (default $UTM_DATA/work/verify-<time>)
+  --gguf <file>          small GGUF model for the GPU workload check (recommended; without it that check is skipped)
+  --llama-image <ref>    llama.cpp Vulkan server image of the GPU workload check (default: pinned upstream b13499)
+  --compose-image <ref>  image of the container egress check (default alpine:3.22)
+  --probe-url <url>      public HTTPS address the Compose check fetches (default https://cloud-images.ubuntu.com/)
+  --keep                 keep the copies in UTM and their extractions after the test
+U
+}
+
+UTM_DATA=${UTM_DATA:-$HOME/utm-data}
+ZIP=""; MANIFEST=""; WANT_SHA=""; SEALED=""; COPIES=2; WORK=""; KEEP=0
+COMPOSE_IMAGE=alpine:3.22; PROBE_URL=https://cloud-images.ubuntu.com/; GGUF=""
+LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp@sha256:6a949aba52dc697ade078d4a6348eb5f15e1f396d226ab8e5d2a17c624a418e8
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --archive) ZIP=$2; shift 2 ;;
+    --manifest) MANIFEST=$2; shift 2 ;;
+    --sha256) WANT_SHA=$2; shift 2 ;;
+    --sealed) SEALED=${2%/}; shift 2 ;;
+    --copies) COPIES=$2; shift 2 ;;
+    --work) WORK=$2; shift 2 ;;
+    --compose-image) COMPOSE_IMAGE=$2; shift 2 ;;
+    --gguf) GGUF=$2; shift 2 ;;
+    --llama-image) LLAMA_IMAGE=$2; shift 2 ;;
+    --probe-url) PROBE_URL=$2; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    --version) echo "$BUILDER_VERSION"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+[ -f "$ZIP" ] || die "--archive must name a file"
+[ -f "$MANIFEST" ] || die "--manifest must name the build manifest"
+[[ "$COPIES" =~ ^[1-9]$ ]] || die "--copies must be 1 to 9"
+[ -z "$GGUF" ] || [ -f "$GGUF" ] || die "--gguf must name a file"
+need osascript hdiutil ssh ssh-keygen jq shasum unzip zipinfo plutil uuidgen nc
+need_utm
+
+M_SHA=$(jq -er .archive.sha256 "$MANIFEST"); M_TREE=$(jq -er .bundle.tree_sha256 "$MANIFEST")
+BUNDLE_NAME=$(jq -er .bundle.name "$MANIFEST"); NAME=$(jq -er .name "$MANIFEST")
+[ -z "$WANT_SHA" ] || [ "$WANT_SHA" = "$M_SHA" ] || die "--sha256 differs from the manifest's archive digest"
+[ "$(basename "$ZIP")" = "$(jq -er .archive.file "$MANIFEST")" ] || die "the archive file name differs from the manifest's"
+WANT_SHA=$M_SHA
+
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+WORK=${WORK:-$UTM_DATA/work/verify-$NAME-$STAMP}
+[ -e "$WORK" ] && die "$WORK exists already; verification uses a new folder"
+mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd -P)
+LOG="$WORK/verify.log"; RESULTS="$WORK/results.tsv"; : > "$RESULTS"
+T0=$(now)
+step() { say "[$(( $(now) - T0 ))s] $*"; echo "[$(( $(now) - T0 ))s] $*" >> "$LOG"; }
+FAIL=0
+check() { # <copy> <name> <observed> <expected>
+  local line
+  if [ "$3" = "$4" ]; then line=$(printf 'ok\t%s\t%s\t%s' "$1" "$2" "$3")
+  else line=$(printf 'FAIL\t%s\t%s\t%s (expected %s)' "$1" "$2" "$3" "$4"); FAIL=1; fi
+  printf '%s\n' "$line" >> "$RESULTS"; printf '%s\n' "$line" >&2
+}
+record() { printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RESULTS"; printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >&2; }
+
+IDS=()
+cleanup() {
+  local rc=$? id
+  for id in ${IDS[@]+"${IDS[@]}"}; do
+    [ "$(utm status "$id" 2>/dev/null)" = stopped ] || { utm stop "$id" force >/dev/null 2>&1 || true; wait_status "$id" stopped 30 || true; }
+    [ $KEEP -eq 1 ] || utm delete "$id" >/dev/null 2>&1 || true
+  done
+  [ $KEEP -eq 1 ] || rm -rf "$WORK"/copy-*/extract "$WORK"/copy-*/seed.iso
+  [ $rc -eq 0 ] || say "verification stopped with an error; results so far: $RESULTS"
+}
+trap cleanup EXIT
+
+step "builder $BUILDER_VERSION; UTM $(utm version); archive $(basename "$ZIP")"
+[ -z "$(utm list | awk -F'\t' '$3 != "stopped" && NF >= 3')" ] || die "another virtual machine is running in UTM; stop it first (one machine at a time)"
+
+# 1. Before extraction: the archive digest and its entries.
+step "checking the archive digest and its entries"
+"$SHARED_DIR/check-archive" "$ZIP" --sha256 "$WANT_SHA" > "$WORK/check-archive.txt" || true
+cat "$WORK/check-archive.txt" >> "$LOG"
+check archive "digest and entries (check-archive)" "$(tail -1 "$WORK/check-archive.txt" | awk '{print $1}')" PASS
+[ $FAIL -eq 0 ] || die "the archive is rejected; nothing was extracted"
+zipinfo -l "$ZIP" > "$WORK/zip-entries.txt"
+
+# Facts of a running copy, as key=value lines.
+FACTS='
+echo "hostname=$(hostname)"
+echo "machine_id=$(cat /etc/machine-id)"
+echo "instance_id=$(cloud-init query instance-id 2>/dev/null || cat /var/lib/cloud/data/instance-id)"
+echo "cloud_init_status=$(cloud-init status | awk "/^status:/ {print \$2}")"
+echo "cloud_init_instances=$(ls /var/lib/cloud/instances | wc -l)"
+echo "boots_in_journal=$(journalctl --list-boots --no-pager 2>/dev/null | grep -c .)"
+echo "host_key_ed25519=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk "{print \$2}")"
+echo "build_account=$(getent passwd builder >/dev/null && echo present || echo absent)"
+echo "root_device=$(findmnt -no SOURCE /)"
+echo "root_mode=$(findmnt -no OPTIONS / | cut -d, -f1)"
+echo "root_size_kb=$(df -k --output=size / | tail -1 | tr -d " ")"
+echo "disk=$(lsblk -dno NAME,SIZE /dev/vda 2>/dev/null | tr -s " " ":")"
+echo "seed_files=$(ls /var/lib/cloud/seed 2>/dev/null | tr "\n" " ")"
+echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null)"
+echo "compose=$(docker compose version --short 2>/dev/null)"
+echo "vulkan_device=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceName/ {print \$2; exit}")"
+echo "vulkan_device_type=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceType/ {print \$2; exit}")"
+echo "vulkan_driver=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/driverName/ {print \$2; exit}")"
+echo "firewall_tables=$(sudo nft list tables 2>/dev/null | awk "{printf \"%s%s %s\", (NR>1?\",\":\"\"), \$2, \$3}")"
+'
+fact() { awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print}' "$1"; }
+
+# The Compose check: one service, a public image, a fetch of a public HTTPS address from inside the container.
+compose_file() {
+  cat <<C
+services:
+  probe:
+    image: $COMPOSE_IMAGE
+    command: ["sh", "-c", "wget -q -S -O /dev/null '$PROBE_URL' 2>&1 | awk '/HTTP\\\\// {s=\$\$2} END {print \"http_status=\" s}'"]
+C
+}
+
+gpu_compose_file() {
+  cat <<C
+services:
+  llama:
+    image: $LLAMA_IMAGE
+    platform: linux/arm64
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    volumes:
+      - /var/lib/gpu-check:/models:ro
+    environment:
+      LLAMA_ARG_MODEL: /models/model.gguf
+      LLAMA_ARG_N_GPU_LAYERS: "99"
+      LLAMA_ARG_DEVICE: Vulkan0
+      LLAMA_ARG_CTX_SIZE: "2048"
+      LLAMA_ARG_LOG_VERBOSITY: "4"
+    ports:
+      - "127.0.0.1:8080:8080"
+C
+}
+
+# 2. Copies, one at a time.
+for i in $(seq "$COPIES"); do
+  C="copy$i"; D="$WORK/copy-$i"; mkdir -p "$D/seed"
+  step "$C: extracting into a new folder"
+  unzip -q "$ZIP" -d "$D/extract"
+  [ "$(ls "$D/extract")" = "$BUNDLE_NAME" ] || die "$C: the extraction holds $(ls "$D/extract"), not $BUNDLE_NAME"
+  check "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
+
+  # New first-boot data: a key, an instance identity and a user only this copy has.
+  ssh-keygen -q -t ed25519 -N '' -C "$NAME-$C" -f "$D/key"
+  HOST="$NAME-$C"; HOST=${HOST//./-}
+  cat > "$D/seed/user-data" <<UD
+#cloud-config
+hostname: $HOST
+ssh_pwauth: false
+users:
+  - name: ubuntu
+    groups: [adm, sudo, docker, render, video]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "$(cat "$D/key.pub")"
+UD
+  printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$HOST" "$(uuidgen | tr 'A-F' 'a-f')" "$HOST" > "$D/seed/meta-data"
+  printf 'version: 2\nethernets:\n  primary:\n    match:\n      name: "en*"\n    dhcp4: true\n' > "$D/seed/network-config"
+  make_seed "$D/seed" "$D/seed.iso"
+
+  step "$C: importing the extracted bundle into UTM"
+  ID=$(utm import "$D/extract/$BUNDLE_NAME"); IDS+=("$ID")
+  record "$C" "UTM identifier" "$ID"
+  PORT=$(free_port); MAC=$(new_mac)
+  utm personalize "$ID" "$HOST" "$MAC" "$PORT" "$D/seed.iso"
+  utm describe "$ID" > "$D/utm-configuration.txt"
+  check "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$(jq -r .hardware.memory_mib "$MANIFEST")"
+  check "$C" "display" "$(fact "$D/utm-configuration.txt" display)" virtio-gpu-gl-pci
+  check "$C" "drives (disk and seed)" "$(fact "$D/utm-configuration.txt" drives)" 2
+  echo "$ID" > "$D/id"; echo "$PORT" > "$D/port"
+
+  step "$C: starting"
+  S0=$(now); utm start "$ID"
+  gs() { guest_ssh "$D/key" "$PORT" "$D/known_hosts" ubuntu "$@"; }
+  wait_ssh 600 gs || die "$C did not answer on SSH"
+  record "$C" "first SSH after seconds" "$(( $(now) - S0 ))"
+  gs 'cloud-init status --wait >/dev/null 2>&1; true'
+  record "$C" "first boot complete after seconds" "$(( $(now) - S0 ))"
+  gs 'sudo sh -s' <<< "$FACTS" > "$D/facts.txt"
+  cat "$D/facts.txt" >> "$LOG"
+  check "$C" "cloud-init" "$(fact "$D/facts.txt" cloud_init_status)" done
+  check "$C" "cloud-init instances" "$(fact "$D/facts.txt" cloud_init_instances | tr -d ' ')" 1
+  check "$C" "hostname from the new first-boot data" "$(fact "$D/facts.txt" hostname)" "$HOST"
+  check "$C" "instance id from the new first-boot data" "$(fact "$D/facts.txt" instance_id)" "$(awk '/instance-id/ {print $2}' "$D/seed/meta-data")"
+  check "$C" "build account" "$(fact "$D/facts.txt" build_account)" absent
+  check "$C" "root filesystem writable" "$(fact "$D/facts.txt" root_mode)" rw
+  check "$C" "Vulkan device is the virtual GPU (Venus)" "$(fact "$D/facts.txt" vulkan_device | grep -c Venus)" 1
+  check "$C" "Vulkan device type" "$(fact "$D/facts.txt" vulkan_device_type)" PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+  record "$C" "Vulkan device" "$(fact "$D/facts.txt" vulkan_device) / $(fact "$D/facts.txt" vulkan_driver)"
+  record "$C" "machine id" "$(fact "$D/facts.txt" machine_id)"
+  MID_FROM_UTM=no; [ "$(fact "$D/facts.txt" machine_id)" = "$(echo "$ID" | tr -d - | tr 'A-F' 'a-f')" ] && MID_FROM_UTM=yes
+  record "$C" "machine id equals the UTM identifier (firmware UUID)" "$MID_FROM_UTM"
+  record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
+  record "$C" "Docker / Compose" "$(fact "$D/facts.txt" docker) / $(fact "$D/facts.txt" compose)"
+
+  # Hardware Vulkan execution: llama.cpp's Vulkan server under Docker Compose with the render node mapped,
+  # every layer offloaded to the virtual GPU, and a useful answer from the loopback API.
+  if [ -n "$GGUF" ]; then
+    step "$C: GPU workload (llama.cpp Vulkan under Docker Compose)"
+    gs 'sudo mkdir -p /var/lib/gpu-check && sudo tee /var/lib/gpu-check/model.gguf >/dev/null' < "$GGUF"
+    check "$C" "model copied into the copy" "$(gs 'sha256sum /var/lib/gpu-check/model.gguf' | awk '{print $1}')" "$(sha256_of "$GGUF")"
+    gpu_compose_file | gs 'mkdir -p ~/gpu-check && cat > ~/gpu-check/compose.yaml'
+    G0=$(now)
+    gs 'cd ~/gpu-check && docker compose up -d --quiet-pull 2>&1 | tail -3' >> "$LOG" 2>&1 || true
+    for _ in $(seq 300); do gs 'curl -sf http://127.0.0.1:8080/health >/dev/null' 2>/dev/null && break; sleep 1; done
+    record "$C" "GPU workload healthy after seconds (image pull included)" "$(( $(now) - G0 ))"
+    gs 'curl -s http://127.0.0.1:8080/completion -H "Content-Type: application/json" -d "{\"prompt\": \"The capital of France is\", \"n_predict\": 12, \"temperature\": 0}"' > "$D/completion.json" 2>&1 || true
+    gs 'cd ~/gpu-check && docker compose logs --no-color 2>&1' > "$D/gpu-workload.log" 2>&1 || true
+    gs 'cd ~/gpu-check && docker compose down >/dev/null 2>&1' || true
+    OFF=$(grep -Eo 'offloaded [0-9]+/[0-9]+ layers to GPU' "$D/gpu-workload.log" | tail -1 || true)
+    DEV=$(grep -Eo 'using device Vulkan0 \([^)]*\)' "$D/gpu-workload.log" | tail -1 || true)
+    record "$C" "answer" "$(jq -r '.content // "none"' "$D/completion.json" 2>/dev/null | tr '\n' ' ' | cut -c1-80)"
+    record "$C" "tokens per second" "$(jq -r '.timings.predicted_per_second // "none"' "$D/completion.json" 2>/dev/null)"
+    check "$C" "llama.cpp uses the virtual GPU (Venus)" "$(echo "$DEV" | grep -c 'Virtio-GPU Venus' || true)" 1
+    record "$C" "device" "$DEV"
+    check "$C" "all layers offloaded to the GPU" "$(echo "$OFF" | awk -F'[ /]' '{print ($2 == $3 && $2 > 0)}')" 1
+    record "$C" "offload" "$OFF"
+    check "$C" "useful answer from the API" "$(jq -r '.content // ""' "$D/completion.json" 2>/dev/null | grep -c Paris || true)" 1
+  else
+    record "$C" "GPU workload" "skipped: no --gguf"
+  fi
+
+  # Container egress: a public image, run through Docker Compose, reaching a public address.
+  step "$C: container egress under Docker Compose"
+  compose_file | gs 'mkdir -p ~/compose-check && cat > ~/compose-check/compose.yaml'
+  gs 'cd ~/compose-check && docker compose up --abort-on-container-exit --exit-code-from probe 2>&1; echo "exit=$?"; docker compose down -v >/dev/null 2>&1' > "$D/compose.txt" 2>&1 || true
+  cat "$D/compose.txt" >> "$LOG"
+  check "$C" "Compose service ran" "$(grep -c '^exit=0$' "$D/compose.txt")" 1
+  check "$C" "container reached a public HTTPS address" "$(grep -o 'http_status=[0-9]*' "$D/compose.txt" | tail -1)" "http_status=200"
+
+  # The copy's own disk: write a marker and data, and look for the markers of earlier copies.
+  gs "echo $C | sudo tee /var/lib/copy-marker >/dev/null && sudo dd if=/dev/urandom of=/var/tmp/write-test bs=1M count=64 status=none && sync && sha256sum /var/tmp/write-test | cut -c1-16" > "$D/write.txt"
+  record "$C" "64 MiB written to the copy's disk, sha256 prefix" "$(cat "$D/write.txt")"
+  check "$C" "marker of this copy only" "$(gs 'cat /var/lib/copy-marker')" "$C"
+
+  step "$C: shutting down"
+  gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
+  wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+done
+
+# 3. Independence: identities differ between copies, and each copy kept its own disk.
+if [ "$COPIES" -ge 2 ]; then
+  for k in machine_id host_key_ed25519 instance_id hostname; do
+    n=$(for i in $(seq "$COPIES"); do fact "$WORK/copy-$i/facts.txt" "$k"; done | sort -u | wc -l | tr -d ' ')
+    check all "distinct $k across copies" "$n" "$COPIES"
+  done
+  ids=$(for i in $(seq "$COPIES"); do cat "$WORK/copy-$i/id"; done | sort -u | wc -l | tr -d ' ')
+  check all "distinct UTM identifiers" "$ids" "$COPIES"
+  step "copy1: starting again to check that its disk kept its own data"
+  D="$WORK/copy-1"; ID=$(cat "$D/id"); PORT=$(cat "$D/port")
+  gs() { guest_ssh "$D/key" "$PORT" "$D/known_hosts" ubuntu "$@"; }
+  utm start "$ID"; wait_ssh 600 gs || die "copy1 did not answer on SSH after a restart"
+  check copy1 "marker after a restart (no other copy wrote this disk)" "$(gs 'cat /var/lib/copy-marker')" copy1
+  check copy1 "data written before the restart" "$(gs 'sha256sum /var/tmp/write-test | cut -c1-16')" "$(cat "$D/write.txt")"
+  check copy1 "same SSH host key after a restart" "$(gs 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' | awk '{print $2}')" "$(fact "$D/facts.txt" host_key_ed25519)"
+  check copy1 "cloud-init instances after a restart" "$(gs 'ls /var/lib/cloud/instances | wc -l' | tr -d ' ')" 1
+  gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
+  wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+fi
+
+# 4. The tested bytes are unchanged.
+check archive "archive sha256 after the test" "$(sha256_of "$ZIP")" "$WANT_SHA"
+[ -z "$SEALED" ] || check sealed "sealed bundle digest after the test" "$(tree_digest "$SEALED")" "$M_TREE"
+
+step "finished"
+SKIP=""; [ -n "$GGUF" ] || SKIP=" (GPU workload skipped: no --gguf)"
+if [ $FAIL -eq 0 ]; then echo "PASS  $(grep -c '^ok' "$RESULTS") checks$SKIP; results $RESULTS"; else echo "FAIL  see $RESULTS"; fi
+exit "$FAIL"
