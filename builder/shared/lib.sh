@@ -43,6 +43,22 @@ new_mac() {
   printf '52:54:%s:%s:%s:%s\n' "${h:0:2}" "${h:2:2}" "${h:4:2}" "${h:6:2}" | tr 'a-f' 'A-F'
 }
 
+# identity_gate <vm uuid> <its MACs> <taken uuids> <taken MACs>
+# Hardware identity of a new VM before its first start. Lists are separated by commas or spaces; the
+# comparison ignores case and dashes. Prints "ok" or the first reason to refuse, and fails on refusal.
+identity_gate() {
+  local norm u m t
+  norm() { printf '%s\n' "$1" | tr ', ' '\n\n' | tr 'A-F' 'a-f' | tr -d '-' | grep -v '^$' || true; }
+  u=$(norm "$1")
+  [ -n "$u" ] && [ "$(printf '%s\n' "$u" | wc -l | tr -d ' ')" = 1 ] || { echo "refused: no single VM UUID"; return 1; }
+  [ -n "$(norm "$2")" ] || { echo "refused: no MAC address"; return 1; }
+  for t in $(norm "$3"); do [ "$t" != "$u" ] || { echo "refused: reused VM UUID"; return 1; }; done
+  m=$(norm "$2")
+  [ "$(printf '%s\n' "$m" | sort | uniq -d)" = "" ] || { echo "refused: the same MAC on two adapters"; return 1; }
+  for t in $(norm "$4"); do printf '%s\n' "$m" | grep -qx "$t" && { echo "refused: reused MAC address"; return 1; }; done
+  echo ok
+}
+
 wait_status() { # <vm id> <status> <seconds>
   local i
   for i in $(seq "$3"); do

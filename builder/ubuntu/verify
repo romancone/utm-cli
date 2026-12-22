@@ -3,7 +3,8 @@
 # check the archive digest and its entries before extraction, extract it into a fresh folder, import the
 # extracted bundle into stock UTM, give it new first-boot data, boot it and check it. Copies are tested
 # one at a time, and each is removed from UTM before the next import, so every import is a first import of
-# the archive. Run `verify --help` for the options.
+# the archive. With --clone it imports the archive once as a template that never starts, and makes each
+# copy with UTM's Clone before first boot instead. Run `verify --help` for the options.
 . "$(cd "$(dirname "$0")/../shared" && pwd -P)/lib.sh"
 
 usage() {
@@ -22,11 +23,15 @@ usage: builder/ubuntu/verify --archive <name>-utm.zip --manifest <name>.manifest
   --probe-url <url>      public HTTPS address the Compose check fetches (default https://cloud-images.ubuntu.com/)
   --keep                 keep the copies in UTM and their extractions; later imports then find an earlier
                          copy with the same identifier, and UTM gives them a new one
+  --clone                import the archive once as a template without first-boot data and never start it;
+                         make each copy with UTM's Clone, check its VM UUID and MAC addresses against the
+                         template and the earlier copies before its first start, and check that the copies'
+                         identities differ. Checks identity only: no GPU workload and no Compose check
 U
 }
 
 UTM_DATA=${UTM_DATA:-$HOME/utm-data}
-ZIP=""; MANIFEST=""; WANT_SHA=""; SEALED=""; COPIES=2; WORK=""; KEEP=0
+ZIP=""; MANIFEST=""; WANT_SHA=""; SEALED=""; COPIES=2; WORK=""; KEEP=0; CLONE=0
 COMPOSE_IMAGE=alpine:3.22; PROBE_URL=https://cloud-images.ubuntu.com/; GGUF=""
 LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp@sha256:6a949aba52dc697ade078d4a6348eb5f15e1f396d226ab8e5d2a17c624a418e8
 while [ $# -gt 0 ]; do
@@ -42,6 +47,7 @@ while [ $# -gt 0 ]; do
     --llama-image) LLAMA_IMAGE=$2; shift 2 ;;
     --probe-url) PROBE_URL=$2; shift 2 ;;
     --keep) KEEP=1; shift ;;
+    --clone) CLONE=1; shift ;;
     --version) echo "$BUILDER_VERSION"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
@@ -51,6 +57,7 @@ done
 [ -f "$MANIFEST" ] || die "--manifest must name the build manifest"
 [[ "$COPIES" =~ ^[1-9]$ ]] || die "--copies must be 1 to 9"
 [ -z "$GGUF" ] || [ -f "$GGUF" ] || die "--gguf must name a file"
+[ $CLONE -eq 0 ] || [ -z "$GGUF" ] || die "--clone checks identities only; it runs no GPU workload, so --gguf does not apply"
 need osascript hdiutil ssh ssh-keygen jq shasum unzip zipinfo plutil uuidgen nc
 need_utm
 
@@ -76,7 +83,7 @@ check() { # <copy> <name> <observed> <expected>
 }
 record() { printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RESULTS"; printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >&2; }
 
-IDS=()
+IDS=(); TEMPLATE=""
 cleanup() {
   local rc=$? id
   for id in ${IDS[@]+"${IDS[@]}"}; do
@@ -85,12 +92,15 @@ cleanup() {
     [ $KEEP -eq 1 ] || utm delete "$id" >/dev/null 2>&1 || true
   done
   # The copies are gone from UTM: their extractions, seed disks and login keys go too.
-  [ $KEEP -eq 1 ] || rm -rf "$WORK"/copy-*/extract "$WORK"/copy-*/seed.iso "$WORK"/copy-*/key "$WORK"/copy-*/known_hosts
+  [ $KEEP -eq 1 ] || rm -rf "$WORK"/copy-*/extract "$WORK"/copy-*/seed.iso "$WORK"/copy-*/key "$WORK"/copy-*/known_hosts "$WORK"/template/extract "$WORK"/template/export.utm
   [ $rc -eq 0 ] || say "verification stopped with an error; results so far: $RESULTS"
 }
 trap cleanup EXIT
 
-step "builder $BUILDER_VERSION; UTM $(utm version); archive $(basename "$ZIP")"
+step "builder $BUILDER_VERSION; UTM $(utm version); archive $(basename "$ZIP")$([ $CLONE -eq 0 ] || echo "; copies by UTM Clone of an unbooted template")"
+record run "builder version" "$BUILDER_VERSION"
+record run "UTM version" "$(utm version)"
+record run "copies made by" "$([ $CLONE -eq 1 ] && echo "UTM Clone of an unbooted template" || echo "direct import of the archive")"
 [ -z "$(utm list | awk -F'\t' '$3 != "stopped" && NF >= 3')" ] || die "another virtual machine is running in UTM; stop it first (one machine at a time)"
 
 # 1. Before extraction: the archive digest and its entries.
@@ -121,6 +131,7 @@ echo "compose=$(docker compose version --short 2>/dev/null)"
 echo "vulkan_device=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceName/ {print \$2; exit}")"
 echo "vulkan_device_type=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceType/ {print \$2; exit}")"
 echo "vulkan_driver=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/driverName/ {print \$2; exit}")"
+echo "mac_addresses=$(cat /sys/class/net/en*/address 2>/dev/null | tr "\n" " ")"
 echo "journal_folders=$(ls /var/log/journal 2>/dev/null | tr "\n" " ")"
 echo "firewall_tables=$(sudo nft list tables 2>/dev/null | awk "{printf \"%s%s %s\", (NR>1?\",\":\"\"), \$2, \$3}")"
 '
@@ -157,13 +168,41 @@ services:
 C
 }
 
+lower() { tr 'A-F' 'a-f'; }
+joined() { tr '\n' ' ' | xargs; }
+
+# With --clone: one import of the archive, without first-boot data, that is never started.
+TAKEN_UUIDS=""; TAKEN_MACS=""
+if [ $CLONE -eq 1 ]; then
+  TD="$WORK/template"; mkdir -p "$TD"
+  step "template: extracting into a new folder"
+  unzip -q "$ZIP" -d "$TD/extract"
+  [ "$(ls "$TD/extract")" = "$BUNDLE_NAME" ] || die "template: the extraction holds $(ls "$TD/extract"), not $BUNDLE_NAME"
+  check template "extracted bundle digest equals the built bundle" "$(tree_digest "$TD/extract/$BUNDLE_NAME")" "$M_TREE"
+  ARCHIVE_UUID=$(plutil -extract Information.UUID raw -o - "$TD/extract/$BUNDLE_NAME/config.plist")
+  check template "first import: no VM in UTM has the archive's identifier" "$(utm list | awk -F'\t' -v u="$ARCHIVE_UUID" '$1 == u' | wc -l | tr -d ' ')" 0
+  step "template: importing; it is never started"
+  TEMPLATE=$(utm import "$TD/extract/$BUNDLE_NAME"); IDS+=("$TEMPLATE")
+  record template "UTM identifier" "$TEMPLATE"
+  utm describe "$TEMPLATE" > "$TD/utm-configuration.txt"
+  check template "drives (disk only: no first-boot data)" "$(fact "$TD/utm-configuration.txt" drives)" 1
+  check template "port forwards" "$(fact "$TD/utm-configuration.txt" port_forwards)" 0
+  TEMPLATE_MACS=$(utm macs "$TEMPLATE" | joined)
+  record template "MAC addresses" "$TEMPLATE_MACS"
+  check template "status" "$(utm status "$TEMPLATE")" stopped
+  TAKEN_UUIDS=$TEMPLATE; TAKEN_MACS=$TEMPLATE_MACS
+fi
+
 # 2. Copies, one at a time.
 for i in $(seq "$COPIES"); do
   C="copy$i"; D="$WORK/copy-$i"; mkdir -p "$D/seed"
-  step "$C: extracting into a new folder"
-  unzip -q "$ZIP" -d "$D/extract"
-  [ "$(ls "$D/extract")" = "$BUNDLE_NAME" ] || die "$C: the extraction holds $(ls "$D/extract"), not $BUNDLE_NAME"
-  check "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
+  [ $CLONE -eq 1 ] && C="clone$i"
+  if [ $CLONE -eq 0 ]; then
+    step "$C: extracting into a new folder"
+    unzip -q "$ZIP" -d "$D/extract"
+    [ "$(ls "$D/extract")" = "$BUNDLE_NAME" ] || die "$C: the extraction holds $(ls "$D/extract"), not $BUNDLE_NAME"
+    check "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
+  fi
 
   # New first-boot data: a key, an instance identity and a user only this copy has.
   ssh-keygen -q -t ed25519 -N '' -C "$NAME-$C" -f "$D/key"
@@ -185,21 +224,66 @@ UD
   printf 'version: 2\nethernets:\n  primary:\n    match:\n      name: "en*"\n    dhcp4: true\n' > "$D/seed/network-config"
   make_seed "$D/seed" "$D/seed.iso"
 
-  step "$C: importing the extracted bundle into UTM"
-  ARCHIVE_UUID=$(plutil -extract Information.UUID raw -o - "$D/extract/$BUNDLE_NAME/config.plist")
-  if [ $KEEP -eq 0 ]; then
-    check "$C" "first import: no VM in UTM has the archive's identifier" "$(utm list | awk -F'\t' -v u="$ARCHIVE_UUID" '$1 == u' | wc -l | tr -d ' ')" 0
+  if [ $CLONE -eq 0 ]; then
+    step "$C: importing the extracted bundle into UTM"
+    ARCHIVE_UUID=$(plutil -extract Information.UUID raw -o - "$D/extract/$BUNDLE_NAME/config.plist")
+    if [ $KEEP -eq 0 ]; then
+      check "$C" "first import: no VM in UTM has the archive's identifier" "$(utm list | awk -F'\t' -v u="$ARCHIVE_UUID" '$1 == u' | wc -l | tr -d ' ')" 0
+    fi
+    ID=$(utm import "$D/extract/$BUNDLE_NAME"); IDS+=("$ID")
+    record "$C" "UTM identifier" "$ID"
+    record "$C" "UTM kept the archive's identifier" "$([ "$ID" = "$ARCHIVE_UUID" ] && echo yes || echo no)"
+    MAC=$(new_mac)
+  else
+    # UTM's Clone of the stopped template; the new VM is the one identifier not listed before.
+    step "$C: cloning the template with UTM's Clone"
+    utm list | awk -F'\t' 'NF >= 3 {print $1}' | sort > "$D/before.txt"
+    utm clone "$TEMPLATE"
+    utm list | awk -F'\t' 'NF >= 3 {print $1}' | sort > "$D/after.txt"
+    ID=$(comm -13 "$D/before.txt" "$D/after.txt")
+    [ -n "$ID" ] && [ "$(printf '%s\n' "$ID" | wc -l | tr -d ' ')" = 1 ] || die "$C: UTM's Clone did not add exactly one VM"
+    IDS+=("$ID")
+    record "$C" "UTM identifier" "$ID"
+    check "$C" "status after the clone (never started)" "$(utm status "$ID")" stopped
+    check "$C" "template still listed and stopped" "$(utm status "$TEMPLATE")" stopped
+    MACS0=$(utm macs "$ID" | joined)
+    record "$C" "MAC addresses UTM gave the clone" "$MACS0"
+    record "$C" "UTM gave a new VM UUID" "$([ "$(echo "$ID" | lower)" != "$(echo "$TEMPLATE" | lower)" ] && echo yes || echo no)"
+    G0=$(identity_gate "$ID" "$MACS0" "$TAKEN_UUIDS" "$TAKEN_MACS" || true)
+    record "$C" "UTM's own identity, before any change" "$G0"
+    # Rejection of a reused hardware identifier: give adapter 1 the template's MAC, as an operator
+    # might by copying settings; the gate must refuse it and the clone must stay stopped.
+    utm set-mac "$ID" 1 "$(echo "$TEMPLATE_MACS" | awk '{print $1}')"
+    check "$C" "gate refuses the template's MAC" "$(identity_gate "$ID" "$(utm macs "$ID" | joined)" "$TAKEN_UUIDS" "$TAKEN_MACS" || true)" "refused: reused MAC address"
+    if [ -n "$TAKEN_UUIDS" ] && [ "$TAKEN_UUIDS" != "$TEMPLATE" ]; then
+      PRIOR_MAC=$(echo "$TAKEN_MACS" | awk '{print $NF}')
+      utm set-mac "$ID" 1 "$PRIOR_MAC"
+      check "$C" "gate refuses the earlier clone's MAC" "$(identity_gate "$ID" "$(utm macs "$ID" | joined)" "$TAKEN_UUIDS" "$TAKEN_MACS" || true)" "refused: reused MAC address"
+    fi
+    check "$C" "still stopped after the refusals" "$(utm status "$ID")" stopped
+    # Then the clone's own identity: UTM's MACs if they were new, otherwise a fresh one per adapter
+    # (Random next to the MAC address in UTM's network settings).
+    n=0
+    for m in $MACS0; do
+      n=$((n + 1))
+      if [ "$G0" = ok ]; then utm set-mac "$ID" "$n" "$m"; else utm set-mac "$ID" "$n" "$(new_mac)"; fi
+    done
+    record "$C" "fresh MAC assigned by the verifier" "$([ "$G0" = ok ] && echo "no: UTM's own kept" || echo yes)"
+    MACS=$(utm macs "$ID" | joined)
+    GATE=$(identity_gate "$ID" "$MACS" "$TAKEN_UUIDS" "$TAKEN_MACS" || true)
+    check "$C" "hardware identity before the first start (fresh VM UUID, unique MAC per adapter)" "$GATE" ok
+    [ "$GATE" = ok ] || die "$C: hardware identity not verified ($GATE); the clone was not started"
+    record "$C" "MAC addresses" "$MACS"
+    TAKEN_UUIDS="$TAKEN_UUIDS $ID"; TAKEN_MACS="$TAKEN_MACS $MACS"
+    MAC=$(echo "$MACS" | awk '{print $1}')
   fi
-  ID=$(utm import "$D/extract/$BUNDLE_NAME"); IDS+=("$ID")
-  record "$C" "UTM identifier" "$ID"
-  record "$C" "UTM kept the archive's identifier" "$([ "$ID" = "$ARCHIVE_UUID" ] && echo yes || echo no)"
-  PORT=$(free_port); MAC=$(new_mac)
+  PORT=$(free_port)
   utm personalize "$ID" "$HOST" "$MAC" "$PORT" "$D/seed.iso"
   utm describe "$ID" > "$D/utm-configuration.txt"
   check "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$(jq -r .hardware.memory_mib "$MANIFEST")"
   check "$C" "display" "$(fact "$D/utm-configuration.txt" display)" virtio-gpu-gl-pci
   check "$C" "drives (disk and seed)" "$(fact "$D/utm-configuration.txt" drives)" 2
-  echo "$ID" > "$D/id"; echo "$PORT" > "$D/port"
+  echo "$ID" > "$D/id"; echo "$PORT" > "$D/port"; echo "${MACS:-$MAC}" > "$D/macs"
 
   step "$C: starting"
   S0=$(now); utm start "$ID"
@@ -224,13 +308,16 @@ UD
   # Documented limit: systemd takes the machine ID from the firmware UUID, which UTM sets from its identifier.
   check "$C" "machine id is the firmware UUID (UTM identifier), as documented" "$(fact "$D/facts.txt" machine_id)" "$FIRMWARE"
   check "$C" "firmware UUID is the UTM identifier" "$FIRMWARE" "$(echo "$ID" | tr -d - | tr 'A-F' 'a-f')"
+  check "$C" "MAC addresses in the guest are the configured ones" "$(fact "$D/facts.txt" mac_addresses | lower | xargs)" "$(utm macs "$ID" | joined | lower)"
   record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
   check "$C" "journal holds only this copy's machine ID (nothing from the build)" "$(fact "$D/facts.txt" journal_folders | xargs)" "$(fact "$D/facts.txt" machine_id)"
   record "$C" "Docker / Compose" "$(fact "$D/facts.txt" docker) / $(fact "$D/facts.txt" compose)"
 
   # Hardware Vulkan execution: llama.cpp's Vulkan server under Docker Compose with the render node mapped,
   # every layer offloaded to the virtual GPU, and a useful answer from the loopback API.
-  if [ -n "$GGUF" ]; then
+  if [ $CLONE -eq 1 ]; then
+    : # identity only
+  elif [ -n "$GGUF" ]; then
     step "$C: GPU workload (llama.cpp Vulkan under Docker Compose)"
     gs 'sudo mkdir -p /var/lib/gpu-check && sudo tee /var/lib/gpu-check/model.gguf >/dev/null' < "$GGUF"
     check "$C" "model copied into the copy" "$(gs 'sha256sum /var/lib/gpu-check/model.gguf' | awk '{print $1}')" "$(sha256_of "$GGUF")"
@@ -267,12 +354,14 @@ UD
   fi
 
   # Container egress: a public image, run through Docker Compose, reaching a public address.
-  step "$C: container egress under Docker Compose"
-  compose_file | gs 'mkdir -p ~/compose-check && cat > ~/compose-check/compose.yaml'
-  gs 'cd ~/compose-check && docker compose up --abort-on-container-exit --exit-code-from probe 2>&1; echo "exit=$?"; docker compose down -v >/dev/null 2>&1' > "$D/compose.txt" 2>&1 || true
-  cat "$D/compose.txt" >> "$LOG"
-  check "$C" "Compose service ran" "$(grep -c '^exit=0$' "$D/compose.txt")" 1
-  check "$C" "container reached a public HTTPS address" "$(grep -o 'http_status=[0-9]*' "$D/compose.txt" | tail -1)" "http_status=200"
+  if [ $CLONE -eq 0 ]; then
+    step "$C: container egress under Docker Compose"
+    compose_file | gs 'mkdir -p ~/compose-check && cat > ~/compose-check/compose.yaml'
+    gs 'cd ~/compose-check && docker compose up --abort-on-container-exit --exit-code-from probe 2>&1; echo "exit=$?"; docker compose down -v >/dev/null 2>&1' > "$D/compose.txt" 2>&1 || true
+    cat "$D/compose.txt" >> "$LOG"
+    check "$C" "Compose service ran" "$(grep -c '^exit=0$' "$D/compose.txt")" 1
+    check "$C" "container reached a public HTTPS address" "$(grep -o 'http_status=[0-9]*' "$D/compose.txt" | tail -1)" "http_status=200"
+  fi
 
   # The copy's own disk: no earlier copy wrote to it; then write a marker and data.
   check "$C" "fresh disk: no marker of an earlier copy" "$(gs 'cat /var/lib/copy-marker 2>/dev/null || echo none')" none
@@ -289,6 +378,8 @@ UD
   check "$C" "data written before the restart" "$(gs 'sha256sum /var/tmp/write-test | cut -c1-16')" "$(cat "$D/write.txt")"
   check "$C" "same SSH host key after a restart" "$(gs 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' | awk '{print $2}')" "$(fact "$D/facts.txt" host_key_ed25519)"
   check "$C" "same machine id after a restart" "$(gs 'cat /etc/machine-id')" "$(fact "$D/facts.txt" machine_id)"
+  check "$C" "same instance id after a restart" "$(gs 'cloud-init query instance-id 2>/dev/null')" "$(fact "$D/facts.txt" instance_id)"
+  check "$C" "same MAC addresses after a restart" "$(gs 'cat /sys/class/net/en*/address' | joined | lower)" "$(fact "$D/facts.txt" mac_addresses | lower | xargs)"
   check "$C" "cloud-init instances after a restart" "$(gs 'ls /var/lib/cloud/instances | wc -l' | tr -d ' ')" 1
 
   step "$C: shutting down"
@@ -313,6 +404,29 @@ if [ "$COPIES" -ge 2 ]; then
   record all "distinct UTM identifiers across copies" "$N_UTM"
   record all "distinct machine ids across copies" "$N_MID"
   check all "distinct machine ids equal distinct UTM identifiers (documented limit)" "$N_MID" "$N_UTM"
+  if [ $CLONE -eq 1 ]; then
+    # Clones: every identity differs, and none is the template's.
+    check all "distinct VM UUIDs across clones" "$N_UTM" "$COPIES"
+    check all "distinct machine ids across clones" "$N_MID" "$COPIES"
+    N_MAC=$(for i in $(seq "$COPIES"); do tr ' ' '\n' < "$WORK/copy-$i/macs"; done | grep -v '^$' | lower | sort -u | wc -l | tr -d ' ')
+    A_MAC=$(for i in $(seq "$COPIES"); do tr ' ' '\n' < "$WORK/copy-$i/macs"; done | grep -vc '^$')
+    check all "distinct MAC addresses across clones" "$N_MAC" "$A_MAC"
+    check all "no clone has the template's VM UUID" "$(for i in $(seq "$COPIES"); do cat "$WORK/copy-$i/id"; done | lower | grep -cx "$(echo "$TEMPLATE" | lower)" || true)" 0
+    check all "no clone has a template MAC" "$(for i in $(seq "$COPIES"); do tr ' ' '\n' < "$WORK/copy-$i/macs"; done | lower | grep -cxF -f <(echo "$TEMPLATE_MACS" | tr ' ' '\n' | lower) || true)" 0
+  fi
+fi
+
+# The template was never started: still stopped, and its exported disk and firmware variables are the
+# built ones byte for byte (a first boot changes both). UTM adds a screenshot only after a VM has run.
+if [ $CLONE -eq 1 ]; then
+  step "template: checking that it never booted"
+  check template "status at the end" "$(utm status "$TEMPLATE")" stopped
+  utm export "$TEMPLATE" "$TD/export.utm"
+  for _ in $(seq 300); do [ -f "$TD/export.utm/config.plist" ] && break; sleep 1; done
+  check template "exported disk and firmware variables equal the built ones" "$(tree_digest "$TD/export.utm/Data")" "$(tree_digest "$TD/extract/$BUNDLE_NAME/Data")"
+  check template "no screenshot of a running display" "$([ -e "$TD/export.utm/screenshot.png" ] && echo present || echo absent)" absent
+  check template "VM UUID in the exported configuration" "$(plutil -extract Information.UUID raw -o - "$TD/export.utm/config.plist" | lower)" "$(echo "$TEMPLATE" | lower)"
+  if [ $KEEP -eq 0 ]; then utm delete "$TEMPLATE"; rm -rf "$TD/extract" "$TD/export.utm"; step "template: removed from UTM"; fi
 fi
 
 # 4. The tested bytes are unchanged.

@@ -120,6 +120,31 @@ on run argv
         end try
         return "exit=" & code & linefeed & outText & errText
 
+      else if verb is "clone" then
+        -- clone <id>: UTM's own Clone (the duplicate command) of a stopped VM. The caller finds the new
+        -- VM's identifier by comparing the list before and after.
+        duplicate my vmById(item 2 of argv)
+
+      else if verb is "macs" then
+        -- macs <id>: the MAC address of every network adapter, one per line, in adapter order.
+        set out to ""
+        repeat with nic in (network interfaces of (configuration of my vmById(item 2 of argv)))
+          set out to out & (address of nic) & linefeed
+        end repeat
+        return out
+
+      else if verb is "set-mac" then
+        -- set-mac <id> <adapter number, from 1> <mac address>: what Random next to the MAC address does in
+        -- UTM's network settings, with the address given.
+        set vm to my vmById(item 2 of argv)
+        set cfg to configuration of vm
+        set nics to network interfaces of cfg
+        set nic to item ((item 3 of argv) as integer) of nics
+        set address of nic to item 4 of argv
+        set item ((item 3 of argv) as integer) of nics to nic
+        set network interfaces of cfg to nics
+        update configuration of vm with cfg
+
       else if verb is "delete" then
         delete my vmById(item 2 of argv)
 
