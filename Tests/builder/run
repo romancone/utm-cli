@@ -84,6 +84,18 @@ expect 1 "rejects a port forward in config.plist" "$CHECK" "$T/pf/x/$N-utm.zip"
 mkdir -p "$T/name"; mkzip "$T/good" "$T/name/ubuntu-26.04-arm64-r2-utm.zip"
 expect 1 "rejects a bundle that does not match the archive name" "$CHECK" "$T/name/ubuntu-26.04-arm64-r2-utm.zip"
 
+echo "# pack-archive"
+PACK="$ROOT/builder/shared/pack-archive"
+mkdir -p "$T/tz1" "$T/tz2"
+expect 0 "packs a bundle" env TZ=America/Los_Angeles "$PACK" "$T/good/$N.utm" "$T/tz1/$N-utm.zip" 202612120000
+expect 0 "packs the same bundle in another time zone" env TZ=Asia/Tokyo "$PACK" "$T/good/$N.utm" "$T/tz2/$N-utm.zip" 202612120000
+[ "$(shasum -a 256 < "$T/tz1/$N-utm.zip")" = "$(shasum -a 256 < "$T/tz2/$N-utm.zip")" ] \
+  && ok "  identical bytes in both time zones" || no "  identical bytes in both time zones"
+TIMES=$(zipinfo -T -l "$T/tz1/$N-utm.zip" | awk '$1 ~ /^[-d]/ {print $8}' | sort -u)
+[ "$TIMES" = "20261212.000000" ] && ok "  every entry carries the given time" || no "  every entry carries the given time (found: $TIMES)"
+expect 0 "the packed archive passes check-archive" "$CHECK" "$T/tz1/$N-utm.zip"
+expect 1 "refuses to overwrite an archive" "$PACK" "$T/good/$N.utm" "$T/tz1/$N-utm.zip" 202612120000
+
 echo "# build arguments and source digest"
 printf 'not a real image\n' > "$T/ubuntu-26.04-server-cloudimg-arm64.img"
 SRC="file://$T/ubuntu-26.04-server-cloudimg-arm64.img"
@@ -112,10 +124,10 @@ expect 1 "rejects a malformed revision" "$BUILD" --source-url "$SRC" --serial 20
 expect_text "--revision must look like r1" "  says why"
 
 echo "# syntax"
-for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run; do
+for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archive "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run; do
   expect 0 "bash -n $(basename "$f")" bash -n "$f"
 done
-for f in "$ROOT"/builder/ubuntu/guest/*.sh; do expect 0 "sh -n $(basename "$f")" sh -n "$f"; done
+for f in "$ROOT"/builder/ubuntu/guest/*.sh "$ROOT"/builder/ubuntu/guest/files/utm-image-machine-id; do expect 0 "sh -n $(basename "$f")" sh -n "$f"; done
 expect 0 "AppleScript compiles" osacompile -o "$T/utm.scpt" "$ROOT/builder/shared/utm.applescript"
 
 echo "$pass passed, $fail failed"

@@ -1,0 +1,16 @@
+[Unit]
+Description=Give this copy of a UTM image its own machine ID
+Documentation=https://github.com/romancone/utm-cli/blob/main/docs/ubuntu-image-builder.md
+DefaultDependencies=no
+ConditionFirstBoot=yes
+# Before the journal and anything else that reads the machine ID in the booted system.
+Before=systemd-journald.service systemd-journal-flush.service systemd-machine-id-commit.service
+Before=systemd-networkd.service network-pre.target cloud-init-local.service sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/utm-image-machine-id
+StandardOutput=journal+console
+
+[Install]
+WantedBy=sysinit.target

@@ -90,6 +90,36 @@ on run argv
       else if verb is "export" then
         export my vmById(item 2 of argv) to (my fileRef(item 3 of argv))
 
+      else if verb is "exec" then
+        -- exec <id> <timeout seconds> <executable> [arguments...]
+        -- Runs a program in the guest through the QEMU guest agent, waits for it and returns
+        -- "exit=<code>" on the first line, then its standard output and standard error.
+        set vm to my vmById(item 2 of argv)
+        set limit to (item 3 of argv) as integer
+        set args to {}
+        if (count of argv) > 4 then set args to items 5 thru -1 of argv
+        set p to execute of vm at (item 4 of argv) with arguments args with output capturing
+        set t0 to current date
+        repeat
+          set r to get result of p
+          if exited of r then exit repeat
+          if ((current date) - t0) > limit then error "the guest program did not finish within " & limit & " seconds"
+          delay 1
+        end repeat
+        set code to "none"
+        try
+          set code to (exit code of r) as text
+        end try
+        set outText to ""
+        try
+          set outText to output text of r
+        end try
+        set errText to ""
+        try
+          set errText to error text of r
+        end try
+        return "exit=" & code & linefeed & outText & errText
+
       else if verb is "delete" then
         delete my vmById(item 2 of argv)
 

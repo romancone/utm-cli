@@ -162,12 +162,15 @@ qemu-img resize -q "$WORK/disk.qcow2" "${DISK_GIB}G"
 ssh-keygen -q -t ed25519 -N '' -C "build-$STAMP" -f "$WORK/build_key"
 cat > "$WORK/builder-access.cloud-config" <<'ACCESS'
 #cloud-config
-# Temporary build account of the image builder. Removed again when the image is sealed.
+# Part of the image builder: a temporary build account, removed again when the image is sealed, and the
+# QEMU guest agent, through which the builder seals the image and reads the result.
 merge_how:
   - name: list
     settings: [append]
   - name: dict
     settings: [no_replace, recurse_list]
+packages:
+  - qemu-guest-agent
 users:
   - name: builder
     gecos: Temporary build account
@@ -225,10 +228,28 @@ case "$(fact vulkan_device)" in *Venus*) ;; *) die "Vulkan does not see the virt
 [ "$(fact docker_images)" = 0 ] || die "container images are present after provisioning; the base must not carry any"
 step "guest: $(fact os), kernel $(fact kernel), Docker $(fact docker), Compose $(fact compose), Vulkan device $(fact vulkan_device)"
 
-# 7. Seal and power off.
+# 7. Seal through the guest agent, read the result, then power off. Any failed step or missing
+# confirmation stops the build here: nothing is exported or packaged.
 step "sealing"
-g 'cat > /tmp/seal.sh' < "$UBUNTU_DIR/guest/seal.sh"
-g 'sudo install -m 0700 /tmp/seal.sh /root/seal.sh && rm /tmp/seal.sh && sudo systemd-run --quiet --unit image-seal sh -c "sh /root/seal.sh; rm -f /root/seal.sh"' || true
+utm exec "$VM" 30 /bin/true > "$WORK/agent-check.txt" 2>&1 && grep -qx 'exit=0' "$WORK/agent-check.txt" \
+  || { cat "$WORK/agent-check.txt" >&2; die "the QEMU guest agent does not answer in the build machine"; }
+g 'sudo install -d -m 0700 /root/image-files'
+for f in "$UBUNTU_DIR"/guest/files/*; do
+  g "cat > /tmp/image-file && sudo install -m 0600 /tmp/image-file /root/image-files/$(basename "$f") && rm /tmp/image-file" < "$f"
+done
+g 'cat > /tmp/image-seal' < "$UBUNTU_DIR/guest/seal.sh"
+g 'sudo install -m 0700 /tmp/image-seal /root/image-seal.sh && rm /tmp/image-seal'
+KEY_BODY=$(awk '{print $2}' "$WORK/build_key.pub")
+utm exec "$VM" 900 /bin/sh /root/image-seal.sh "$KEY_BODY" > "$WORK/seal.txt" 2>&1 || true
+SEAL_CHECKS="build-account build-sudo build-key authorized-keys ssh-host-keys build-seed cloud-init-logs machine-id machine-id-unit cloud-init-enabled container-state journal seal-script"
+missing=""
+for c in $SEAL_CHECKS; do grep -qx "sealed $c" "$WORK/seal.txt" || missing="$missing $c"; done
+if ! grep -qx 'exit=0' "$WORK/seal.txt" || [ -n "$missing" ] || ! grep -qx "SEAL COMPLETE $(echo $SEAL_CHECKS | wc -w | tr -d ' ')" "$WORK/seal.txt"; then
+  cat "$WORK/seal.txt" >&2
+  die "sealing failed or was not confirmed${missing:+ (unconfirmed:$missing)}; nothing was packaged"
+fi
+step "seal confirmed: $(echo $SEAL_CHECKS | wc -w | tr -d ' ') checks"
+utm stop "$VM" request
 wait_status "$VM" stopped 300 || die "the build machine did not power off after sealing"
 
 # 8. Bundle: keep UTM's own configuration; drop the seed drive and the port forward; export.
@@ -262,18 +283,9 @@ tree_listing "$BUNDLE" > "$WORK/bundle.sha256"
 TREE_SHA=$(shasum -a 256 "$WORK/bundle.sha256" | awk '{print $1}')
 
 # 11. Archive: <os>-<release>-<arch>-<revision>-utm.zip with the explicit directory entry <name>.utm/ first.
-# Files are stored uncompressed (the disk is compressed already), with owner-writable modes and a fixed
-# time, so that the archive depends only on the bundle's bytes.
+# See pack-archive: stored entries, owner-writable modes, the source serial's date as the time, in UTC.
 step "writing $NAME-utm.zip"
-STAGE="$WORK/archive"; rm -rf "$STAGE"; mkdir -p "$STAGE"
-cp -cR "$BUNDLE" "$STAGE/" 2>/dev/null || cp -R "$BUNDLE" "$STAGE/"
-chmod -R u+w "$STAGE"
-find "$STAGE" -type d -exec chmod 0755 {} +
-find "$STAGE" -type f -exec chmod 0644 {} +
-find "$STAGE" -exec touch -h -t "${SERIAL:0:8}0000" {} +
-( cd "$STAGE" && { printf '%s\n' "$NAME.utm/" "$NAME.utm/config.plist" "$NAME.utm/Data/"
-                   find "$NAME.utm/Data" -type f | LC_ALL=C sort; } | TZ=UTC zip -X -0 -q -@ "$ZIP" )
-rm -rf "$STAGE"
+"$SHARED_DIR/pack-archive" "$BUNDLE" "$ZIP" "${SERIAL:0:8}0000"
 "$SHARED_DIR/check-archive" "$ZIP" > "$WORK/check-archive.txt" || { cat "$WORK/check-archive.txt" >&2; die "the archive failed its own checks"; }
 ZIP_SHA=$(sha256_of "$ZIP"); ZIP_BYTES=$(bytes_of "$ZIP")
 zipinfo -l "$ZIP" > "$WORK/zip-entries.txt"
@@ -281,7 +293,7 @@ chmod a-w "$ZIP"
 
 # 12. Manifest and SHA256SUMS.
 step "writing the manifest"
-( cd "$UBUNTU_DIR/guest" && shasum -a 256 seal.sh facts.sh ) > "$WORK/guest-scripts.sha256"
+( cd "$UBUNTU_DIR/guest" && shasum -a 256 seal.sh facts.sh files/* ) > "$WORK/guest-scripts.sha256"
 jq -n \
   --arg name "$NAME" --arg os "$OS" --arg release "$RELEASE" --arg arch "$ARCH" --arg revision "$REVISION" \
   --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson seconds "$(( $(now) - T0 ))" \
@@ -325,7 +337,7 @@ chmod a-w "$MANIFEST"
 step "done"
 mkdir -p "$OUT/logs"
 cp "$LOG" "$WORK/check-archive.txt" "$WORK/zip-entries.txt" "$WORK/cloud-init-status.txt" "$WORK/cloud-init-schema.txt" \
-   "$WORK/utm-configuration.txt" "$OUT/logs/"
+   "$WORK/utm-configuration.txt" "$WORK/seal.txt" "$OUT/logs/"
 [ $KEEP -eq 1 ] || rm -rf "$WORK"
 echo "bundle    $BUNDLE  (tree sha256 $TREE_SHA)"
 echo "archive   $ZIP  ($ZIP_BYTES bytes)"

@@ -1,0 +1,24 @@
+#!/bin/bash
+# pack-archive <bundle.utm> <output .zip> <time, UTC, CCYYMMDDhhmm>
+#
+# Packs one UTM bundle the way stock UTM's download import expects it: the explicit directory entry
+# <name>.utm/ first, then config.plist, Data/ and its files in sorted order. Entries are stored without
+# compression (the disk is compressed already), with owner-writable modes (0755 directories, 0644 files)
+# and the given time in UTC, without extra fields. The archive therefore depends only on the bundle's
+# bytes and the given time, not on the host's time zone, user or file modes.
+set -euo pipefail
+[ $# -eq 3 ] || { echo "usage: pack-archive <bundle.utm> <output .zip> <CCYYMMDDhhmm UTC>" >&2; exit 2; }
+BUNDLE=${1%/}; ZIP=$2; WHEN=$3
+[ -f "$BUNDLE/config.plist" ] || { echo "not a UTM bundle: $BUNDLE" >&2; exit 2; }
+[[ "$WHEN" =~ ^[0-9]{12}$ ]] || { echo "time must be CCYYMMDDhhmm: $WHEN" >&2; exit 2; }
+[ ! -e "$ZIP" ] || { echo "exists already: $ZIP" >&2; exit 2; }
+case "$ZIP" in /*) ;; *) ZIP="$PWD/$ZIP" ;; esac
+NAME=$(basename "$BUNDLE")
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/pack-archive.XXXXXX"); trap 'rm -rf "$STAGE"' EXIT
+cp -cR "$BUNDLE" "$STAGE/" 2>/dev/null || cp -R "$BUNDLE" "$STAGE/"
+chmod -R u+w "$STAGE/$NAME"
+find "$STAGE/$NAME" -type d -exec chmod 0755 {} +
+find "$STAGE/$NAME" -type f -exec chmod 0644 {} +
+find "$STAGE/$NAME" -exec env TZ=UTC touch -h -t "$WHEN" {} +
+( cd "$STAGE" && { printf '%s\n' "$NAME/" "$NAME/config.plist" "$NAME/Data/"
+                   find "$NAME/Data" -type f | LC_ALL=C sort; } | TZ=UTC zip -X -0 -q -@ "$ZIP" )

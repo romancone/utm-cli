@@ -35,13 +35,13 @@ The URL, serial and SHA-256 are Canonical's published values for the 20261212 re
 
 1. **Source.** Downloads the image once, then requires its SHA-256 to equal `--sha256` and the publisher's `SHA256SUMS` in the same folder to list the same value. Nothing boots before both match. `--check-source` stops here.
 2. **Disk.** Copies the image and enlarges it to `--disk-gib` (24 by default). cloud-init grows the root filesystem.
-3. **Build seed.** A NoCloud seed disk (`cidata`) holds the cloud-init document unchanged as the first part of a [MIME multi-part](https://docs.cloud-init.io/en/latest/explanation/format.html#mime-multi-part-archive) user-data, and a second part that adds a temporary `builder` account with a throwaway SSH key. That part only appends to lists, so it never replaces anything the document sets.
+3. **Build seed.** A NoCloud seed disk (`cidata`) holds the cloud-init document unchanged as the first part of a [MIME multi-part](https://docs.cloud-init.io/en/latest/explanation/format.html#mime-multi-part-archive) user-data, and a second part that adds a temporary `builder` account with a throwaway SSH key and the `qemu-guest-agent` package. That part only appends to lists, so it never replaces anything the document sets. The guest agent stays in the image.
 4. **Build machine.** UTM creates a QEMU machine with hypervisor, UEFI, 4 cores, 6 GiB, `virtio-gpu-gl-pci` and UTM's emulated network, with SSH forwarded to a loopback port only.
 5. **Provisioning.** Waits until cloud-init is done without errors and the resulting configuration validates (`cloud-init schema --system`).
 6. **Gates.** The booted image must report `--serial`. Docker Engine, Docker Compose, the OpenSSH server, a GPU render node and a Vulkan device on the virtual GPU (Venus) must be present, and no container image.
-7. **Seal.** Removes the build account and key, SSH host keys, the machine ID, cloud-init's instance, seed and logs, Docker's state, package lists, logs and histories, trims the disk and powers off. cloud-init stays enabled.
+7. **Seal.** After the SSH session ends, the builder runs `guest/seal.sh` as root through the QEMU guest agent (UTM's `execute` command). It installs the first-boot machine ID unit (see [Machine ID](#machine-id)), then removes the build account and key, SSH host keys, the machine ID, cloud-init's instance, seed and logs, Docker's state, package lists, logs and histories. Every step is critical: the first failure stops the seal. Then it checks positively that each item is gone and prints one `sealed <item>` line per check: `build-account`, `build-sudo`, `build-key` (the build public key appears nowhere under `/etc`, `/home`, `/root`, `/var`, `/opt`, `/srv`, `/tmp` or `/usr/local`), `authorized-keys`, `ssh-host-keys`, `build-seed`, `cloud-init-logs`, `machine-id`, `machine-id-unit`, `cloud-init-enabled`, `container-state`, `journal` and `seal-script`. The builder exports nothing unless the seal exits 0 and every line is present; otherwise it deletes the build machine and stops. Only then does it shut the machine down through UTM. cloud-init stays enabled. The seal output is kept in `logs/seal.txt`.
 8. **Bundle.** UTM drops the seed drive and the port forward and exports the machine. The disk is compacted. Only `config.plist`, `Data/<disk>.qcow2` and `Data/efi_vars.fd` may remain. The bundle is made read-only in the output folder.
-9. **Archive.** `<os>-<release>-<arch>-<revision>-utm.zip`, for r1 `ubuntu-26.04-arm64-r1-utm.zip`: the explicit directory entry `ubuntu-26.04-arm64-r1.utm/` first, then `config.plist`, `Data/` and its files. Entries are stored uncompressed (the disk is compressed already), with owner-writable modes and a fixed time. `check-archive` must accept it.
+9. **Archive.** `<os>-<release>-<arch>-<revision>-utm.zip`, for r1 `ubuntu-26.04-arm64-r1-utm.zip`: the explicit directory entry `ubuntu-26.04-arm64-r1.utm/` first, then `config.plist`, `Data/` and its files. `builder/shared/pack-archive` stores the entries uncompressed (the disk is compressed already), with owner-writable modes and the source serial's date at 00:00 UTC as their time, without extra fields, so the same bundle gives the same archive bytes in any host time zone. `check-archive` must accept it.
 10. **Record.** Writes the manifest and `SHA256SUMS`.
 
 ### Output
@@ -52,7 +52,7 @@ The URL, serial and SHA-256 are Canonical's published values for the 20261212 re
 | `ubuntu-26.04-arm64-r1-utm.zip` | The archive to distribute or import. |
 | `ubuntu-26.04-arm64-r1.manifest.json` | Source URL, serial, SHA-256 and checksum check; cloud-init document digest; builder version and commit; source repository commit, if any; tool versions; hardware; bundle files with digests, byte count and tree digest; archive entries, byte count and SHA-256; UTM configuration; guest versions and every installed package. It holds no host path. |
 | `SHA256SUMS` | Digests of the archive and the manifest. |
-| `logs/` | Build log, archive check, ZIP listing, cloud-init status and schema check, UTM configuration. |
+| `logs/` | Build log, seal result, archive check, ZIP listing, cloud-init status and schema check, UTM configuration. |
 
 The bundle digest (`bundle.tree_sha256`) is the SHA-256 of the sorted `shasum -a 256` lines of its files, so an extracted copy can be compared with the built one.
 
@@ -98,9 +98,10 @@ builder/ubuntu/verify \
 
 1. Checks the archive's SHA-256 against the manifest and its entries with `check-archive`.
 2. For each copy (two by default), one at a time: extracts the archive into a new folder, compares the extracted bundle with the built one, imports it into UTM, gives it a new MAC address, a loopback SSH forward and a new seed disk with its own host name, instance ID and SSH key, and boots it.
-3. Checks the copy: cloud-init done with one instance, the new host name and instance ID, no build account, a writable root filesystem and a Vulkan integrated GPU on Venus. With `--gguf`, it copies the model in and runs llama.cpp's Vulkan server (an upstream image pinned by digest, `--llama-image` to change it) under Docker Compose with the render node mapped; the copy passes when llama.cpp uses `Virtio-GPU Venus`, offloads every layer to it and answers a prompt about the capital of France with "Paris". Without `--gguf` that check is skipped and the result says so. A second Compose service pulls a public image and fetches a public HTTPS address. Finally it writes a marker and 64 MiB to the copy's disk and shuts it down.
-4. Compares the copies: machine IDs, SSH host keys, instance IDs, host names and UTM identifiers must differ. Copies stay in UTM until the end, so each later import collides with an earlier identifier and UTM gives it a new one (see [Limits](#limits)). The first copy boots again and must still hold its own marker and data and the same host key.
-5. Checks that the archive and the sealed bundle are unchanged, then removes the copies from UTM.
+3. Checks the copy: it was a first import (no VM in UTM had the archive's identifier), cloud-init done with one instance, the new host name and instance ID, no build account, a writable root filesystem, a machine ID that is not the firmware UUID, and a Vulkan integrated GPU on Venus. With `--gguf`, it copies the model in and runs llama.cpp's Vulkan server (an upstream image pinned by digest, `--llama-image` to change it) under Docker Compose with the render node mapped. It sends one cold request of 12 tokens right after the start, then five warm requests of 64 tokens each with the prompt cache off, and records tokens and tokens per second for each. The copy passes when llama.cpp uses `Virtio-GPU Venus`, offloads every layer to it, and every request answers "Paris". Without `--gguf` that check is skipped and the result says so. A second Compose service pulls a public image and fetches a public HTTPS address.
+4. Writes a marker and 64 MiB to the copy's disk, restarts it and checks that the data, SSH host key and machine ID are unchanged and that first boot did not run again. Then it shuts the copy down and deletes it from UTM, so the next import is again a first import.
+5. Compares the copies: machine IDs, SSH host keys, instance IDs and host names must differ, although UTM gave every first import the archive's identifier.
+6. Checks that the archive and the sealed bundle are unchanged.
 
 Results are in `results.tsv` and `verify.log` in the work folder (`--work`, by default `~/utm-data/work/verify-<name>-<time>`). `--keep` keeps the copies.
 
@@ -144,11 +145,18 @@ The image has no user, no key and no host identity. Each copy gets them from its
 
 The root filesystem grows to the disk size at first boot. Use a new `instance-id` and new keys for every copy. A copy whose seed is missing boots without any login.
 
+## Machine ID
+
+The image ships `/etc/machine-id` as `uninitialized`, so each copy creates its own at first boot. In a QEMU VM, systemd takes that ID from the firmware (SMBIOS) UUID, and UTM sets the UUID from the bundle's identifier. UTM keeps the identifier on import unless another VM in its list already has it, and refuses a bundle without one. So every first import of the same archive, on any Mac, would get the same machine ID, and copies on a shared network could then ask DHCP for the same address.
+
+The seal therefore installs `utm-image-machine-id.service` (`guest/files/`). It runs only on first boot (`ConditionFirstBoot`), before the journal, networking and cloud-init. When the machine ID equals the firmware UUID, it writes a random one (`systemd-id128 new`) to the transient `/run/machine-id`. `systemd-machine-id-commit` then saves that ID, and it stays the same on later boots. The initrd's own journal of the first boot keeps the firmware-derived ID and is not carried over.
+
 ## Limits
 
-- **Machine ID.** The image ships `/etc/machine-id` as `uninitialized`. At first boot systemd takes the machine ID from the VM's firmware UUID, which UTM sets from the bundle's identifier. UTM keeps that identifier on import unless another VM in its list already has it. So copies that exist side by side in one UTM get different machine IDs, but the same archive imported on two Macs, or imported again after the first copy was deleted, gives the same machine ID. On UTM's emulated network this does not matter. Copies sharing a bridged network can then request the same DHCP address; clone the VM in UTM (which assigns a new identifier) before its first start in that case.
 - **Firmware variables.** `Data/efi_vars.fd` carries the UEFI boot entries of the build machine. It holds no key or host data.
 - **Packages.** The cloud image is pinned; packages that cloud-init installs come from the Ubuntu archive at build time and are not. Every installed version is in the manifest.
+
+- **Warm and cold inference.** The first request after llama.cpp starts is several times slower than later ones; `verify` records both.
 
 ## Tests
 
@@ -156,4 +164,4 @@ The root filesystem grows to the disk size at first boot. Use a new `instance-id
 Tests/builder/run
 ```
 
-Runs without UTM, a virtual machine or the network: the archive checks against every rejected layout, the build's argument checks and its rejection of a wrong source digest. A change to the build or the guest scripts also needs a real build and `builder/ubuntu/verify` on an Apple Silicon Mac.
+Runs without UTM, a virtual machine or the network: the archive checks against every rejected layout, archive packing in two time zones, the build's argument checks and its rejection of a wrong source digest. A change to the build or the guest scripts also needs a real build and `builder/ubuntu/verify` on an Apple Silicon Mac.

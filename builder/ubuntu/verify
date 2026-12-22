@@ -2,7 +2,8 @@
 # Verifies a UTM VM archive made by builder/ubuntu/build on this Mac, the way an operator would use it:
 # check the archive digest and its entries before extraction, extract it into a fresh folder, import the
 # extracted bundle into stock UTM, give it new first-boot data, boot it and check it. Copies are tested
-# one at a time and removed from UTM afterwards. Run `verify --help` for the options.
+# one at a time, and each is removed from UTM before the next import, so every import is a first import of
+# the archive. Run `verify --help` for the options.
 . "$(cd "$(dirname "$0")/../shared" && pwd -P)/lib.sh"
 
 usage() {
@@ -19,7 +20,8 @@ usage: builder/ubuntu/verify --archive <name>-utm.zip --manifest <name>.manifest
   --llama-image <ref>    llama.cpp Vulkan server image of the GPU workload check (default: pinned upstream b13499)
   --compose-image <ref>  image of the container egress check (default alpine:3.22)
   --probe-url <url>      public HTTPS address the Compose check fetches (default https://cloud-images.ubuntu.com/)
-  --keep                 keep the copies in UTM and their extractions after the test
+  --keep                 keep the copies in UTM and their extractions; later imports then find an earlier
+                         copy with the same identifier, and UTM gives them a new one
 U
 }
 
@@ -78,6 +80,7 @@ IDS=()
 cleanup() {
   local rc=$? id
   for id in ${IDS[@]+"${IDS[@]}"}; do
+    utm list 2>/dev/null | awk -F'\t' '{print $1}' | grep -qx "$id" || continue
     [ "$(utm status "$id" 2>/dev/null)" = stopped ] || { utm stop "$id" force >/dev/null 2>&1 || true; wait_status "$id" stopped 30 || true; }
     [ $KEEP -eq 1 ] || utm delete "$id" >/dev/null 2>&1 || true
   done
@@ -182,8 +185,13 @@ UD
   make_seed "$D/seed" "$D/seed.iso"
 
   step "$C: importing the extracted bundle into UTM"
+  ARCHIVE_UUID=$(plutil -extract Information.UUID raw -o - "$D/extract/$BUNDLE_NAME/config.plist")
+  if [ $KEEP -eq 0 ]; then
+    check "$C" "first import: no VM in UTM has the archive's identifier" "$(utm list | awk -F'\t' -v u="$ARCHIVE_UUID" '$1 == u' | wc -l | tr -d ' ')" 0
+  fi
   ID=$(utm import "$D/extract/$BUNDLE_NAME"); IDS+=("$ID")
   record "$C" "UTM identifier" "$ID"
+  record "$C" "UTM kept the archive's identifier" "$([ "$ID" = "$ARCHIVE_UUID" ] && echo yes || echo no)"
   PORT=$(free_port); MAC=$(new_mac)
   utm personalize "$ID" "$HOST" "$MAC" "$PORT" "$D/seed.iso"
   utm describe "$ID" > "$D/utm-configuration.txt"
@@ -211,8 +219,9 @@ UD
   check "$C" "Vulkan device type" "$(fact "$D/facts.txt" vulkan_device_type)" PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
   record "$C" "Vulkan device" "$(fact "$D/facts.txt" vulkan_device) / $(fact "$D/facts.txt" vulkan_driver)"
   record "$C" "machine id" "$(fact "$D/facts.txt" machine_id)"
-  MID_FROM_UTM=no; [ "$(fact "$D/facts.txt" machine_id)" = "$(echo "$ID" | tr -d - | tr 'A-F' 'a-f')" ] && MID_FROM_UTM=yes
-  record "$C" "machine id equals the UTM identifier (firmware UUID)" "$MID_FROM_UTM"
+  FIRMWARE=$(gs 'sudo cat /sys/class/dmi/id/product_uuid' | tr -d - | tr 'A-F' 'a-f')
+  check "$C" "machine id is not the firmware UUID (UTM identifier)" "$([ "$(fact "$D/facts.txt" machine_id)" != "$FIRMWARE" ] && echo yes || echo no)" yes
+  record "$C" "first-boot machine ID unit" "$(gs 'journalctl -b -u utm-image-machine-id.service -o cat --no-pager 2>/dev/null | grep -m1 "machine ID" || echo "no log"')"
   record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
   record "$C" "Docker / Compose" "$(fact "$D/facts.txt" docker) / $(fact "$D/facts.txt" compose)"
 
@@ -227,13 +236,24 @@ UD
     gs 'cd ~/gpu-check && docker compose up -d --quiet-pull 2>&1 | tail -3' >> "$LOG" 2>&1 || true
     for _ in $(seq 300); do gs 'curl -sf http://127.0.0.1:8080/health >/dev/null' 2>/dev/null && break; sleep 1; done
     record "$C" "GPU workload healthy after seconds (image pull included)" "$(( $(now) - G0 ))"
+    # One cold request right after the start, then warm requests of the same kind. The prompt cache is off,
+    # so each warm request evaluates the whole prompt again.
     gs 'curl -s http://127.0.0.1:8080/completion -H "Content-Type: application/json" -d "{\"prompt\": \"The capital of France is\", \"n_predict\": 12, \"temperature\": 0}"' > "$D/completion.json" 2>&1 || true
+    gs 'for i in 1 2 3 4 5; do curl -s http://127.0.0.1:8080/completion -H "Content-Type: application/json" -d "{\"prompt\": \"The capital of France is\", \"n_predict\": 64, \"temperature\": 0, \"cache_prompt\": false}" | jq -c "{prompt_tokens: .timings.prompt_n, prompt_per_second: .timings.prompt_per_second, generated_tokens: .timings.predicted_n, generated_per_second: .timings.predicted_per_second, useful: (.content | test(\"Paris\")), content: .content}"; done' > "$D/warm.jsonl" 2>&1 || true
     gs 'cd ~/gpu-check && docker compose logs --no-color 2>&1' > "$D/gpu-workload.log" 2>&1 || true
     gs 'cd ~/gpu-check && docker compose down >/dev/null 2>&1' || true
     OFF=$(grep -Eo 'offloaded [0-9]+/[0-9]+ layers to GPU' "$D/gpu-workload.log" | tail -1 || true)
     DEV=$(grep -Eo 'using device Vulkan0 \([^)]*\)' "$D/gpu-workload.log" | tail -1 || true)
     record "$C" "answer" "$(jq -r '.content // "none"' "$D/completion.json" 2>/dev/null | tr '\n' ' ' | cut -c1-80)"
-    record "$C" "tokens per second" "$(jq -r '.timings.predicted_per_second // "none"' "$D/completion.json" 2>/dev/null)"
+    record "$C" "model" "$(basename "$GGUF"), sha256 $(sha256_of "$GGUF" | cut -c1-16)"
+    record "$C" "cold request: prompt tokens, generated tokens, generated tokens per second" "$(jq -r '[.timings.prompt_n, .timings.predicted_n, (.timings.predicted_per_second * 10 | floor / 10)] | map(tostring) | join(", ")' "$D/completion.json" 2>/dev/null)"
+    k=0
+    while IFS= read -r line; do
+      k=$((k + 1))
+      record "$C" "warm request $k: prompt tokens, generated tokens, generated tokens per second, useful" "$(printf '%s' "$line" | jq -r '[.prompt_tokens, .generated_tokens, (.generated_per_second * 10 | floor / 10), .useful] | map(tostring) | join(", ")' 2>/dev/null || echo "unreadable: $line")"
+    done < "$D/warm.jsonl"
+    check "$C" "warm requests answered usefully" "$(jq -s '[.[] | select(.useful == true and .generated_tokens == 64)] | length' "$D/warm.jsonl" 2>/dev/null || echo 0)" 5
+    record "$C" "warm generation tokens per second, median of 5" "$(jq -s '[.[].generated_per_second] | sort | .[2] * 10 | floor / 10' "$D/warm.jsonl" 2>/dev/null || echo none)"
     check "$C" "llama.cpp uses the virtual GPU (Venus)" "$(echo "$DEV" | grep -c 'Virtio-GPU Venus' || true)" 1
     record "$C" "device" "$DEV"
     check "$C" "all layers offloaded to the GPU" "$(echo "$OFF" | awk -F'[ /]' '{print ($2 == $3 && $2 > 0)}')" 1
@@ -256,29 +276,33 @@ UD
   record "$C" "64 MiB written to the copy's disk, sha256 prefix" "$(cat "$D/write.txt")"
   check "$C" "marker of this copy only" "$(gs 'cat /var/lib/copy-marker')" "$C"
 
+  # A restart: the copy keeps its data, host key and machine ID, and first boot does not run again.
+  step "$C: restarting"
+  gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
+  wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+  utm start "$ID"; wait_ssh 600 gs || die "$C did not answer on SSH after a restart"
+  check "$C" "marker after a restart" "$(gs 'cat /var/lib/copy-marker')" "$C"
+  check "$C" "data written before the restart" "$(gs 'sha256sum /var/tmp/write-test | cut -c1-16')" "$(cat "$D/write.txt")"
+  check "$C" "same SSH host key after a restart" "$(gs 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' | awk '{print $2}')" "$(fact "$D/facts.txt" host_key_ed25519)"
+  check "$C" "same machine id after a restart" "$(gs 'cat /etc/machine-id')" "$(fact "$D/facts.txt" machine_id)"
+  check "$C" "cloud-init instances after a restart" "$(gs 'ls /var/lib/cloud/instances | wc -l' | tr -d ' ')" 1
+
   step "$C: shutting down"
   gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
   wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+  if [ $KEEP -eq 0 ]; then
+    utm delete "$ID"; rm -rf "$D/extract" "$D/seed.iso" "$D/key" "$D/known_hosts"
+    step "$C: removed from UTM before the next import"
+  fi
 done
 
-# 3. Independence: identities differ between copies, and each copy kept its own disk.
+# 3. Independence: identities differ between copies, though each was a first import of the same archive.
 if [ "$COPIES" -ge 2 ]; then
   for k in machine_id host_key_ed25519 instance_id hostname; do
     n=$(for i in $(seq "$COPIES"); do fact "$WORK/copy-$i/facts.txt" "$k"; done | sort -u | wc -l | tr -d ' ')
     check all "distinct $k across copies" "$n" "$COPIES"
   done
-  ids=$(for i in $(seq "$COPIES"); do cat "$WORK/copy-$i/id"; done | sort -u | wc -l | tr -d ' ')
-  check all "distinct UTM identifiers" "$ids" "$COPIES"
-  step "copy1: starting again to check that its disk kept its own data"
-  D="$WORK/copy-1"; ID=$(cat "$D/id"); PORT=$(cat "$D/port")
-  gs() { guest_ssh "$D/key" "$PORT" "$D/known_hosts" ubuntu "$@"; }
-  utm start "$ID"; wait_ssh 600 gs || die "copy1 did not answer on SSH after a restart"
-  check copy1 "marker after a restart (no other copy wrote this disk)" "$(gs 'cat /var/lib/copy-marker')" copy1
-  check copy1 "data written before the restart" "$(gs 'sha256sum /var/tmp/write-test | cut -c1-16')" "$(cat "$D/write.txt")"
-  check copy1 "same SSH host key after a restart" "$(gs 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' | awk '{print $2}')" "$(fact "$D/facts.txt" host_key_ed25519)"
-  check copy1 "cloud-init instances after a restart" "$(gs 'ls /var/lib/cloud/instances | wc -l' | tr -d ' ')" 1
-  gs 'sudo systemctl poweroff' >/dev/null 2>&1 || true
-  wait_status "$ID" stopped 120 || { utm stop "$ID" force; wait_status "$ID" stopped 30; }
+  record all "distinct UTM identifiers across copies" "$(for i in $(seq "$COPIES"); do cat "$WORK/copy-$i/id"; done | sort -u | wc -l | tr -d ' ')"
 fi
 
 # 4. The tested bytes are unchanged.

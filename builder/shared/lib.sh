@@ -71,7 +71,7 @@ guest_ssh() { # <key> <port> <known_hosts> <user> [command...]
 
 wait_ssh() { # <seconds> <ssh function name>
   local i
-  for i in $(seq "$1"); do "$2" true 2>/dev/null && return 0; sleep 1; done
+  for i in $(seq "$1"); do "$2" true </dev/null 2>/dev/null && return 0; sleep 1; done
   return 1
 }
 
