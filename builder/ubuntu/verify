@@ -434,6 +434,6 @@ check archive "archive sha256 after the test" "$(sha256_of "$ZIP")" "$WANT_SHA"
 [ -z "$SEALED" ] || check sealed "sealed bundle digest after the test" "$(tree_digest "$SEALED")" "$M_TREE"
 
 step "finished"
-SKIP=""; [ -n "$GGUF" ] || SKIP=" (GPU workload skipped: no --gguf)"
+SKIP=""; [ -n "$GGUF" ] || SKIP=" (GPU workload skipped: no --gguf)"; [ $CLONE -eq 0 ] || SKIP=" (clones, identity checks only)"
 if [ $FAIL -eq 0 ]; then echo "PASS  $(grep -c '^ok' "$RESULTS") checks$SKIP; results $RESULTS"; else echo "FAIL  see $RESULTS"; fi
 exit "$FAIL"

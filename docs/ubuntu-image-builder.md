@@ -105,6 +105,17 @@ builder/ubuntu/verify \
 
 Results are in `results.tsv` and `verify.log` in the work folder (`--work`, by default `~/utm-data/work/verify-<name>-<time>`). `--keep` keeps the copies.
 
+### Clones of one template
+
+`verify --clone` checks the [several copies](#several-copies-clone-before-first-boot) walkthrough instead of direct imports. It checks identity only: it runs no GPU workload and no Compose check, and refuses `--gguf`.
+
+1. Checks the archive, extracts it once and imports it as the template: no seed disk, no port forward, never started.
+2. For each clone, one at a time: makes it with UTM's Clone (the scripting `duplicate` command) and records the VM UUID and MAC addresses UTM gave it. Before the first start, a gate compares them with the template's and every earlier clone's. The VM UUID must be new, and each adapter must have a MAC that no other adapter, the template or an earlier clone has. The gate is tested on every clone: it must refuse the template's MAC, and from the second clone on the earlier clone's MAC, while the clone stays stopped. Then the clone keeps UTM's own MACs if they passed, or gets a fresh one per adapter. A clone that fails the gate is never started.
+3. Gives the clone its own seed disk, boots it and checks it as for direct imports. The machine ID must equal the firmware UUID and the clone's VM UUID, and the MAC in the guest must be the configured one. After a restart, the data, SSH host key, machine ID, instance ID and MAC must be unchanged. Then it deletes the clone from UTM; its results stay in the work folder.
+4. Compares the clones: VM UUIDs, MAC addresses, machine IDs, instance IDs, host names and SSH host keys must all differ, and none may be the template's.
+5. Checks that the template is still stopped and exports it. Its disk and firmware variables must equal the built ones byte for byte, since a first boot changes both, and it must have no display screenshot. Then it deletes the template.
+6. Checks that the archive and the sealed bundle are unchanged.
+
 ## First boot with stock UTM
 
 The image has no user, no key and no host identity. Each copy gets them from its own NoCloud seed disk at first boot. Keep that data outside the image.
@@ -145,6 +156,19 @@ The image has no user, no key and no host identity. Each copy gets them from its
 
 The root filesystem grows to the disk size at first boot. Use a new `instance-id` and new keys for every copy. A copy whose seed is missing boots without any login.
 
+### Several copies: Clone before first boot
+
+A direct import keeps the archive's VM identifier, so copies imported on different Macs or one after another share a machine ID (see [Machine ID](#machine-id)). For independent copies, import once and clone:
+
+1. Import the archive once, as in step 3, and **do not start it**. This VM is the template. It has no seed disk, so it carries no first-boot data.
+2. For each copy, right-click the template in UTM's list and choose **Clone**. UTM gives the clone a new VM UUID, so the clone's machine ID at first boot is new too. UTM 5.0.9 **keeps the template's MAC address** in the clone.
+3. Before the clone's first start, edit it:
+   - **Network:** press **Random** next to the MAC address for every network adapter, and check that the address now differs from the template's and from every other copy's.
+   - **Drives** and **Port Forward:** as in step 4, with this copy's own seed disk (a new `instance-id` and key) and its own host port.
+4. Start the clone, never the template. A template that has been started is no longer unbooted: delete it and import the archive again.
+
+Keep the template stopped as long as you make copies from it. `builder/ubuntu/verify --clone` checks these steps.
+
 ## Machine ID
 
 The image ships `/etc/machine-id` as `uninitialized`, so each copy creates its machine ID at first boot and keeps it afterwards. In a QEMU VM, systemd takes that ID from the firmware (SMBIOS) UUID, and UTM sets the UUID from the VM's identifier. The image adds no code to change that.
@@ -156,10 +180,13 @@ UTM keeps the bundle's identifier on import unless a VM in its list already has 
 
 Software that uses the machine ID as a host identity then sees the same ID on those copies: for example systemd-networkd's DHCP client identifier, the journal folder name and `systemd-id128 machine-id`. Host name, instance ID, SSH host keys and login keys come from each copy's own first-boot data and are not affected. `verify` checks this behaviour as stated here.
 
+UTM's Clone gives a VM a new identifier. A clone made before the first boot therefore gets its own machine ID. Use [Clone before first boot](#several-copies-clone-before-first-boot) for independent copies; `verify --clone` checks it.
+
 ## Limits
 
 - **Firmware variables.** `Data/efi_vars.fd` carries the UEFI boot entries of the build machine. It holds no key or host data.
-- **Machine ID.** Copies that keep the archive's UTM identifier share a machine ID; see [Machine ID](#machine-id).
+- **Machine ID.** Copies that keep the archive's UTM identifier share a machine ID; see [Machine ID](#machine-id). Clones of an unbooted template do not.
+- **Clone keeps the MAC.** UTM 5.0.9's Clone copies the template's MAC address; give each clone a new one before its first start.
 - **Packages.** The cloud image is pinned; packages that cloud-init installs come from the Ubuntu archive at build time and are not. Every installed version is in the manifest.
 
 - **Warm and cold inference.** The first request after llama.cpp starts is several times slower than later ones; `verify` records both.
@@ -170,4 +197,4 @@ Software that uses the machine ID as a host identity then sees the same ID on th
 Tests/builder/run
 ```
 
-Runs without UTM, a virtual machine or the network: the archive checks against every rejected layout, archive packing in two time zones, the build's argument checks and its rejection of a wrong source digest. A change to the build or the guest scripts also needs a real build and `builder/ubuntu/verify` on an Apple Silicon Mac.
+Runs without UTM, a virtual machine or the network: the archive checks against every rejected layout, archive packing in two time zones, the build's argument checks and its rejection of a wrong source digest, and the identity gate of `verify --clone` (reused VM UUIDs and MAC addresses are refused). A change to the build or the guest scripts also needs a real build and `builder/ubuntu/verify` on an Apple Silicon Mac.
