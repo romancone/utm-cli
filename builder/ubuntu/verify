@@ -224,7 +224,7 @@ UD
   check "$C" "machine id is not the firmware UUID (UTM identifier)" "$([ "$(fact "$D/facts.txt" machine_id)" != "$FIRMWARE" ] && echo yes || echo no)" yes
   record "$C" "first-boot machine ID unit" "$(gs 'journalctl -b -u utm-image-machine-id.service -o cat --no-pager 2>/dev/null | grep -m1 "machine ID" || echo "no log"')"
   record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
-  record "$C" "journal folders (named after machine IDs)" "$(fact "$D/facts.txt" journal_folders)"
+  check "$C" "journal holds only this copy's machine ID (nothing from the build)" "$(fact "$D/facts.txt" journal_folders | xargs)" "$(fact "$D/facts.txt" machine_id)"
   record "$C" "Docker / Compose" "$(fact "$D/facts.txt" docker) / $(fact "$D/facts.txt" compose)"
 
   # Hardware Vulkan execution: llama.cpp's Vulkan server under Docker Compose with the render node mapped,

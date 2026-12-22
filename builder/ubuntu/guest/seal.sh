@@ -55,7 +55,9 @@ rm -f /var/lib/dhcp/*.leases /run/systemd/netif/leases/*
 printf 'ubuntu\n' > /etc/hostname
 
 step "logs and histories"
-journalctl --rotate >/dev/null 2>&1 || true
+# From here until power-off journald writes to /run only, so nothing of the build's last minutes,
+# shutdown included, reaches the persistent journal.
+journalctl --relinquish-var
 rm -rf /var/log/journal/*
 rm -rf /var/log/*.gz /var/log/*.1 /var/log/apt/* /var/log/unattended-upgrades/* /var/log/installer
 find /var/log -type f -exec truncate -s 0 {} +
