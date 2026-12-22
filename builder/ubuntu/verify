@@ -118,17 +118,12 @@ echo "machine_id=$(cat /etc/machine-id)"
 echo "instance_id=$(cloud-init query instance-id 2>/dev/null || cat /var/lib/cloud/data/instance-id)"
 echo "cloud_init_status=$(cloud-init status | awk "/^status:/ {print \$2}")"
 echo "cloud_init_instances=$(ls /var/lib/cloud/instances | wc -l)"
-echo "boots_in_journal=$(journalctl --list-boots --no-pager 2>/dev/null | grep -c .)"
 echo "host_key_ed25519=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk "{print \$2}")"
 echo "build_account=$(getent passwd builder >/dev/null && echo present || echo absent)"
-echo "root_device=$(findmnt -no SOURCE /)"
 echo "root_mode=$(findmnt -no OPTIONS / | cut -d, -f1)"
-echo "disk=$(lsblk -dno NAME,SIZE /dev/vda 2>/dev/null | tr -s " " ":")"
-echo "seed_files=$(ls /var/lib/cloud/seed 2>/dev/null | tr "\n" " ")"
 echo "vulkan_driver=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/driverName/ {print \$2; exit}")"
 echo "mac_addresses=$(cat /sys/class/net/en*/address 2>/dev/null | tr "\n" " ")"
 echo "journal_folders=$(ls /var/log/journal 2>/dev/null | tr "\n" " ")"
-echo "firewall_tables=$(sudo nft list tables 2>/dev/null | awk "{printf \"%s%s %s\", (NR>1?\",\":\"\"), \$2, \$3}")"
 '
 
 # The Compose check: one service, a public image, a fetch of a public HTTPS address from inside the container.

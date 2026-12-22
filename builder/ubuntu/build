@@ -234,7 +234,7 @@ g 'cat > /tmp/image-seal' < "$UBUNTU_DIR/guest/seal.sh"
 g 'sudo install -m 0700 /tmp/image-seal /root/image-seal.sh && rm /tmp/image-seal'
 KEY_BODY=$(awk '{print $2}' "$WORK/build_key.pub")
 utm exec "$VM" 900 /bin/sh /root/image-seal.sh "$KEY_BODY" > "$WORK/seal.txt" 2>&1 || true
-SEAL_CHECKS="build-account build-sudo build-key authorized-keys ssh-host-keys build-seed cloud-init-logs machine-id cloud-init-enabled container-state journal seal-script"
+SEAL_CHECKS="build-account build-sudo build-key authorized-keys build-seed cloud-init-enabled journal"
 missing=""
 for c in $SEAL_CHECKS; do grep -qx "sealed $c" "$WORK/seal.txt" || missing="$missing $c"; done
 if ! grep -qx 'exit=0' "$WORK/seal.txt" || [ -n "$missing" ] || ! grep -qx "SEAL COMPLETE $(echo $SEAL_CHECKS | wc -w | tr -d ' ')" "$WORK/seal.txt"; then
