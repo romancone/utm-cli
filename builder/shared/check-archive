@@ -1,0 +1,109 @@
+#!/bin/bash
+# check-archive <name>-utm.zip [--sha256 <hex>]
+#
+# Inspects a UTM VM archive before anything is extracted, the way stock UTM's "Open in UTM" download
+# imports it (UTMDownloadVMTask: ZIPFoundation, first entry ending in ".utm/"), but strictly:
+#   - the archive digest matches, when --sha256 is given;
+#   - exactly one top-level entry: the explicit directory entry <name>.utm/ matching the file name;
+#   - inside it only config.plist, Data/, one Data/*.qcow2 disk and optionally Data/efi_vars.fd;
+#   - no symlinks, no absolute or parent paths, no duplicates, no __MACOSX or other extra entries;
+#   - every file writable by its owner, so the imported machine can write its disk;
+#   - config.plist: QEMU backend, aarch64, one drive naming that disk, no removable or seed drive,
+#     no port forward, no host path.
+# Exit 0 when every check passes; 1 otherwise. Prints one line per check.
+set -euo pipefail
+
+say() { printf '%s\n' "$*" >&2; }
+[ $# -ge 1 ] || { say "usage: check-archive <name>-utm.zip [--sha256 <hex>]"; exit 2; }
+ZIP=$1; shift
+WANT_SHA=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sha256) WANT_SHA=$2; shift 2 ;;
+    *) say "unknown option: $1"; exit 2 ;;
+  esac
+done
+[ -f "$ZIP" ] || { say "no such file: $ZIP"; exit 2; }
+
+fail=0
+ok() { echo "ok    $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+
+FILE=$(basename "$ZIP")
+case "$FILE" in
+  *-utm.zip) BUNDLE="${FILE%-utm.zip}.utm" ;;
+  *) bad "archive name: expected <os>-<release>-<arch>-<revision>-utm.zip, got $FILE"; BUNDLE="" ;;
+esac
+[ -n "$BUNDLE" ] && ok "archive name $FILE names bundle $BUNDLE/"
+
+if [ -n "$WANT_SHA" ]; then
+  GOT=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+  if [ "$GOT" = "$WANT_SHA" ]; then ok "archive sha256 $GOT"; else bad "archive sha256 $GOT, expected $WANT_SHA"; fi
+fi
+
+# zipinfo -l: <mode> <version> <host os> <size> <type> <csize> <method> <date> <time> <name>
+LIST=$(zipinfo -l "$ZIP" 2>/dev/null) || { bad "not a readable ZIP archive"; exit 1; }
+ENTRIES=$(printf '%s\n' "$LIST" | awk '$1 ~ /^[-dlbcps?][-rwxsStTl?]{9}$/')
+[ -n "$ENTRIES" ] || { bad "no entries"; exit 1; }
+[ "$(printf '%s\n' "$ENTRIES" | awk 'NF != 10' | wc -l | tr -d ' ')" = 0 ] || bad "entry names with spaces or unexpected listing format"
+
+NAMES=$(printf '%s\n' "$ENTRIES" | awk '{print $10}')
+DUPS=$(printf '%s\n' "$NAMES" | LC_ALL=C sort | uniq -d)
+[ -z "$DUPS" ] && ok "no duplicate entries" || bad "duplicate entries: $DUPS"
+
+[ "$(printf '%s\n' "$ENTRIES" | awk '$3 != "unx"' | wc -l | tr -d ' ')" = 0 ] && ok "all entries carry Unix modes" || bad "entries without Unix modes"
+
+LINKS=$(printf '%s\n' "$ENTRIES" | awk '$1 ~ /^l/ {print $10}')
+[ -z "$LINKS" ] && ok "no symlinks" || bad "symlinks: $LINKS"
+
+UNSAFE=$(printf '%s\n' "$NAMES" | grep -E '^/|(^|/)\.\.(/|$)|\\|__MACOSX|(^|/)\.DS_Store$|(^|/)\._' || true)
+[ -z "$UNSAFE" ] && ok "no absolute, parent, __MACOSX or Finder metadata paths" || bad "unsafe or extra paths: $UNSAFE"
+
+TOP=$(printf '%s\n' "$NAMES" | awk -F/ '{print $1}' | LC_ALL=C sort -u)
+BUNDLES=$(printf '%s\n' "$NAMES" | grep -E '\.utm/$' || true)
+if [ "$(printf '%s\n' "$TOP" | wc -l | tr -d ' ')" = 1 ] && [ "$TOP" = "$BUNDLE" ]; then ok "one top-level entry: $BUNDLE"
+else bad "top-level entries: $(echo $TOP)"; fi
+if [ "$(printf '%s\n' "$BUNDLES" | grep -c . || true)" = 1 ] && [ "$BUNDLES" = "$BUNDLE/" ]; then ok "exactly one bundle"
+else bad "bundle directory entries: $(echo $BUNDLES)"; fi
+FIRST=$(printf '%s\n' "$NAMES" | grep -E '\.utm/$' | head -1 || true)
+[ "$FIRST" = "$BUNDLE/" ] && ok "explicit directory entry $BUNDLE/ (the entry UTM's importer selects)" || bad "missing explicit directory entry $BUNDLE/"
+
+# Allowed layout inside the bundle.
+DISKS=$(printf '%s\n' "$NAMES" | grep -E "^${BUNDLE//./\\.}/Data/[^/]+\.qcow2$" || true)
+[ "$(printf '%s\n' "$DISKS" | grep -c . || true)" = 1 ] && ok "one disk: ${DISKS#"$BUNDLE/"}" || bad "expected one Data/*.qcow2 disk, found: $(echo $DISKS)"
+for need in "$BUNDLE/config.plist" "$BUNDLE/Data/"; do
+  printf '%s\n' "$NAMES" | grep -qxF "$need" && ok "entry $need" || bad "missing entry $need"
+done
+EXTRA=$(printf '%s\n' "$NAMES" | grep -vxF -e "$BUNDLE/" -e "$BUNDLE/config.plist" -e "$BUNDLE/Data/" -e "$BUNDLE/Data/efi_vars.fd" | grep -vxF -e "${DISKS:-/none/}" || true)
+[ -z "$EXTRA" ] && ok "no other entries (no screenshot, seed media or saved state)" || bad "unexpected entries: $(echo $EXTRA)"
+
+# Modes: directories are directories, files are regular and writable by their owner.
+printf '%s\n' "$ENTRIES" | awk '{print $1, $10}' | while read -r mode name; do
+  case "$name" in
+    */) [ "${mode:0:1}" = d ] || echo "FAIL  $name is listed as a directory name but its mode is $mode" ;;
+    *)  [ "${mode:0:1}" = - ] || echo "FAIL  $name is not a regular file ($mode)"
+        [ "${mode:2:1}" = w ] || echo "FAIL  $name is read-only ($mode); UTM keeps that mode and the machine could not write it" ;;
+  esac
+done > "${TMPDIR:-/tmp}/check-archive.$$"
+if [ -s "${TMPDIR:-/tmp}/check-archive.$$" ]; then cat "${TMPDIR:-/tmp}/check-archive.$$"; fail=1; else ok "entry types and modes"; fi
+rm -f "${TMPDIR:-/tmp}/check-archive.$$"
+
+# The configuration, read out of the archive without extracting anything else.
+if [ "$fail" = 0 ]; then
+  T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+  unzip -p "$ZIP" "$BUNDLE/config.plist" > "$T/config.plist"
+  px() { plutil -extract "$1" raw -o - "$T/config.plist" 2>/dev/null || echo "<none>"; }
+  [ "$(px Backend)" = QEMU ] && ok "QEMU backend" || bad "backend $(px Backend)"
+  [ "$(px System.Architecture)" = aarch64 ] && ok "aarch64" || bad "architecture $(px System.Architecture)"
+  NDRIVES=$(plutil -extract Drive json -o - "$T/config.plist" | jq length)
+  [ "$NDRIVES" = 1 ] && ok "one drive" || bad "$NDRIVES drives (a seed or removable drive is left)"
+  [ "$(px Drive.0.ImageName)" = "$(basename "${DISKS:-none}")" ] && ok "the drive names the archived disk" || bad "drive image $(px Drive.0.ImageName)"
+  [ "$(px Drive.0.ImageType)" = Disk ] && ok "the drive is a disk" || bad "drive type $(px Drive.0.ImageType)"
+  [ "$(plutil -extract Network json -o - "$T/config.plist" | jq '[.[].PortForward // [] | length] | add // 0')" = 0 ] && ok "no port forward" || bad "port forwards present"
+  plutil -convert xml1 -o "$T/config.xml" "$T/config.plist"
+  HOSTPATHS=$(grep -Eo '(/Users/|/private/|/Volumes/|/var/folders/|file://)[^<]*' "$T/config.xml" || true)
+  [ -z "$HOSTPATHS" ] && ok "no host paths in config.plist" || bad "host paths in config.plist: $HOSTPATHS"
+fi
+
+[ "$fail" = 0 ] && echo "PASS  $FILE" || echo "REJECTED  $FILE"
+exit "$fail"

@@ -1,0 +1,156 @@
+#!/bin/bash
+# Offline tests of the image builder: no UTM, no virtual machine, no network.
+#   Tests/builder/run
+# Covers the archive checks (accepted layout and every rejected one), argument checks of the build
+# command and its rejection of a source image whose digest does not match, and the hardware identity
+# gate that verify --clone applies to a clone before its first start.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+CHECK="$ROOT/builder/shared/check-archive"
+BUILD="$ROOT/builder/ubuntu/build"
+T=$(mktemp -d); trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
+pass=0; fail=0
+ok() { echo "ok    $*"; pass=$((pass + 1)); }
+no() { echo "FAIL  $*"; fail=$((fail + 1)); }
+expect() { # <0|1> <description> <command...>: the command's exit status must be 0, or non-zero for 1
+  local want=$1 what=$2 rc; shift 2
+  "$@" > "$T/out.txt" 2>&1; rc=$?
+  if { [ "$want" = 0 ] && [ $rc -eq 0 ]; } || { [ "$want" = 1 ] && [ $rc -ne 0 ]; }; then ok "$what"
+  else no "$what (exit $rc)"; sed 's/^/      /' "$T/out.txt"; fi
+}
+expect_text() { # <text> <description>: the last command's output contains the text
+  grep -qF -- "$1" "$T/out.txt" && ok "$2" || { no "$2"; sed 's/^/      /' "$T/out.txt"; }
+}
+
+# A small bundle laid out like the real one.
+N=ubuntu-26.04-arm64-r1
+mkbundle() { # <folder> [port forward count]
+  mkdir -p "$1/$N.utm/Data"
+  jq -n --argjson pf "${2:-0}" '{Backend: "QEMU", ConfigurationVersion: 4,
+     Information: {Name: "ubuntu-26.04-arm64-r1", UUID: "00000000-0000-4000-8000-000000000000"},
+     System: {Architecture: "aarch64", MemorySize: 6144},
+     Drive: [{ImageName: "disk.qcow2", ImageType: "Disk", Interface: "VirtIO"}],
+     Network: [{Mode: "Emulated", PortForward: ([range($pf)] | map({GuestPort: 22, HostPort: 2222}))}]}' > "$1/config.json"
+  plutil -convert binary1 -o "$1/$N.utm/config.plist" "$1/config.json"; rm "$1/config.json"
+  head -c 4096 /dev/urandom > "$1/$N.utm/Data/disk.qcow2"
+  head -c 1024 /dev/zero > "$1/$N.utm/Data/efi_vars.fd"
+}
+mkzip() { # <folder> <zip> [zip options] : zips <name>.utm/ with explicit directory entries, like the builder
+  local d=$1 z=$2; shift 2
+  ( cd "$d" && find "$N.utm" | LC_ALL=C sort | sed -e '/\.utm$/s|$|/|' -e '/\/Data$/s|$|/|' | zip -X -0 -q "$@" -@ "$z" )
+}
+
+echo "# check-archive"
+mkbundle "$T/good"; mkzip "$T/good" "$T/$N-utm.zip"
+expect 0 "accepts the builder's layout" "$CHECK" "$T/$N-utm.zip"
+expect 0 "accepts the right digest" "$CHECK" "$T/$N-utm.zip" --sha256 "$(shasum -a 256 "$T/$N-utm.zip" | awk '{print $1}')"
+expect 1 "rejects a wrong digest" "$CHECK" "$T/$N-utm.zip" --sha256 "$(printf '0%.0s' {1..64})"
+
+mkdir -p "$T/nodir"; mkzip "$T/good" "$T/nodir/$N-utm.zip" -D
+expect 1 "rejects a missing $N.utm/ directory entry" "$CHECK" "$T/nodir/$N-utm.zip"
+expect_text "missing explicit directory entry $N.utm/" "  names the missing directory entry"
+
+mkdir -p "$T/two/x"; mkbundle "$T/two"; cp -R "$T/two/$N.utm" "$T/two/other.utm"
+( cd "$T/two" && zip -X -0 -q -r "$T/two/x/$N-utm.zip" "$N.utm" other.utm )
+expect 1 "rejects two bundles" "$CHECK" "$T/two/x/$N-utm.zip"
+
+mkdir -p "$T/extra/x"; mkbundle "$T/extra"; echo readme > "$T/extra/README.txt"
+( cd "$T/extra" && zip -X -0 -q -r "$T/extra/x/$N-utm.zip" "$N.utm" README.txt )
+expect 1 "rejects an extra top-level file" "$CHECK" "$T/extra/x/$N-utm.zip"
+
+mkdir -p "$T/link/x"; mkbundle "$T/link"; ln -s /etc/hosts "$T/link/$N.utm/Data/hosts"
+( cd "$T/link" && zip -X -0 -q -r -y "$T/link/x/$N-utm.zip" "$N.utm" )
+expect 1 "rejects a symlink" "$CHECK" "$T/link/x/$N-utm.zip"
+expect_text "symlinks:" "  names the symlink"
+
+mkdir -p "$T/shot/x"; mkbundle "$T/shot"; head -c 100 /dev/zero > "$T/shot/$N.utm/screenshot.png"
+mkzip "$T/shot" "$T/shot/x/$N-utm.zip"
+expect 1 "rejects a screenshot in the bundle" "$CHECK" "$T/shot/x/$N-utm.zip"
+
+mkdir -p "$T/seed/x"; mkbundle "$T/seed"; head -c 100 /dev/zero > "$T/seed/$N.utm/Data/seed.iso"
+mkzip "$T/seed" "$T/seed/x/$N-utm.zip"
+expect 1 "rejects seed media in the bundle" "$CHECK" "$T/seed/x/$N-utm.zip"
+
+mkdir -p "$T/mac/x"; mkbundle "$T/mac"; mkdir -p "$T/mac/__MACOSX"; echo x > "$T/mac/__MACOSX/._$N.utm"
+( cd "$T/mac" && zip -X -0 -q -r "$T/mac/x/$N-utm.zip" "$N.utm" __MACOSX )
+expect 1 "rejects __MACOSX entries" "$CHECK" "$T/mac/x/$N-utm.zip"
+
+mkdir -p "$T/ro/x"; mkbundle "$T/ro"; chmod a-w "$T/ro/$N.utm/Data/disk.qcow2"
+mkzip "$T/ro" "$T/ro/x/$N-utm.zip"
+expect 1 "rejects a read-only disk entry" "$CHECK" "$T/ro/x/$N-utm.zip"
+
+mkdir -p "$T/pf/x"; mkbundle "$T/pf" 1; mkzip "$T/pf" "$T/pf/x/$N-utm.zip"
+expect 1 "rejects a port forward in config.plist" "$CHECK" "$T/pf/x/$N-utm.zip"
+
+mkdir -p "$T/name"; mkzip "$T/good" "$T/name/ubuntu-26.04-arm64-r2-utm.zip"
+expect 1 "rejects a bundle that does not match the archive name" "$CHECK" "$T/name/ubuntu-26.04-arm64-r2-utm.zip"
+
+echo "# pack-archive"
+PACK="$ROOT/builder/shared/pack-archive"
+mkdir -p "$T/tz1" "$T/tz2"
+expect 0 "packs a bundle" env TZ=America/Los_Angeles "$PACK" "$T/good/$N.utm" "$T/tz1/$N-utm.zip" 202612120000
+expect 0 "packs the same bundle in another time zone" env TZ=Asia/Tokyo "$PACK" "$T/good/$N.utm" "$T/tz2/$N-utm.zip" 202612120000
+[ "$(shasum -a 256 < "$T/tz1/$N-utm.zip")" = "$(shasum -a 256 < "$T/tz2/$N-utm.zip")" ] \
+  && ok "  identical bytes in both time zones" || no "  identical bytes in both time zones"
+TIMES=$(zipinfo -T -l "$T/tz1/$N-utm.zip" | awk '$1 ~ /^[-d]/ {print $8}' | sort -u)
+[ "$TIMES" = "20261212.000000" ] && ok "  every entry carries the given time" || no "  every entry carries the given time (found: $TIMES)"
+expect 0 "the packed archive passes check-archive" "$CHECK" "$T/tz1/$N-utm.zip"
+expect 1 "refuses to overwrite an archive" "$PACK" "$T/good/$N.utm" "$T/tz1/$N-utm.zip" 202612120000
+
+echo "# build arguments and source digest"
+printf 'not a real image\n' > "$T/ubuntu-26.04-server-cloudimg-arm64.img"
+SRC="file://$T/ubuntu-26.04-server-cloudimg-arm64.img"
+GOOD=$(shasum -a 256 "$T/ubuntu-26.04-server-cloudimg-arm64.img" | awk '{print $1}')
+WRONG=$(printf 'f%.0s' {1..64})
+export UTM_DATA="$T/data"
+expect 0 "prints its version" "$BUILD" --version
+expect 1 "requires --serial" "$BUILD" --source-url "$SRC" --sha256 "$GOOD" --check-source
+expect 1 "rejects a malformed digest" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 abc --check-source
+expect 1 "rejects an http:// source" "$BUILD" --source-url "http://example.invalid/x.img" --serial 20261212 --sha256 "$GOOD" --check-source
+expect 1 "rejects another release" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" --release 24.04 --check-source
+expect 1 "requires the publisher's SHA256SUMS by default" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" --check-source
+expect 0 "accepts the matching digest" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" --no-publisher-check --check-source
+expect 1 "rejects a wrong source digest" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$WRONG" --no-publisher-check --check-source
+expect_text "does not match --sha256" "  says the digest does not match"
+printf '%s  ubuntu-26.04-server-cloudimg-arm64.img\n' "$WRONG" > "$T/SHA256SUMS"
+expect 1 "rejects a digest the publisher's SHA256SUMS contradicts" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" --check-source
+printf '%s  ubuntu-26.04-server-cloudimg-arm64.img\n' "$GOOD" > "$T/SHA256SUMS"
+expect 0 "accepts a digest the publisher's SHA256SUMS confirms" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" --check-source
+printf 'packages: []\n' > "$T/no-header.yaml"
+expect 1 "rejects a cloud-init document without #cloud-config" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" \
+  --cloud-init "$T/no-header.yaml" --revision r1 --output "$T/out"
+expect_text "must start with the line #cloud-config" "  says why"
+expect 1 "rejects a malformed revision" "$BUILD" --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" \
+  --cloud-init "$T/no-header.yaml" --revision 1 --output "$T/out"
+expect_text "--revision must look like r1" "  says why"
+
+echo "# clone identity gate (verify --clone)"
+VERIFY="$ROOT/builder/ubuntu/verify"
+gate() { bash -c '. "$1/builder/shared/lib.sh"; shift; identity_gate "$@"' _ "$ROOT" "$@"; }
+TU=11111111-1111-4111-8111-111111111111; TM=52:54:00:AA:00:01
+CU=22222222-2222-4222-8222-222222222222; CM=52:54:00:BB:00:01
+expect 0 "gate accepts a fresh VM UUID and MAC" gate "$CU" "$CM" "$TU" "$TM"
+expect 1 "gate refuses the template's VM UUID" gate "$TU" "$CM" "$TU" "$TM"; expect_text "refused: reused VM UUID" "  reason: reused VM UUID"
+expect 1 "gate refuses an earlier clone's VM UUID" gate "$CU" "52:54:00:CC:00:01" "$TU $(echo $CU | tr -d - | tr 0-9a-f 0-9A-F)" "$TM $CM"; expect_text "refused: reused VM UUID" "  reason: reused VM UUID"
+expect 1 "gate refuses the template's MAC on any adapter, in any case" gate "$CU" "52:54:00:cc:00:01,$(echo $TM | tr A-F a-f)" "$TU" "$TM"; expect_text "refused: reused MAC address" "  reason: reused MAC address"
+expect 1 "gate refuses an earlier clone's MAC" gate "33333333-3333-4333-8333-333333333333" "$CM" "$TU $CU" "$TM $CM"; expect_text "refused: reused MAC address" "  reason: reused MAC address"
+expect 1 "gate refuses the same MAC on two adapters" gate "$CU" "$CM $CM" "$TU" "$TM"
+expect 1 "gate refuses a VM without a MAC" gate "$CU" "" "$TU" "$TM"
+expect 1 "gate refuses an empty VM UUID" gate "" "$CM" "$TU" "$TM"
+touch "$T/a-utm.zip" "$T/a.manifest.json" "$T/m.gguf"
+expect 1 "verify --clone refuses --gguf (identity only)" "$VERIFY" --archive "$T/a-utm.zip" --manifest "$T/a.manifest.json" --clone --gguf "$T/m.gguf"; expect_text "--clone checks identities only" "  reason: identity only"
+
+echo "# syntax"
+for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archive "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run; do
+  expect 0 "bash -n $(basename "$f")" bash -n "$f"
+done
+for f in "$ROOT"/builder/ubuntu/guest/*.sh; do expect 0 "sh -n $(basename "$f")" sh -n "$f"; done
+# Compiling needs UTM's scripting dictionary, so only where UTM is installed (not on CI runners).
+if [ -d /Applications/UTM.app ]; then
+  expect 0 "AppleScript compiles" osacompile -o "$T/utm.scpt" "$ROOT/builder/shared/utm.applescript"
+else
+  echo "skip  AppleScript compiles: UTM is not installed, so its scripting terms are unknown"
+fi
+
+echo "$pass passed, $fail failed"
+[ $fail -eq 0 ]
