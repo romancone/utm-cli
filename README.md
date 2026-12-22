@@ -107,3 +107,7 @@ utm-cli access revoke lab GRANT_ID
 ```
 
 Verify that managed sessions close and that the revoked key cannot reconnect or restart the VM. Check a second valid grant independently. Remove temporary router rules when sharing ends. Revocation cannot recover copied data or undo changes made inside the guest.
+
+## 4. Build an Ubuntu image
+
+The image builder works today, without the planned CLI. On an Apple Silicon Mac with stock UTM, `builder/ubuntu/build` turns an official Ubuntu 26.04 ARM64 cloud image and a build-only cloud-init document into a sealed VM and a `ubuntu-26.04-arm64-<revision>-utm.zip` archive that UTM imports. `builder/ubuntu/verify` tests the archive with fresh copies, new first-boot data, Docker Compose and hardware Vulkan. See [docs/ubuntu-image-builder.md](docs/ubuntu-image-builder.md).
