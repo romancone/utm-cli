@@ -121,6 +121,7 @@ echo "compose=$(docker compose version --short 2>/dev/null)"
 echo "vulkan_device=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceName/ {print \$2; exit}")"
 echo "vulkan_device_type=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/deviceType/ {print \$2; exit}")"
 echo "vulkan_driver=$(vulkaninfo --summary 2>/dev/null | awk -F"= " "/driverName/ {print \$2; exit}")"
+echo "journal_folders=$(ls /var/log/journal 2>/dev/null | tr "\n" " ")"
 echo "firewall_tables=$(sudo nft list tables 2>/dev/null | awk "{printf \"%s%s %s\", (NR>1?\",\":\"\"), \$2, \$3}")"
 '
 fact() { awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print}' "$1"; }
@@ -223,6 +224,7 @@ UD
   check "$C" "machine id is not the firmware UUID (UTM identifier)" "$([ "$(fact "$D/facts.txt" machine_id)" != "$FIRMWARE" ] && echo yes || echo no)" yes
   record "$C" "first-boot machine ID unit" "$(gs 'journalctl -b -u utm-image-machine-id.service -o cat --no-pager 2>/dev/null | grep -m1 "machine ID" || echo "no log"')"
   record "$C" "SSH host key (ed25519)" "$(fact "$D/facts.txt" host_key_ed25519)"
+  record "$C" "journal folders (named after machine IDs)" "$(fact "$D/facts.txt" journal_folders)"
   record "$C" "Docker / Compose" "$(fact "$D/facts.txt" docker) / $(fact "$D/facts.txt" compose)"
 
   # Hardware Vulkan execution: llama.cpp's Vulkan server under Docker Compose with the render node mapped,
@@ -271,7 +273,8 @@ UD
   check "$C" "Compose service ran" "$(grep -c '^exit=0$' "$D/compose.txt")" 1
   check "$C" "container reached a public HTTPS address" "$(grep -o 'http_status=[0-9]*' "$D/compose.txt" | tail -1)" "http_status=200"
 
-  # The copy's own disk: write a marker and data, and look for the markers of earlier copies.
+  # The copy's own disk: no earlier copy wrote to it; then write a marker and data.
+  check "$C" "fresh disk: no marker of an earlier copy" "$(gs 'cat /var/lib/copy-marker 2>/dev/null || echo none')" none
   gs "echo $C | sudo tee /var/lib/copy-marker >/dev/null && sudo dd if=/dev/urandom of=/var/tmp/write-test bs=1M count=64 status=none && sync && sha256sum /var/tmp/write-test | cut -c1-16" > "$D/write.txt"
   record "$C" "64 MiB written to the copy's disk, sha256 prefix" "$(cat "$D/write.txt")"
   check "$C" "marker of this copy only" "$(gs 'cat /var/lib/copy-marker')" "$C"
