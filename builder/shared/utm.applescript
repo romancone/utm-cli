@@ -127,9 +127,11 @@ on run argv
 
       else if verb is "macs" then
         -- macs <id>: the MAC address of every network adapter, one per line, in adapter order.
+        set cfg to configuration of my vmById(item 2 of argv)
+        set nics to network interfaces of cfg
         set out to ""
-        repeat with nic in (network interfaces of (configuration of my vmById(item 2 of argv)))
-          set out to out & (address of nic) & linefeed
+        repeat with k from 1 to (count of nics)
+          set out to out & (address of (item k of nics)) & linefeed
         end repeat
         return out
 
