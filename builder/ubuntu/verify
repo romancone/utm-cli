@@ -63,7 +63,8 @@ need osascript hdiutil ssh ssh-keygen jq shasum unzip zipinfo plutil uuidgen nc
 need_utm
 
 # The builder's manifest, or the public one (see shared/public-manifest). The public one has no bundle
-# digest and no hardware, so the checks that need them are recorded without an expected value.
+# digest and no memory size, so exactly those two comparisons (check_built) are recorded without an expected
+# value. Every other check needs a non-empty expected value as before.
 if jq -e 'has("sha256")' "$MANIFEST" >/dev/null; then
   NAME=$(jq -er '[.os, .release, .arch, .revision] | join("-")' "$MANIFEST"); M_SHA=$(jq -er .sha256 "$MANIFEST"); M_TREE=""; M_MEMORY=""
   [ -z "$SEALED" ] || die "--sealed needs the builder's manifest: the public manifest has no bundle digest"
@@ -83,12 +84,15 @@ mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd -P)
 LOG="$WORK/verify.log"; RESULTS="$WORK/results.tsv"; : > "$RESULTS"
 T0=$(now)
 FAIL=0
-check() { # <copy> <name> <observed> <expected>; an empty expected value only records the observed one
+check() { # <copy> <name> <observed> <expected>
   local line
-  [ -n "$4" ] || { record "$1" "$2 (no expected value in the public manifest)" "$3"; return; }
   if [ "$3" = "$4" ]; then line=$(printf 'ok\t%s\t%s\t%s' "$1" "$2" "$3")
   else line=$(printf 'FAIL\t%s\t%s\t%s (expected %s)' "$1" "$2" "$3" "$4"); FAIL=1; fi
   printf '%s\n' "$line" >> "$RESULTS"; printf '%s\n' "$line" >&2
+}
+# The two values the public manifest does not have: compared with the builder's manifest, recorded otherwise.
+check_built() { # <copy> <name> <observed> <expected from the builder's manifest, or empty>
+  if [ -n "$M_TREE" ]; then check "$@"; else record "$1" "$2 (no expected value in the public manifest)" "$3"; fi
 }
 record() { printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RESULTS"; printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >&2; }
 
@@ -176,7 +180,7 @@ if [ $CLONE -eq 1 ]; then
   step "template: extracting into a new folder"
   unzip -q "$ZIP" -d "$TD/extract"
   [ "$(ls "$TD/extract")" = "$BUNDLE_NAME" ] || die "template: the extraction holds $(ls "$TD/extract"), not $BUNDLE_NAME"
-  check template "extracted bundle digest equals the built bundle" "$(tree_digest "$TD/extract/$BUNDLE_NAME")" "$M_TREE"
+  check_built template "extracted bundle digest equals the built bundle" "$(tree_digest "$TD/extract/$BUNDLE_NAME")" "$M_TREE"
   ARCHIVE_UUID=$(plutil -extract Information.UUID raw -o - "$TD/extract/$BUNDLE_NAME/config.plist")
   check template "first import: no VM in UTM has the archive's identifier" "$(utm list | awk -F'\t' -v u="$ARCHIVE_UUID" '$1 == u' | wc -l | tr -d ' ')" 0
   step "template: importing; it is never started"
@@ -199,7 +203,7 @@ for i in $(seq "$COPIES"); do
     step "$C: extracting into a new folder"
     unzip -q "$ZIP" -d "$D/extract"
     [ "$(ls "$D/extract")" = "$BUNDLE_NAME" ] || die "$C: the extraction holds $(ls "$D/extract"), not $BUNDLE_NAME"
-    check "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
+    check_built "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
   fi
 
   # New first-boot data: a key, an instance identity and a user only this copy has.
@@ -277,7 +281,7 @@ UD
   PORT=$(free_port)
   utm personalize "$ID" "$HOST" "$MAC" "$PORT" "$D/seed.iso"
   utm describe "$ID" > "$D/utm-configuration.txt"
-  check "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$M_MEMORY"
+  check_built "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$M_MEMORY"
   check "$C" "display" "$(fact "$D/utm-configuration.txt" display)" virtio-gpu-gl-pci
   check "$C" "drives (disk and seed)" "$(fact "$D/utm-configuration.txt" drives)" 2
   echo "$ID" > "$D/id"; echo "$PORT" > "$D/port"; echo "${MACS:-$MAC}" > "$D/macs"
