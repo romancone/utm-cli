@@ -3,7 +3,7 @@
 #   Tests/builder/run
 # Covers the archive checks (accepted layout and every rejected one), argument checks of the build
 # command and its rejection of a source image whose digest does not match, and the hardware identity
-# gate that verify --clone applies to a clone before its first start.
+# gate that verify --clone applies to a clone before its first start, and the public manifest.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 CHECK="$ROOT/builder/shared/check-archive"
@@ -140,8 +140,23 @@ expect 1 "gate refuses an empty VM UUID" gate "" "$CM" "$TU" "$TM"
 touch "$T/a-utm.zip" "$T/a.manifest.json" "$T/m.gguf"
 expect 1 "verify --clone refuses --gguf (identity only)" "$VERIFY" --archive "$T/a-utm.zip" --manifest "$T/a.manifest.json" --clone --gguf "$T/m.gguf"; expect_text "--clone checks identities only" "  reason: identity only"
 
+echo "# public manifest"
+PUBLIC="$ROOT/builder/shared/public-manifest"
+full() { # <uncommitted builder files> <recipe commit or null>
+  jq -n --argjson dirty "$1" --argjson commit "$2" '{name: "ubuntu-26.04-arm64-r1", os: "ubuntu", release: "26.04", arch: "arm64", revision: "r1",
+    built_utc: "2026-12-22T22:25:27Z", source: {url: "https://example.invalid/x.img", serial: "20261212", sha256: "aa"},
+    inputs: {cloud_init: {file: "cloud-init.yaml", sha256: "bb"}, source_repository_commit: $commit},
+    builder: {version: "0.3.1", commit: "dd", uncommitted_files: $dirty}, archive: {file: "x-utm.zip", sha256: "ee", bytes: 1}, packages: {}}'
+}
+full 0 '"cc"' > "$T/full.json"
+expect 0 "derives the public manifest" "$PUBLIC" "$T/full.json"
+[ "$(jq -cS . "$T/out.txt")" = '{"arch":"arm64","builder":{"commit":"dd"},"built_utc":"2026-12-22T22:25:27Z","os":"ubuntu","recipe":{"cloud_init_sha256":"bb","commit":"cc","source_sha256":"aa"},"release":"26.04","revision":"r1","sha256":"ee"}' ] \
+  && ok "  exactly the public fields" || { no "  exactly the public fields"; sed 's/^/      /' "$T/out.txt"; }
+full 1 '"cc"' > "$T/dirty.json"; expect 1 "refuses a build with uncommitted builder files" "$PUBLIC" "$T/dirty.json"
+full 0 null > "$T/nocommit.json"; expect 1 "refuses a build without a recipe commit" "$PUBLIC" "$T/nocommit.json"
+
 echo "# syntax"
-for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archive "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run; do
+for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archive "$ROOT"/builder/shared/public-manifest "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run; do
   expect 0 "bash -n $(basename "$f")" bash -n "$f"
 done
 for f in "$ROOT"/builder/ubuntu/guest/*.sh; do expect 0 "sh -n $(basename "$f")" sh -n "$f"; done

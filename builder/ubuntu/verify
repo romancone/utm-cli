@@ -12,7 +12,8 @@ usage() {
 usage: builder/ubuntu/verify --archive <name>-utm.zip --manifest <name>.manifest.json [options]
 
   --archive <zip>        the archive to test
-  --manifest <json>      its build manifest: expected archive SHA-256, bundle digest and hardware
+  --manifest <json>      the builder's manifest (expected archive SHA-256, bundle digest and memory) or the
+                         public manifest (expected archive SHA-256 only)
   --sha256 <hex>         expected archive SHA-256 instead of the manifest's (both must agree if both given)
   --sealed <bundle.utm>  the sealed bundle the archive was made from; checked unchanged at the end
   --copies <n>           number of fresh copies, tested one after another (default 2)
@@ -54,17 +55,25 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -f "$ZIP" ] || die "--archive must name a file"
-[ -f "$MANIFEST" ] || die "--manifest must name the build manifest"
+[ -f "$MANIFEST" ] || die "--manifest must name the builder's or the public manifest"
 [[ "$COPIES" =~ ^[1-9]$ ]] || die "--copies must be 1 to 9"
 [ -z "$GGUF" ] || [ -f "$GGUF" ] || die "--gguf must name a file"
 [ $CLONE -eq 0 ] || [ -z "$GGUF" ] || die "--clone checks identities only; it runs no GPU workload, so --gguf does not apply"
 need osascript hdiutil ssh ssh-keygen jq shasum unzip zipinfo plutil uuidgen nc
 need_utm
 
-M_SHA=$(jq -er .archive.sha256 "$MANIFEST"); M_TREE=$(jq -er .bundle.tree_sha256 "$MANIFEST")
-BUNDLE_NAME=$(jq -er .bundle.name "$MANIFEST"); NAME=$(jq -er .name "$MANIFEST")
+# The builder's manifest, or the public one (see shared/public-manifest). The public one has no bundle
+# digest and no hardware, so the checks that need them are recorded without an expected value.
+if jq -e 'has("sha256")' "$MANIFEST" >/dev/null; then
+  NAME=$(jq -er '[.os, .release, .arch, .revision] | join("-")' "$MANIFEST"); M_SHA=$(jq -er .sha256 "$MANIFEST"); M_TREE=""; M_MEMORY=""
+  [ -z "$SEALED" ] || die "--sealed needs the builder's manifest: the public manifest has no bundle digest"
+else
+  NAME=$(jq -er .name "$MANIFEST"); M_SHA=$(jq -er .archive.sha256 "$MANIFEST"); M_TREE=$(jq -er .bundle.tree_sha256 "$MANIFEST")
+  M_MEMORY=$(jq -er .hardware.memory_mib "$MANIFEST")
+fi
+BUNDLE_NAME=$NAME.utm
 [ -z "$WANT_SHA" ] || [ "$WANT_SHA" = "$M_SHA" ] || die "--sha256 differs from the manifest's archive digest"
-[ "$(basename "$ZIP")" = "$(jq -er .archive.file "$MANIFEST")" ] || die "the archive file name differs from the manifest's"
+[ "$(basename "$ZIP")" = "$NAME-utm.zip" ] || die "the archive file name is not $NAME-utm.zip, as the manifest says"
 WANT_SHA=$M_SHA
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -74,8 +83,9 @@ mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd -P)
 LOG="$WORK/verify.log"; RESULTS="$WORK/results.tsv"; : > "$RESULTS"
 T0=$(now)
 FAIL=0
-check() { # <copy> <name> <observed> <expected>
+check() { # <copy> <name> <observed> <expected>; an empty expected value only records the observed one
   local line
+  [ -n "$4" ] || { record "$1" "$2 (no expected value in the public manifest)" "$3"; return; }
   if [ "$3" = "$4" ]; then line=$(printf 'ok\t%s\t%s\t%s' "$1" "$2" "$3")
   else line=$(printf 'FAIL\t%s\t%s\t%s (expected %s)' "$1" "$2" "$3" "$4"); FAIL=1; fi
   printf '%s\n' "$line" >> "$RESULTS"; printf '%s\n' "$line" >&2
@@ -267,7 +277,7 @@ UD
   PORT=$(free_port)
   utm personalize "$ID" "$HOST" "$MAC" "$PORT" "$D/seed.iso"
   utm describe "$ID" > "$D/utm-configuration.txt"
-  check "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$(jq -r .hardware.memory_mib "$MANIFEST")"
+  check "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$M_MEMORY"
   check "$C" "display" "$(fact "$D/utm-configuration.txt" display)" virtio-gpu-gl-pci
   check "$C" "drives (disk and seed)" "$(fact "$D/utm-configuration.txt" drives)" 2
   echo "$ID" > "$D/id"; echo "$PORT" > "$D/port"; echo "${MACS:-$MAC}" > "$D/macs"

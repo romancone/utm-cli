@@ -86,6 +86,19 @@ builder/shared/check-archive ubuntu-26.04-arm64-r1-utm.zip --sha256 <expected sh
 
 It reads only the ZIP directory and `config.plist`, before anything is extracted. Stock UTM's download import ([`UTMDownloadVMTask`](https://github.com/utmapp/UTM/blob/main/Platform/UTMDownloadVMTask.swift)) extracts the first entry whose path ends in `.utm/` and ignores the rest, so the check is stricter. It rejects a wrong digest, a missing `<name>.utm/` directory entry, a bundle that does not match the file name, more than one bundle, extra top-level entries, symlinks, absolute or parent paths, `__MACOSX` and Finder files, screenshots, seed media or any file other than `config.plist`, one `Data/*.qcow2` and `Data/efi_vars.fd`, read-only files, and a configuration with more than one drive, a port forward or a host path.
 
+## Files to publish
+
+Publish two files: the archive and a public manifest with the same file name as the builder's, written to another folder. Keep the builder's manifest, `SHA256SUMS` and the logs on the Mac.
+
+```bash
+mkdir release
+cp ~/utm-data/images/ubuntu-26.04-arm64/r1/ubuntu-26.04-arm64-r1-utm.zip release/
+builder/shared/public-manifest ~/utm-data/images/ubuntu-26.04-arm64/r1/ubuntu-26.04-arm64-r1.manifest.json \
+  > release/ubuntu-26.04-arm64-r1.manifest.json
+```
+
+The public manifest holds `os`, `release`, `arch`, `revision`, `built_utc`, the archive's `sha256`, `recipe.commit`, `recipe.source_sha256`, `recipe.cloud_init_sha256` and `builder.commit`. The command refuses a build without a recipe commit or with uncommitted builder files.
+
 ## Verify on this Mac
 
 ```bash
@@ -96,7 +109,7 @@ builder/ubuntu/verify \
   --gguf path/to/small-model.gguf
 ```
 
-1. Checks the archive's SHA-256 against the manifest and its entries with `check-archive`.
+1. Checks the archive's SHA-256 against the manifest and its entries with `check-archive`. `--manifest` takes the builder's manifest or the public one. The public manifest has no bundle digest and no memory size, so those two comparisons are recorded without an expected value, and `--sealed` is refused.
 2. For each copy (two by default), one at a time: extracts the archive into a new folder, compares the extracted bundle with the built one, imports it into UTM, gives it a new MAC address, a loopback SSH forward and a new seed disk with its own host name, instance ID and SSH key, and boots it.
 3. Checks the copy: it was a first import (no VM in UTM had the archive's identifier), cloud-init done with one instance, the new host name and instance ID, no build account, a writable root filesystem, a machine ID equal to the firmware UUID and so to the copy's UTM identifier (see [Machine ID](#machine-id)), a journal that holds only that machine ID, and a Vulkan integrated GPU on Venus. With `--gguf`, it copies the model in and runs llama.cpp's Vulkan server (an upstream image pinned by digest, `--llama-image` to change it) under Docker Compose with the render node mapped. It sends one cold request of 12 tokens right after the start, then five warm requests of 64 tokens each with the prompt cache off, and records tokens and tokens per second for each. The copy passes when llama.cpp uses `Virtio-GPU Venus`, offloads every layer to it, and every request answers "Paris". Without `--gguf` that check is skipped and the result says so. A second Compose service pulls a public image and fetches a public HTTPS address.
 4. Writes a marker and 64 MiB to the copy's disk, restarts it and checks that the data, SSH host key and machine ID are unchanged and that first boot did not run again. Then it shuts the copy down and deletes it from UTM, so the next import is again a first import.
