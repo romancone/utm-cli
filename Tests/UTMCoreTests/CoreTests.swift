@@ -1,0 +1,378 @@
+import Foundation
+import Testing
+@testable import UTMCore
+@testable import UTMStock
+
+// Offline tests: no virtual machine, no UTM, no network. System tools that ship with macOS are used for real.
+
+@Suite struct InputContract {
+    @Test func acceptsTheDocumentedDocument() throws {
+        let dir = try Fixture.temporary()
+        let loaded = try BuildInputs.load(try Fixture.writeInputs(Fixture.inputs, in: dir))
+        #expect(loaded.inputs.metal_shim.commit.count == 40)
+        #expect(Names.sha256(loaded.sha256))
+    }
+    @Test(arguments: [
+        (["metal_shim", "commit"], Optional<String>.none),          // no pin
+        (["metal_shim", "commit"], "main"),                         // a branch is not a pin
+        (["tools", "uv", "sha256"], "abc"),
+        (["tools", "mise", "archive_binary"], "../mise"),           // leaves the archive
+        (["tools", "mise", "url"], "http://example.invalid/mise"),
+        (["applications"], "llama.cpp"),                            // anything else
+    ])
+    func refusesEverythingElse(path: [String], value: String?) throws {
+        let dir = try Fixture.temporary()
+        let file = try Fixture.writeInputs(Fixture.changed(path, to: value), in: dir)
+        #expect(throws: UTMError.self) { try BuildInputs.load(file) }
+    }
+    @Test func restoreIdentity() throws {
+        #expect(throws: UTMError.self) { try RestoreSource(url: "http://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)) }
+        #expect(throws: UTMError.self) { try RestoreSource(url: "https://example.invalid/a.img", build: "26C62", sha256: String(repeating: "a", count: 64)) }
+        #expect(throws: UTMError.self) { try RestoreSource(url: "https://example.invalid/a.ipsw", build: "27.3", sha256: String(repeating: "a", count: 64)) }
+        #expect(throws: UTMError.self) { try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: "abc") }
+        #expect(try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "A", count: 64)).sha256 == String(repeating: "a", count: 64))
+    }
+    @Test func appleCatalogListsTheImageForVirtualMacs() throws {
+        let url = "https://updates.cdn-apple.com/x/UniversalMac_27.3.1_26C91_Restore.ipsw"
+        let entry: [String: Any] = ["BuildVersion": "26C91", "FirmwareURL": url]
+        let catalog: [String: Any] = ["MobileDeviceSoftwareVersionsByVersion": ["1": ["MobileDeviceSoftwareVersions": [
+            "VirtualMac2,1": ["26C91": ["Restore": entry]],
+            "Mac16,1": ["26C91": ["Restore": entry.merging(["FirmwareSHA1": "5069A448777FA91C545C0175EFA9FAE459804EA1"]) { $1 }]]]]]]
+        let data = try PropertyListSerialization.data(fromPropertyList: catalog, format: .xml, options: 0)
+        #expect(AppleRestoreCatalog.listedSHA1(catalog: data, build: "26C91", url: url) == "5069a448777fa91c545c0175efa9fae459804ea1")
+        #expect(AppleRestoreCatalog.listedSHA1(catalog: data, build: "26C62", url: url) == nil)                // another build
+        #expect(AppleRestoreCatalog.listedSHA1(catalog: data, build: "26C91", url: url + "x") == nil)          // another address
+    }
+}
+
+@Suite struct UnsafePaths {
+    func request(inputs: URL, output: URL, work: URL?) throws -> BuildRequest {
+        var r = BuildRequest(restore: try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)),
+                             inputsFile: inputs, revision: "r1", output: output, repository: Fixture.repository, executable: "/usr/bin/true")
+        r.work = work
+        return r
+    }
+    func builder(_ data: URL) -> BaseBuilder {
+        let log = StepLog(); log.quiet = true
+        return BaseBuilder(runner: ScriptedRunner(), vm: FakeUTM(), data: DataRoot(data), progress: log)
+    }
+    @Test func aWorkspaceWithOtherFilesIsRefusedAndLeftAlone() throws {
+        let dir = try Fixture.temporary(), used = dir.appendingPathComponent("used")
+        try FileManager.default.createDirectory(at: used, withIntermediateDirectories: true)
+        try "keep".write(to: used.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let r = try request(inputs: try Fixture.writeInputs(Fixture.inputs, in: dir), output: dir.appendingPathComponent("out"), work: used)
+        #expect(throws: UTMError.self) { try builder(dir).validate(r) }
+        #expect(Files.text(used.appendingPathComponent("notes.txt")) == "keep")
+        #expect(!Files.exists(dir.appendingPathComponent("out")))
+    }
+    @Test func anOutputInsideTheWorkspaceIsRefused() throws {
+        let dir = try Fixture.temporary()
+        let inputs = try Fixture.writeInputs(Fixture.inputs, in: dir)
+        #expect(throws: UTMError.self) { try builder(dir).validate(try request(inputs: inputs, output: dir.appendingPathComponent("job/out"), work: dir.appendingPathComponent("job"))) }
+        #expect(throws: UTMError.self) { try builder(dir).validate(try request(inputs: inputs, output: dir.appendingPathComponent("job"), work: dir.appendingPathComponent("job"))) }
+        // Through a symlink it is still the same folder.
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("real"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("link"), withDestinationURL: dir.appendingPathComponent("real"))
+        #expect(throws: UTMError.self) { try builder(dir).validate(try request(inputs: inputs, output: dir.appendingPathComponent("link/out"), work: dir.appendingPathComponent("real"))) }
+    }
+    @Test func anExistingOutputIsNeverOverwritten() throws {
+        let dir = try Fixture.temporary(), out = dir.appendingPathComponent("out")
+        try FileManager.default.createDirectory(at: out.appendingPathComponent("macos-27-arm64-r1.utm"), withIntermediateDirectories: true)
+        let r = try request(inputs: try Fixture.writeInputs(Fixture.inputs, in: dir), output: out, work: nil)
+        #expect(throws: UTMError.self) { try builder(dir).validate(r) }
+        #expect(Files.isDirectory(out.appendingPathComponent("macos-27-arm64-r1.utm")))
+    }
+    @Test func aNewWorkspaceAndASeparateOutputAreAccepted() throws {
+        let dir = try Fixture.temporary()
+        let checked = try builder(dir).validate(try request(inputs: try Fixture.writeInputs(Fixture.inputs, in: dir), output: dir.appendingPathComponent("out"), work: dir.appendingPathComponent("job")))
+        #expect(checked.work.lastPathComponent == "job")
+        #expect(!Files.exists(checked.work))      // validation creates nothing
+    }
+    @Test func aWrongRestoreImageDigestStopsBeforeAnythingIsInstalled() throws {
+        let dir = try Fixture.temporary()
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("cache"), withIntermediateDirectories: true)
+        try "not a restore image".write(to: dir.appendingPathComponent("cache/a.ipsw"), atomically: true, encoding: .utf8)
+        let vm = FakeUTM(); let log = StepLog(); log.quiet = true
+        let b = BaseBuilder(runner: ScriptedRunner(), vm: vm, data: DataRoot(dir), progress: log)
+        let wrong = try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "f", count: 64))
+        #expect(throws: UTMError.self) { try b.verifiedRestoreImage(wrong, publisherCheck: false) }
+        let right = try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: try Digest.sha256(dir.appendingPathComponent("cache/a.ipsw")))
+        #expect(try b.verifiedRestoreImage(right, publisherCheck: false).check.contains("was not compared"))
+        // Apple's list does not name it: refused.
+        #expect(throws: UTMError.self) { try b.verifiedRestoreImage(right, publisherCheck: true, catalog: try PropertyListSerialization.data(fromPropertyList: [String: Any](), format: .xml, options: 0)) }
+        #expect(try vm.list().isEmpty)
+    }
+}
+
+@Suite struct Sealing {
+    let items: [String]
+    init() throws { items = try SealRecord.items(inSealScript: Files.text(Fixture.guestAssets.appendingPathComponent("seal.sh")) ?? "") }
+    func record(_ lines: [String]) -> String { (["guest=27.3 (26C62)"] + lines).joined(separator: "\n") + "\n" }
+    var complete: [String] { items.map { "sealed \($0)" } + ["seal=complete \(items.count) 2026-12-23T11:07:50Z"] }
+
+    @Test func theGuestScriptNamesItsItems() { #expect(items.contains("helper-password") && items.contains("build-access") && items.count >= 8) }
+    @Test func aCompleteRecordIsAccepted() throws { #expect(try BaseBuilder.confirmedSeal(record(complete), items: items).lines.count == items.count + 2) }
+    @Test func aMachineStoppedBeforeTheSealRanIsRefused() {
+        // Stopped during the first seconds of the detached phase: only the first phase's lines are there.
+        #expect(SealRecord(text: record([])).verdict(expecting: items) == .incomplete("not confirmed: \(items.joined(separator: ", "))"))
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(record([]), items: items) }
+    }
+    @Test func aSealInterruptedHalfwayIsRefused() {
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(record(Array(complete.prefix(4))), items: items) }
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(record(complete.dropLast()), items: items) }       // every item, no completion
+    }
+    @Test func aFailedCredentialReplacementIsRefused() {
+        let text = record(["sealed account-password", "seal=failed: the password of imagesetup could not be replaced"])
+        guard case .failed(let why) = SealRecord(text: text).verdict(expecting: items) else { Issue.record("not reported as failed"); return }
+        #expect(why.contains("imagesetup"))
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(text, items: items) }
+        // A completion line does not outweigh a failure, and a missing helper step is not overlooked.
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(record(complete + ["seal=failed: late"]), items: items) }
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(record(complete.filter { $0 != "sealed helper-password" }), items: items) }
+    }
+    @Test func aCompletionForFewerItemsIsRefused() {
+        #expect(throws: UTMError.self) { try BaseBuilder.confirmedSeal(record(items.map { "sealed \($0)" } + ["seal=complete 2 2026-12-23T11:07:50Z"]), items: items) }
+    }
+    @Test func thePasswordHelperReportsAProgramEndedByASignal() {
+        let feed = Fixture.guestAssets.appendingPathComponent("feed.exp").path
+        func run(_ script: String) -> Int32 { SystemRunner().run("/usr/bin/expect", ["-f", feed, "P", "/bin/sh", "-c", script], input: nil, timeout: 60, environment: ["P": "x", "PATH": "/usr/bin:/bin"], directory: nil).status }
+        #expect(run("exit 0") == 0)
+        #expect(run("exit 3") == 3)
+        #expect(run("kill -9 $$") != 0)
+    }
+}
+
+@Suite struct TransportAndProbes {
+    @Test func aFailedConnectionIsNotAnAnswer() {
+        #expect(RemoteOutcome.classify(ProcessResult(status: 255, stderr: "ssh: connect to host 192.0.2.1 port 22: Operation timed out")) == .transport("ssh: connect to host 192.0.2.1 port 22: Operation timed out"))
+        #expect(RemoteOutcome.classify(ProcessResult(status: 124)) == .transport("ssh exited 124"))
+        #expect(RemoteOutcome.classify(ProcessResult(status: 70, stdout: "x")) == .exited(status: 70, stdout: "x", stderr: ""))
+    }
+    @Test func probeOutcomes() {
+        #expect(ProbeOutcome.from(.exited(status: 0, stdout: "", stderr: "")) == .passed)
+        #expect(ProbeOutcome.from(.exited(status: 70, stdout: "", stderr: "")) == .failed)
+        #expect(ProbeOutcome.from(.exited(status: 69, stdout: "", stderr: "")) == .missing)
+        // Neither an SSH failure nor any other status is a failed probe.
+        #expect(ProbeOutcome.from(.transport("no route")).label.hasPrefix("error"))
+        #expect(ProbeOutcome.from(.exited(status: 1, stdout: "", stderr: "")).label.hasPrefix("error"))
+        #expect(ProbeOutcome.from(.transport("no route")) != .failed)
+    }
+    @Test func aFailedSSHCallIsAnErrorThatNamesTheStep() {
+        let ssh = GuestSSH(user: "vmuser", host: "192.0.2.1", key: URL(fileURLWithPath: "/nonexistent"), knownHosts: URL(fileURLWithPath: "/dev/null"),
+                           runner: ScriptedRunner { exe, _ in exe == "/usr/bin/ssh" ? ProcessResult(status: 255, stderr: "Connection refused") : nil })
+        #expect(ssh.run("true") == .transport("Connection refused"))
+        #expect(!ssh.reachable())
+        #expect(throws: UTMError.self) { try ssh.require("reading the guest version", "sw_vers") }
+    }
+    @Test func theMissingShimIsRefusedByTheGuestLauncher() {
+        // The launcher itself, run here where no shim is installed.
+        guard !Files.exists(URL(fileURLWithPath: ShimBuild.guestDirectory)) else { return }
+        let r = SystemRunner().run("/bin/bash", [Fixture.guestAssets.appendingPathComponent("utm-metal-shim").path, "run", "/usr/bin/true"])
+        #expect(ProbeOutcome.from(RemoteOutcome.classify(r)) == .missing)
+        #expect(r.stderr.contains("is not installed"))
+    }
+    @Test func anEmptyExpectationNeverPasses() {
+        let log = StepLog(); log.quiet = true
+        let v = Verifier(runner: ScriptedRunner(), vm: FakeUTM(), copies: CopyManager(runner: ScriptedRunner(), vm: FakeUTM(), data: DataRoot(URL(fileURLWithPath: "/nonexistent"))), progress: log)
+        #expect(!v.check("x", "empty against empty", expected: "", observed: ""))
+        #expect(v.check("x", "equal", expected: "a", observed: "a"))
+        #expect(v.failures == 1)
+    }
+}
+
+@Suite struct OwnedProcesses {
+    @Test func onlyTheRecordedProcessIsStopped() throws {
+        let runner = SystemRunner()
+        let pid = try CopyManager.spawnDetached("/bin/sleep", ["60"])
+        defer { kill(pid, SIGKILL) }
+        let mine = try #require(OwnedProcess.record(pid: pid, runner: runner))
+        // The same identifier with another start time is another process: it is not signalled.
+        let reused = OwnedProcess(pid: pid, started: "Mon Jan  1 00:00:00 2001")
+        #expect(!reused.stop(runner: runner))
+        #expect(mine.isAlive(runner: runner))
+        #expect(mine.stop(runner: runner))
+        for _ in 0..<50 where mine.isAlive(runner: runner) { usleep(100_000) }
+        #expect(!mine.isAlive(runner: runner))
+        #expect(!mine.stop(runner: runner))      // gone: nothing is signalled
+    }
+}
+
+@Suite struct Seeds {
+    static let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOx0C5cKq0mL9q1o3o0m4b1bYw3s9mV0k0m3n0r0e0p0"
+    @Test func theGuestReaderAcceptsWhatTheHostWrites() throws {
+        let dir = try Fixture.temporary()
+        let seed = try Seed(hostname: "demo", profile: .developer, publicKey: Seeds.key + " comment")
+        #expect(seed.document.split(separator: "\n").count == 5)
+        #expect(seed.publicKey == Seeds.key)
+        let file = dir.appendingPathComponent("first-boot.seed"); try seed.document.write(to: file, atomically: true, encoding: .utf8)
+        func guestReads(_ f: URL) -> Bool { SystemRunner().run("/bin/bash", ["-c", ". \"$1\"; read_seed \"$2\"", "_", Fixture.guestAssets.appendingPathComponent("seed.sh").path, f.path]).ok }
+        #expect(guestReads(file))
+        let extra = dir.appendingPathComponent("extra.seed"); try (seed.document + "run=id\n").write(to: extra, atomically: true, encoding: .utf8)
+        #expect(!guestReads(extra))
+    }
+    @Test func unsafeValuesAreRefused() {
+        #expect(throws: UTMError.self) { try Seed(hostname: "Demo VM", profile: .base, publicKey: Seeds.key) }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", profile: .base, publicKey: "command=\"id\" " + Seeds.key) }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", profile: .base, publicKey: "ssh-rsa AAAA") }
+    }
+}
+
+@Suite struct Copies {
+    func manager(_ dir: URL, _ vm: FakeUTM) -> CopyManager {
+        let m = CopyManager(runner: SystemRunner(), vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        m.sleep = { _ in }
+        return m
+    }
+    @Test func aCopyIsWritableHasItsOwnIdentityAndLeavesTheBaseAlone() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        let before = try Digest.tree(base).digest
+        let r = try manager(dir, vm).create(base: base, name: "demo", profile: .desktop)
+        let baseConfig = try BundleConfig(bundle: base)
+        #expect(r.id != baseConfig.uuid && Set(r.mac).isDisjoint(with: baseConfig.macAddresses))
+        #expect(vm.machines[r.id]?.name == "demo")
+        #expect(vm.machines[r.id]?.readOnlyEntries == 0)                 // never a read-only bundle in UTM
+        #expect(try Digest.tree(base).digest == before)
+        #expect(try Verifier.writableEntries(base) == 0)
+        #expect(Files.exists(dir.appendingPathComponent("data/instances/demo/key")))
+        #expect(((try? FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("data/staging").path)) ?? []).isEmpty)
+    }
+    @Test func everyCopyIsADifferentMac() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let a = try m.create(base: base, name: "one", profile: .base), b = try m.create(base: base, name: "two", profile: .base)
+        let inherited = try HardwareIdentity(config: try BundleConfig(bundle: base))
+        #expect(a.baseIdentity == inherited)
+        // Nothing of the base, nothing of each other: UTM identifier, hardware address, Apple machine identifier.
+        for c in [a, b] {
+            #expect(c.id != inherited.uuid && Set(c.mac).isDisjoint(with: inherited.mac) && c.machineIdentifier != inherited.machineIdentifier)
+            #expect(vm.machines[c.id]?.machineIdentifier == c.machineIdentifier)         // what UTM received is what was recorded
+        }
+        #expect(a.id != b.id && Set(a.mac).isDisjoint(with: b.mac) && a.machineIdentifier != b.machineIdentifier)
+        #expect(Files.text(m.keyFile("one").appendingPathExtension("pub")) != Files.text(m.keyFile("two").appendingPathExtension("pub")))
+    }
+    @Test func identifierReuseIsRejectedBeforeBoot() throws {
+        let base = HardwareIdentity(uuid: "A", mac: ["5e:1b:20:b4:7c:95"], machineIdentifier: "m-base")
+        let other = HardwareIdentity(uuid: "B", mac: ["02:00:00:00:00:01"], machineIdentifier: "m-other")
+        let fresh = HardwareIdentity(uuid: "C", mac: ["02:00:00:00:00:02"], machineIdentifier: "m-fresh")
+        #expect(fresh.refusal(against: [base, other]) == nil)
+        #expect(HardwareIdentity(uuid: "C", mac: fresh.mac, machineIdentifier: "m-base").refusal(against: [base, other]) == "reused Apple machine identifier")
+        #expect(HardwareIdentity(uuid: "C", mac: fresh.mac, machineIdentifier: "M-OTHER").refusal(against: [base, other]) == "reused Apple machine identifier")
+        #expect(HardwareIdentity(uuid: "b", mac: fresh.mac, machineIdentifier: "m-fresh").refusal(against: [base, other]) == "reused UTM identifier")
+        #expect(HardwareIdentity(uuid: "C", mac: ["5E:1B:20:B4:7C:95"], machineIdentifier: "m-fresh").refusal(against: [base, other]) == "reused hardware address")
+        #expect(HardwareIdentity(uuid: "C", mac: [], machineIdentifier: "m-fresh").refusal(against: []) != nil)
+        #expect(HardwareIdentity(uuid: "C", mac: fresh.mac, machineIdentifier: "").refusal(against: []) != nil)
+
+        // A copy whose record names an identity another copy has is not started, and UTM is never asked to.
+        let dir = try Fixture.temporary(), sealed = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let one = try m.create(base: sealed, name: "one", profile: .base)
+        var two = try m.create(base: sealed, name: "two", profile: .base)
+        two.machineIdentifier = one.machineIdentifier
+        try Files.writeJSON(two, to: m.directory("two").appendingPathComponent("copy.json"))
+        #expect(throws: UTMError.self) { try m.start("two", waitSeconds: 1) }
+        #expect(vm.machines[two.id]?.status == "stopped")
+        // And one that inherited the base's identifier is not started either.
+        var three = try m.create(base: sealed, name: "three", profile: .base)
+        three.machineIdentifier = three.baseIdentity.machineIdentifier
+        try Files.writeJSON(three, to: m.directory("three").appendingPathComponent("copy.json"))
+        #expect(throws: UTMError.self) { try m.start("three", waitSeconds: 1) }
+        #expect(vm.machines[three.id]?.status == "stopped")
+    }
+    @Test func aConflictingNameIsRefusedAndTheExistingCopyIsUntouched() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let first = try m.create(base: base, name: "demo", profile: .base)
+        let key = Files.text(m.keyFile("demo"))
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo", profile: .developer) }
+        #expect(try m.load("demo") == first)
+        #expect(Files.text(m.keyFile("demo")) == key)
+        #expect(vm.machines.count == 1 && vm.deleted.isEmpty)
+        // A folder someone else put there is a taken name too, and stays as it is.
+        let foreign = m.directory("theirs")
+        try FileManager.default.createDirectory(at: foreign, withIntermediateDirectories: true)
+        try "theirs".write(to: foreign.appendingPathComponent("notes"), atomically: true, encoding: .utf8)
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "theirs", profile: .base) }
+        #expect(Files.text(foreign.appendingPathComponent("notes")) == "theirs")
+    }
+    @Test func aFailedCreationRemovesOnlyWhatItMade() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        _ = try m.create(base: base, name: "kept", profile: .base)
+        vm.importError = UTMError("UTM: the import failed")
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "broken", profile: .base) }
+        #expect(!Files.exists(m.directory("broken")))                    // the reservation is released
+        #expect(vm.machines.count == 1 && (try? m.load("kept")) != nil)  // the other copy and its machine are still there
+        // UTM registered it under another identifier: that machine is this call's and is removed with the rest.
+        vm.importError = nil; vm.importReturns = "11111111-1111-4111-8111-111111111111"
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "renamed", profile: .base) }
+        #expect(vm.deleted.contains("11111111-1111-4111-8111-111111111111") && !Files.exists(m.directory("renamed")))
+        #expect(vm.machines.count == 1)
+        // A base that no longer matches its manifest is refused before anything is reserved for good.
+        let other = try Fixture.temporary(), changed = try Fixture.sealedBase(in: other)
+        Files.setWritable(changed, true); try Data([0]).write(to: changed.appendingPathComponent("Data/D.img")); Files.setWritable(changed, false)
+        vm.importReturns = nil
+        #expect(throws: UTMError.self) { try m.create(base: changed, name: "tampered", profile: .base) }
+        #expect(!Files.exists(m.directory("tampered")))
+    }
+    @Test func cleanupChecksThatTheMachineIsStillThisCopy() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let r = try m.create(base: base, name: "demo", profile: .base)
+        // The identifier now belongs to a machine of another name: it is not removed, and neither is the state.
+        vm.machines[r.id]?.name = "someone-elses"
+        #expect(throws: UTMError.self) { try m.remove("demo") }
+        #expect(vm.deleted.isEmpty && Files.exists(m.directory("demo")))
+        vm.machines[r.id]?.name = "demo"; vm.machines[r.id]?.status = "started"
+        #expect(throws: UTMError.self) { try m.remove("demo") }           // running: stop it first
+        vm.machines[r.id]?.status = "stopped"
+        try m.remove("demo")
+        #expect(vm.deleted == [r.id] && !Files.exists(m.directory("demo")))
+        #expect(throws: UTMError.self) { try m.load("demo") }
+    }
+    @Test func aCopyThatNeverAnswersOnSSHIsNotReportedReady() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let r = try m.create(base: base, name: "demo", profile: .base)
+        #expect(throws: UTMError.self) { try m.start("demo", waitSeconds: 1) }      // no address at all
+        #expect(try m.load("demo").address == nil)
+        vm.machines[r.id]?.status = "stopped"
+        #expect(throws: UTMError.self) { try m.stop("nobody") }
+    }
+    @Test func stoppingSaysHowTheCopyStopped() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let r = try m.create(base: base, name: "demo", profile: .base)
+        #expect(try m.stop("demo") == .alreadyStopped)
+        vm.machines[r.id]?.status = "started"
+        guard case .forced = try m.stop("demo") else { Issue.record("a guest that ignores the request must be reported as forced"); return }
+        #expect(vm.stopRequests == [.request, .force])
+        vm.machines[r.id]?.status = "started"; vm.stopsHonoured = [.request, .force]
+        guard case .stoppedOnRequest = try m.stop("demo") else { Issue.record("not reported as stopped on request"); return }
+    }
+}
+
+@Suite struct Adapter {
+    @Test func valuesTravelAsArgumentsNotInTheScript() throws {
+        var seen: [String] = []
+        let utm = StockUTM(runner: ScriptedRunner { exe, args in seen = args; return exe == "/usr/bin/osascript" ? ProcessResult(status: 0, stdout: "") : nil })
+        let name = "x\" & (do shell script \"id\") & \""
+        try utm.delete(name)
+        let script = seen.enumerated().filter { $0.offset > 0 && seen[$0.offset - 1] == "-e" }.map(\.element).joined(separator: "\n")
+        #expect(!script.contains("do shell script"))
+        #expect(seen.last == name)
+    }
+    @Test func listAndProgress() throws {
+        #expect(StockUTM.parseList("A\tone\tstopped\nB\ttwo\tstarted\n") == [VMInfo(id: "A", name: "one", status: "stopped"), VMInfo(id: "B", name: "two", status: "started")])
+        let utm = StockUTM(runner: ScriptedRunner { _, _ in ProcessResult(status: 0, stdout: "true\t0,78\n") })
+        let p = try utm.installProgress("A")
+        #expect(p.installing && abs(p.fraction - 0.78) < 0.001)
+        let refused = StockUTM(runner: ScriptedRunner { _, _ in ProcessResult(status: 1, stderr: "execution error: Not authorized to send Apple events to UTM. (-1743)") })
+        #expect(throws: UTMError.self) { try refused.list() }
+    }
+    @Test func theDataVolumeOfTheAttachedDiskIsFound() throws {
+        let list: [String: Any] = ["Containers": [
+            ["PhysicalStores": [["DeviceIdentifier": "disk3s2"]], "Volumes": [["DeviceIdentifier": "disk3s5", "Roles": ["Data"]]]],
+            ["PhysicalStores": [["DeviceIdentifier": "disk4s2"]], "Volumes": [["DeviceIdentifier": "disk7s1", "Roles": ["System"]], ["DeviceIdentifier": "disk7s5", "Roles": ["Data"]]]]]]
+        let data = try PropertyListSerialization.data(fromPropertyList: list, format: .xml, options: 0)
+        #expect(GuestDisk.dataVolume(apfsList: data, disk: "disk4") == "disk7s5")
+        #expect(GuestDisk.dataVolume(apfsList: data, disk: "disk9") == nil)
+    }
+    @Test func theBundleDigestIsTheSameAsShasumGives() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir)
+        let sh = SystemRunner().run("/bin/sh", ["-c", "cd \"$1\" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 \"$f\"; done | shasum -a 256 | cut -d ' ' -f 1", "_", base.path])
+        #expect(try Digest.tree(base).digest == sh.out)
+    }
+}

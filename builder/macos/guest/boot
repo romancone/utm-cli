@@ -1,0 +1,40 @@
+#!/bin/bash
+# Recurring startup of every copy, as root: load the guest firewall (guard.pf.conf), then open the copy's services.
+# SSH and Screen Sharing stay disabled in launchd, so macOS never starts them by itself at boot; this job loads them
+# for the running boot only, and only after the firewall is in place. If the firewall cannot be loaded, neither
+# service is opened and any that runs is closed: the copy is then reachable at its console only.
+set -uo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+LIB=/usr/local/libexec/utm-base
+STATE=/var/db/utm-base
+LOG=/var/log/utm-base.log
+CONF=${UTM_GUARD_CONF:-$LIB/guard.pf.conf}   # another file only to test the failure path
+log() { printf '%s boot %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }
+# open <launchd label> <plist>: load a disabled service for this boot and leave it disabled for the next one.
+open_service() {
+  launchctl print "system/$1" >/dev/null 2>&1 && return 0
+  launchctl enable "system/$1"
+  launchctl bootstrap system "$2"; local rc=$?
+  launchctl disable "system/$1"
+  return $rc
+}
+close_service() { launchctl bootout "system/$1" 2>/dev/null; launchctl disable "system/$1"; }
+
+guard() { pfctl -E -f "$CONF" >/dev/null 2>&1 && pfctl -s rules 2>/dev/null | grep -q '^block drop in quick proto tcp '; }
+GUARD=failed
+for _ in 1 2 3 4 5; do guard && { GUARD=loaded; break; }; sleep 2; done
+if [ "$GUARD" != loaded ]; then
+  close_service com.openssh.sshd
+  close_service com.apple.screensharing
+  log "$(sysctl -n kern.bootsessionuuid) the guest firewall could not be loaded from $CONF; SSH and Screen Sharing are closed"
+  exit 1
+fi
+SERVICES=""
+if [ -f "$STATE/instance" ]; then
+  open_service com.openssh.sshd /System/Library/LaunchDaemons/ssh.plist && SERVICES="ssh" || log "SSH could not be opened"
+  if [ -f "$STATE/screen-sharing" ]; then
+    open_service com.apple.screensharing /System/Library/LaunchDaemons/com.apple.screensharing.plist \
+      && SERVICES="$SERVICES screen-sharing" || log "Screen Sharing could not be opened"
+  fi
+fi
+log "$(sysctl -n kern.bootsessionuuid) rules=$(pfctl -s rules 2>/dev/null | wc -l | tr -d ' ') services=${SERVICES:-none}"
