@@ -1,0 +1,13 @@
+# feed.exp <variable> <program> [arguments]: runs the program on a terminal and answers each of its password
+# prompts with the value of the named environment variable. The password never appears in an argument list.
+log_user 0
+set timeout 120
+set pw $env([lindex $argv 0])
+spawn {*}[lrange $argv 1 end]
+expect {
+  -re {[Pp]assword[^\r\n]*:} { after 300; send -- "$pw\r"; exp_continue }
+  timeout { catch {exec kill [exp_pid]}; exit 124 }
+  eof
+}
+lassign [wait] pid spawn_id os_error value
+exit $value

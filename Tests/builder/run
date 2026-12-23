@@ -3,7 +3,8 @@
 #   Tests/builder/run
 # Covers the archive checks (accepted layout and every rejected one), argument checks of the build
 # command and its rejection of a source image whose digest does not match, and the hardware identity
-# gate that verify --clone applies to a clone before its first start, and the public manifest.
+# gate that verify --clone applies to a clone before its first start, and the public manifest. For macOS:
+# the common entry point, the build arguments and inputs document, the first-boot seed and the shim launcher.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 CHECK="$ROOT/builder/shared/check-archive"
@@ -155,14 +156,78 @@ expect 0 "derives the public manifest" "$PUBLIC" "$T/full.json"
 full 1 '"cc"' > "$T/dirty.json"; expect 1 "refuses a build with uncommitted builder files" "$PUBLIC" "$T/dirty.json"
 full 0 null > "$T/nocommit.json"; expect 1 "refuses a build without a recipe commit" "$PUBLIC" "$T/nocommit.json"
 
+echo "# common entry point"
+ENTRY="$ROOT/builder/build"
+expect 0 "builder/build ubuntu runs the Ubuntu builder" "$ENTRY" ubuntu --source-url "$SRC" --serial 20261212 --sha256 "$GOOD" --check-source
+expect_text "source ok  $GOOD" "  with the published options and the same result"
+expect 1 "builder/build ubuntu passes failures through" "$ENTRY" ubuntu --source-url "$SRC" --serial 20261212 --sha256 "$WRONG" --no-publisher-check --check-source
+expect 0 "builder/build macos runs the macOS builder" "$ENTRY" macos --version
+expect 1 "builder/build rejects another system" "$ENTRY" windows --version
+expect 1 "builder/build needs a system" "$ENTRY"
+
+echo "# macOS build arguments and source digest"
+MBUILD="$ROOT/builder/macos/build"
+printf 'not a real restore image\n' > "$T/UniversalMac_27.3_26C62_Restore.ipsw"
+MSRC="file://$T/UniversalMac_27.3_26C62_Restore.ipsw"
+MGOOD=$(shasum -a 256 "$T/UniversalMac_27.3_26C62_Restore.ipsw" | awk '{print $1}')
+expect 1 "requires --build" "$MBUILD" --source-url "$MSRC" --sha256 "$MGOOD" --check-source
+expect 1 "rejects a malformed build" "$MBUILD" --source-url "$MSRC" --build 27.3 --sha256 "$MGOOD" --check-source
+expect 1 "rejects an http:// source" "$MBUILD" --source-url "http://example.invalid/x.ipsw" --build 26C62 --sha256 "$MGOOD" --check-source
+expect 1 "rejects a source that is not a restore image" "$MBUILD" --source-url "$SRC" --build 26C62 --sha256 "$GOOD" --check-source
+expect 1 "rejects another release" "$MBUILD" --source-url "$MSRC" --build 26C62 --sha256 "$MGOOD" --release 26 --check-source
+expect 0 "accepts the matching digest" "$MBUILD" --source-url "$MSRC" --build 26C62 --sha256 "$MGOOD" --no-publisher-check --check-source
+expect 1 "rejects a wrong source digest" "$MBUILD" --source-url "$MSRC" --build 26C62 --sha256 "$WRONG" --no-publisher-check --check-source
+expect_text "nothing was installed" "  before anything is installed"
+inputs() { # <jq filter applied to a valid inputs document>
+  jq -n '{tools: {mise: {version: "1", url: "https://example.invalid/mise.tar.gz", sha256: ("a" * 64), archive_binary: "mise/bin/mise"},
+                  uv: {version: "1", url: "https://example.invalid/uv.tar.gz", sha256: ("b" * 64), archive_binary: "uv/uv"}},
+          metal_shim: {repository: "https://example.invalid/shim", commit: ("c" * 40), path: "libs/shim"}}' | jq "$1" > "$T/inputs.json"
+}
+mbuild() { "$MBUILD" --source-url "$MSRC" --build 26C62 --sha256 "$WRONG" --no-publisher-check --inputs "$T/inputs.json" --revision r1 --output "$T/mout"; }
+inputs .; expect 1 "accepts a complete inputs document (and stops at the digest)" mbuild; expect_text "does not match --sha256" "  stops at the digest, not at the inputs"
+inputs 'del(.metal_shim.commit)'; expect 1 "rejects inputs without the shim commit" mbuild; expect_text "--inputs must hold exactly" "  says what the inputs hold"
+inputs '.metal_shim.commit = "main"'; expect 1 "rejects a shim pin that is not a commit" mbuild; expect_text "--inputs must hold exactly" "  says what the inputs hold"
+inputs '.tools.uv.sha256 = "abc"'; expect 1 "rejects a tool without a SHA-256" mbuild; expect_text "--inputs must hold exactly" "  says what the inputs hold"
+inputs '.tools.mise.archive_binary = "../mise"'; expect 1 "rejects a tool path that leaves its archive" mbuild; expect_text "--inputs must hold exactly" "  says what the inputs hold"
+inputs '.applications = []'; expect 1 "rejects anything else in the inputs" mbuild; expect_text "--inputs must hold exactly" "  says what the inputs hold"
+
+echo "# macOS first-boot seed"
+seed() { bash -c '. "$1/builder/macos/lib.sh"; shift; "$@"' _ "$ROOT" "$@"; }
+ssh-keygen -q -t ed25519 -N '' -C test -f "$T/seedkey"
+expect 0 "writes a seed" seed macos_seed demo base "$(cat "$T/seedkey.pub")"; cp "$T/out.txt" "$T/first-boot.seed"
+expect 0 "the guest's reader accepts it" seed read_seed "$T/first-boot.seed"
+[ "$(wc -l < "$T/first-boot.seed" | tr -d ' ')" = 5 ] && ok "  five lines of data" || no "  five lines of data"
+expect 1 "refuses an unknown profile" seed macos_seed demo root "$(cat "$T/seedkey.pub")"
+expect 1 "refuses a name that is not a hostname" seed macos_seed 'Demo VM' base "$(cat "$T/seedkey.pub")"
+expect 1 "refuses a key with options" seed macos_seed demo base "command=\"id\" $(cat "$T/seedkey.pub")"
+{ cat "$T/first-boot.seed"; echo 'run=id'; } > "$T/extra.seed"
+expect 1 "the guest's reader refuses an extra line" seed read_seed "$T/extra.seed"
+sed 's/^base$/admin/' "$T/first-boot.seed" > "$T/profile.seed"
+expect 1 "the guest's reader refuses an unknown profile" seed read_seed "$T/profile.seed"
+
+echo "# Metal capability shim launcher"
+SHIM="$ROOT/builder/macos/guest/utm-metal-shim"
+if [ ! -e /usr/local/lib/utm-base/metal-shim ]; then
+  "$SHIM" run /usr/bin/true > "$T/out.txt" 2>&1; rc=$?
+  [ $rc -eq 69 ] && ok "refuses to run a program when the shim is missing (exit 69)" || no "refuses to run a program when the shim is missing (exit $rc)"
+  expect_text "the Metal capability shim is not installed" "  says the shim is not installed"
+else
+  echo "skip  missing shim: this machine has the shim installed"
+fi
+expect 1 "needs a program to run" "$SHIM" run
+
+
 echo "# syntax"
-for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archive "$ROOT"/builder/shared/public-manifest "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run; do
+for f in "$ROOT"/builder/shared/check-archive "$ROOT"/builder/shared/pack-archive "$ROOT"/builder/shared/public-manifest "$ROOT"/builder/shared/lib.sh "$ROOT"/builder/ubuntu/build "$ROOT"/builder/ubuntu/verify "$ROOT"/Tests/builder/run \
+  "$ROOT"/builder/build "$ROOT"/builder/macos/build "$ROOT"/builder/macos/copy "$ROOT"/builder/macos/verify "$ROOT"/builder/macos/lib.sh \
+  "$ROOT"/builder/macos/guest/{app-select,app-start,boot,firstboot,session,utm-base-desktop,utm-metal-shim,prepare.sh,seal.sh,seed.sh,selftest.sh}; do
   expect 0 "bash -n $(basename "$f")" bash -n "$f"
 done
 for f in "$ROOT"/builder/ubuntu/guest/*.sh; do expect 0 "sh -n $(basename "$f")" sh -n "$f"; done
 # Compiling needs UTM's scripting dictionary, so only where UTM is installed.
 if [ -d /Applications/UTM.app ]; then
   expect 0 "AppleScript compiles" osacompile -o "$T/utm.scpt" "$ROOT/builder/shared/utm.applescript"
+  expect 0 "macOS AppleScript compiles" osacompile -o "$T/utm-macos.scpt" "$ROOT/builder/macos/utm-macos.applescript"
 else
   echo "skip  AppleScript compiles: UTM is not installed, so its scripting terms are unknown"
 fi

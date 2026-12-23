@@ -1,0 +1,14 @@
+#!/bin/bash
+# Run a selected foreground application as the guest user, from launchd or SSH.
+set -euo pipefail
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+[ "$(id -u)" != 0 ] || { echo 'start the application as its guest user' >&2; exit 1; }
+APP="$HOME/.local/share/utm-base/current"
+[ -f "$APP/mise.toml" ] && [ ! -e "$APP/disabled" ] || exit 0
+cd -P "$APP"
+LOCK="$HOME/.local/share/utm-base/app.lock"
+if [ -f start-command ]; then
+  exec lockf -k -t 0 "$LOCK" mise exec -- /bin/sh ./start-command
+fi
+exec lockf -k -t 0 "$LOCK" mise run start

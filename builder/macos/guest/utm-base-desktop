@@ -1,0 +1,76 @@
+#!/bin/bash
+# utm-base-desktop enable|disable|status|autologin on|autologin off   (root; vmuser runs it through sudo)
+#   enable      Screen Sharing on, for the copy's account only. The base was sealed with the macOS permission
+#               already granted, or the person at the guest grants it once (see docs/macos-image-builder.md).
+#   disable     Screen Sharing off. The permission granted in the image stays in place.
+#   status      one line: switch, service, permission, allowed users, console user, automatic login, viewers
+#   autologin   on: the copy's account logs in at boot with its per-copy password. macOS keeps that password
+#               for the login window in /etc/kcpassword, a reversible encoding readable by root only. off: removes it.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+U=vmuser
+G=com.apple.access_screensharing
+SVC=system/com.apple.screensharing
+STATE=/var/db/utm-base
+TCC="/Library/Application Support/com.apple.TCC/TCC.db"
+[ "$(id -u)" = 0 ] || { echo 'run as root' >&2; exit 1; }
+
+permission() {
+  local n
+  n=$(sqlite3 "$TCC" "select count(distinct service) from access where client='com.apple.screensharing.agent'
+    and auth_value=2 and service in ('kTCCServiceScreenCapture','kTCCServicePostEvent')" 2>/dev/null || echo unreadable)
+  case "$n" in 2) echo granted ;; unreadable) echo unreadable ;; *) echo "missing($n/2)" ;; esac
+}
+status() {
+  local en ac
+  launchctl print-disabled system | grep -q -E '"com.apple.screensharing" => (disabled|true)' && en=disabled || en=enabled
+  launchctl print "$SVC" >/dev/null 2>&1 && ac=loaded || ac=not-loaded
+  echo "screen_sharing=$en service=$ac permission=$(permission)" \
+    "allowed=$(dscl . -read "/Groups/$G" GroupMembership 2>/dev/null | cut -d : -f 2 | xargs | tr ' ' ,)" \
+    "console_user=$(stat -f %Su /dev/console)" \
+    "autologin=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || echo off)" \
+    "viewers=$(lsof -nP -iTCP:5900 -sTCP:ESTABLISHED 2>/dev/null | grep -c screensha || true)"
+}
+
+case "${1:-}" in
+  enable)
+    id "$U" >/dev/null 2>&1 || { echo "no account $U" >&2; exit 1; }
+    dscl . -read "/Groups/$G" >/dev/null 2>&1 || dseditgroup -o create -q "$G"
+    for member in $(dscl . -read "/Groups/$G" GroupMembership 2>/dev/null | cut -d : -f 2); do
+      [ "$member" = "$U" ] || dseditgroup -o edit -d "$member" -t user "$G"
+    done
+    dseditgroup -o edit -a "$U" -t user "$G"
+    launchctl enable "$SVC"
+    launchctl print "$SVC" >/dev/null 2>&1 || launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist
+    status
+    ;;
+  disable)
+    launchctl bootout "$SVC" 2>/dev/null || true
+    launchctl disable "$SVC"
+    status
+    ;;
+  status) status ;;
+  autologin)
+    case "${2:-}" in
+      on)
+        [ -r "$STATE/credential" ] || { echo 'the per-copy password is gone; set a new one first' >&2; exit 1; }
+        # The same encoding as macOS's own Users & Groups setting.
+        /usr/bin/perl -e '
+          my @k = (0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F);
+          open(my $in, "<", $ARGV[0]) or die; my $p = <$in>; chomp $p; my @b = unpack("C*", $p); push @b, 0;
+          my $n = @b; my $pad = (12 - ($n % 12)) % 12; my $o = "";
+          $o .= chr($b[$_] ^ $k[$_ % 11]) for 0 .. $n - 1; $o .= chr($k[$_ % 11]) for $n .. $n + $pad - 1;
+          umask 077; open(my $f, ">", "/etc/kcpassword.new") or die; binmode $f; print $f $o; close $f;
+          rename("/etc/kcpassword.new", "/etc/kcpassword") or die;' "$STATE/credential"
+        defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser "$U"
+        ;;
+      off)
+        defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true
+        rm -f /etc/kcpassword
+        ;;
+      *) echo 'usage: utm-base-desktop autologin on|off' >&2; exit 1 ;;
+    esac
+    status
+    ;;
+  *) echo 'usage: utm-base-desktop enable|disable|status|autologin on|off' >&2; exit 1 ;;
+esac

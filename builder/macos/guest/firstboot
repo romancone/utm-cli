@@ -1,0 +1,134 @@
+#!/bin/bash
+# First-time setup of one copy. Installed as a root LaunchDaemon in the sealed macOS base.
+# Runs every 30 s until a copy is set up, then restarts the copy once and does nothing more. Reads the seed as data only.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+LIB=/usr/local/libexec/utm-base
+. "$LIB/seed.sh"
+
+STATE=/var/db/utm-base
+MOUNT=/var/run/utm-base-seed
+LOG=/var/log/utm-base.log
+LOGIN=vmuser
+SEED_VOLUME=UTMSEED
+SSH_SERVICE=system/com.openssh.sshd
+
+log() { printf '%s firstboot %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }
+reject() { # <seed digest> <reason>: log a rejected seed once; launchd keeps retrying quietly
+  local sum=$1
+  shift
+  if [ "$(cat "$STATE/rejected" 2>/dev/null)" != "$sum" ]; then
+    log "rejected the first-boot seed: $*"
+    printf '%s\n' "$sum" > "$STATE/rejected"
+  fi
+  exit 1
+}
+
+[ "$(id -u)" = 0 ] || exit 1
+[ -f "$STATE/sealed" ] || exit 0          # a build VM, not a copy
+[ ! -e "$STATE/instance" ] || exit 0      # set up already
+
+# The seed is one ISO 9660 volume named UTMSEED. ISO 9660 is read-only by design.
+devices=()
+for d in $(diskutil list -plist | plutil -extract AllDisks json -o - - | jq -r '.[]'); do
+  name=$(diskutil info -plist "$d" 2>/dev/null | plutil -extract VolumeName raw -o - - 2>/dev/null || true)
+  [ "$name" != "$SEED_VOLUME" ] || devices+=("$d")
+done
+[ ${#devices[@]} -gt 0 ] || exit 0       # no seed yet; launchd tries again
+[ ${#devices[@]} -eq 1 ] || reject "ambiguous:${#devices[@]}" "more than one $SEED_VOLUME volume"
+DEV=${devices[0]}
+INFO=$(diskutil info -plist "$DEV")
+[ "$(plutil -extract FilesystemType raw -o - - <<< "$INFO" 2>/dev/null)" = cd9660 ] \
+  || reject "filesystem:$DEV" "the $SEED_VOLUME volume is not ISO 9660"
+MP=$(plutil -extract MountPoint raw -o - - <<< "$INFO" 2>/dev/null || true)
+if [ -z "$MP" ]; then
+  install -d -m 0700 "$MOUNT"
+  mount -t cd9660 -r "/dev/$DEV" "$MOUNT"
+  trap 'umount "$MOUNT" 2>/dev/null || true' EXIT
+  MP=$MOUNT
+fi
+SEED="$MP/first-boot.seed"
+SUM=$(shasum -a 256 "$SEED" 2>/dev/null | cut -d ' ' -f 1 || echo missing)
+read_seed "$SEED" || reject "$SUM" "not a valid utm-seed-v1 document"
+printf '%s\n' "$SEED_KEY" | ssh-keygen -lf /dev/stdin >/dev/null 2>&1 || reject "$SUM" "the public key does not parse"
+log "accepted seed for instance $SEED_ID, profile $SEED_PROFILE"
+
+# The console account comes from the base. Each copy gives it a fresh password of 8 hexadecimal
+# characters, short enough to type, kept for the account in a root-made file it alone can read and never logged.
+# The secure token was moved away at the build, so root can set it without the old one. SELFTEST=1 (build VM only)
+# leaves the password, keychain, administrator state and restart alone.
+id "$LOGIN" >/dev/null 2>&1 || { log "no account $LOGIN in the base"; exit 1; }
+if [ "${SELFTEST:-0}" != 1 ]; then
+  PW=$(openssl rand -hex 4)
+  export PW
+  /usr/bin/expect -f "$LIB/feed.exp" PW /usr/bin/dscl . -passwd "/Users/$LOGIN" > /dev/null 2>&1 || true
+  /usr/bin/expect -f "$LIB/feed.exp" PW /usr/bin/dscl . -authonly "$LOGIN" > /dev/null 2>&1 \
+    || { log "the password of $LOGIN could not be set"; exit 1; }
+  printf '%s\n' "$PW" > "$STATE/credential.pending"
+  unset PW
+  chown "$LOGIN:staff" "$STATE/credential.pending"
+  chmod 0400 "$STATE/credential.pending"
+  mv "$STATE/credential.pending" "$STATE/credential"
+  # The login keychain was locked with the base's discarded password; the next login makes a new one.
+  rm -rf "/Users/$LOGIN/Library/Keychains"
+  "$LIB/utm-base-desktop" autologin on > /dev/null
+  # Base: a standard account. Developer and desktop: an administrator, sudo without a password.
+  if [ "$SEED_PROFILE" = base ]; then
+    dseditgroup -o edit -d "$LOGIN" -t user admin 2>/dev/null || true
+    rm -f /etc/sudoers.d/utm-vmuser
+  else
+    dseditgroup -o edit -a "$LOGIN" -t user admin
+    printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$LOGIN" > /etc/sudoers.d/utm-vmuser.pending
+    chmod 0440 /etc/sudoers.d/utm-vmuser.pending
+    visudo -cqf /etc/sudoers.d/utm-vmuser.pending || { log "sudo rule check failed"; exit 1; }
+    mv /etc/sudoers.d/utm-vmuser.pending /etc/sudoers.d/utm-vmuser
+  fi
+  IS_ADMIN=no
+  id -Gn "$LOGIN" | tr ' ' '\n' | grep -Fxq admin && IS_ADMIN=yes
+  case "$SEED_PROFILE:$IS_ADMIN" in base:no|developer:yes|desktop:yes) ;; *) log "unexpected administrator state"; exit 1 ;; esac
+fi
+"$LIB/session" >> "$LOG" 2>&1 || log "desktop settings could not be applied"
+install -d -o "$LOGIN" -g staff -m 0700 "/Users/$LOGIN/Library" "/Users/$LOGIN/Library/Logs"
+
+scutil --set ComputerName "$SEED_HOSTNAME"
+scutil --set LocalHostName "$SEED_HOSTNAME"
+scutil --set HostName "$SEED_HOSTNAME"
+
+# macOS Remote Login admits only members of com.apple.access_ssh when that group exists; the copy's account is
+# its only member. The key file and sshd rules below decide how it logs in.
+if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
+  for member in $(dscl . -read /Groups/com.apple.access_ssh GroupMembership 2>/dev/null | cut -d : -f 2); do
+    [ "$member" = "$LOGIN" ] || dseditgroup -o edit -d "$member" -t user com.apple.access_ssh
+  done
+  dseditgroup -o edit -a "$LOGIN" -t user com.apple.access_ssh
+fi
+
+# Key-only SSH for the one account, with host keys made by this copy.
+printf '%s\n' "$SEED_KEY" > "$STATE/authorized_keys.pending"
+chmod 0644 "$STATE/authorized_keys.pending"
+mv "$STATE/authorized_keys.pending" "$STATE/authorized_keys"
+ssh-keygen -A >/dev/null
+/usr/sbin/sshd -t
+EFFECTIVE=$(/usr/sbin/sshd -T 2>/dev/null)
+for setting in 'authenticationmethods publickey' 'passwordauthentication no' \
+  'kbdinteractiveauthentication no' "allowusers $LOGIN" 'permitrootlogin no' \
+  "authorizedkeysfile $STATE/authorized_keys"; do
+  grep -Fxqi "$setting" <<< "$EFFECTIVE" || { log "sshd setting missing: $setting"; exit 1; }
+done
+launchctl enable "$SSH_SERVICE"
+# A copy opens SSH after its one restart; the self-test opens it now.
+[ "${SELFTEST:-0}" != 1 ] || launchctl print "$SSH_SERVICE" >/dev/null 2>&1 || launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist
+
+if [ "$SEED_PROFILE" = desktop ]; then
+  "$LIB/utm-base-desktop" enable >> "$LOG" 2>&1 || log "Screen Sharing could not be enabled"
+fi
+
+printf 'instance_id=%s\nhostname=%s\nprofile=%s\nset_up=%s\n' "$SEED_ID" "$SEED_HOSTNAME" "$SEED_PROFILE" \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE/instance.pending"
+chmod 0644 "$STATE/instance.pending"
+mv "$STATE/instance.pending" "$STATE/instance"
+rm -f "$STATE/rejected"
+log "copy set up: SSH key-only for $LOGIN, host key $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d ' ' -f 2)"
+# One restart, so the automatic login uses the new password and every setting applies from a clean start.
+[ "${SELFTEST:-0}" = 1 ] || { log "restarting once"; shutdown -r now; }

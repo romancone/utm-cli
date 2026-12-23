@@ -1,0 +1,153 @@
+#!/bin/bash
+# Verifies a sealed macOS base made by builder/macos/build on this Mac, the way an owner uses it: disposable
+# copies, one at a time, each started, checked, restarted and removed. Run `verify --help` for the options.
+. "$(cd "$(dirname "$0")" && pwd -P)/lib.sh"
+
+usage() {
+  cat <<'U'
+usage: builder/macos/verify --base <name>.utm [options]
+
+  --base <bundle>        the sealed bundle; its manifest <name>.manifest.json is next to it
+  --profiles <list>      profiles of the copies, in order (default base,developer,desktop)
+  --report <folder>      where the results are written (default $UTM_DATA/work/verify-<name>-<time>)
+  --keep-failed          leave a failed copy in UTM for inspection
+
+Every copy is created with builder/macos/copy, so nothing is set up again in the base. Each must come up
+with its own disk, SSH host key, account password and instance record, refuse the key of the copy before
+it, hold the Metal capability shim of the manifest and keep its identity across a restart. The launcher
+must refuse a failed capability probe on every copy and a missing shim where the account may remove it
+(developer, desktop). The base must match its manifest before the first copy and after the last one.
+U
+}
+
+BASE=""; PROFILES=base,developer,desktop; REPORT=""; KEEP=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base) BASE=${2%/}; shift 2 ;;
+    --profiles) PROFILES=$2; shift 2 ;;
+    --report) REPORT=$2; shift 2 ;;
+    --keep-failed) KEEP=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+[ -n "$BASE" ] && [ -f "$BASE/config.plist" ] || die "--base must name a sealed bundle"
+RECORD="${BASE%.utm}.manifest.json"
+[ -f "$RECORD" ] || die "no manifest next to the bundle: $RECORD"
+for p in ${PROFILES//,/ }; do case "$p" in base|developer|desktop) ;; *) die "unknown profile: $p" ;; esac; done
+need osascript hdiutil ssh ssh-keygen jq shasum plutil uuidgen nc
+need_macos_host
+NAME=$(jq -er .name "$RECORD")
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+REPORT=${REPORT:-$UTM_DATA/work/verify-$NAME-$STAMP}
+mkdir -p "$REPORT"; REPORT=$(cd "$REPORT" && pwd -P)
+LOG="$REPORT/verify.log"; RESULTS="$REPORT/results.tsv"; : > "$RESULTS"
+T0=$(now)
+COPY="$MACOS_DIR/copy"
+SHIM_SHA=$(jq -er '.metal_shim.files["LumeMetalCapabilities-arm64.dylib"]' "$RECORD")
+PROBE_AT_BUILD=$(jq -r .metal_shim.verification.probe_passed "$RECORD")
+
+FAILED=0
+# check <copy> <what> <expected> <observed>: one line of the result; expected must not be empty.
+check() {
+  local s=PASS
+  [ -n "$3" ] && [ "$3" = "$4" ] || { s=FAIL; FAILED=1; }
+  printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$1" "$2" "$3" "$4" >> "$RESULTS"
+  say "  $s  $1: $2${4:+ ($4)}"
+}
+
+CURRENT=""
+cleanup() {
+  if [ -n "$CURRENT" ] && [ -f "$(copy_state "$CURRENT")/id" ]; then
+    if [ $KEEP -eq 1 ] && [ $FAILED -eq 1 ]; then say "left in UTM for inspection: $CURRENT"
+    else "$COPY" stop "$CURRENT" >/dev/null 2>&1 || true; "$COPY" remove "$CURRENT" >/dev/null 2>&1 || true; fi
+  fi
+}
+trap cleanup EXIT
+
+step "base $BASE"
+check base "bundle digest equals the manifest, before the copies" "$(jq -r .bundle.tree_sha256 "$RECORD")" "$(tree_digest "$BASE")"
+check base "no file of the base is writable" 0 "$(find "$BASE" -perm +222 | wc -l | tr -d ' ')"
+
+PREV_KEY=""; PREV_HOSTKEY=""; PREV_INSTANCE=""; PREV_CREDENTIAL=""; n=0
+for profile in ${PROFILES//,/ }; do
+  n=$((n + 1)); C="verify-$n-$profile-$(uuidgen | cut -c 1-6 | lower)"; CURRENT=$C
+  step "copy $n ($profile): $C"
+  "$COPY" create "$BASE" "$C" "$profile" --skip-base-check 2>> "$LOG"
+  S=$(copy_state "$C")
+  T1=$(now)
+  "$COPY" start "$C" 2>> "$LOG"
+  c() { copy_ssh "$C" "$@" </dev/null; }
+  console() { # the console user, once automatic login has happened (up to a minute)
+    local u=""
+    for _ in $(seq 30); do u=$(c 'stat -f %Su /dev/console' 2>/dev/null || true); [ "$u" != "$LOGIN" ] || break; sleep 2; done
+    echo "$u"
+  }
+  refused() { # <ssh options>: "denied" when the copy turns this login away
+    local out
+    out=$(ssh "$@" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$LOGIN@$(cat "$S/ip")" true 2>&1) || true
+    grep -q 'Permission denied' <<< "$out" && echo denied || echo allowed
+  }
+  check "$C" "first start to SSH, seconds" yes "$( [ $(( $(now) - T1 )) -le 300 ] && echo yes || echo no )"
+  say "       ready after $(( $(now) - T1 )) s"
+  INSTANCE=$(c "sed -n 's/^instance_id=//p' /var/db/utm-base/instance")
+  HOSTKEY=$(ssh-keygen -lf "$S/known_hosts" | awk '{print $2}')
+  CREDENTIAL=$(c 'shasum -a 256 < /var/db/utm-base/credential' | awk '{print $1}')
+  check "$C" "instance record names this copy" "$C" "$(c "sed -n 's/^hostname=//p' /var/db/utm-base/instance")"
+  check "$C" "profile in the instance record" "$profile" "$(c "sed -n 's/^profile=//p' /var/db/utm-base/instance")"
+  check "$C" "host name" "$C" "$(c 'scutil --get LocalHostName')"
+  check "$C" "password login refused" denied "$(refused -o PubkeyAuthentication=no)"
+  case "$profile" in base) ADMIN=no ;; *) ADMIN=yes ;; esac
+  check "$C" "administrator" "$ADMIN" "$(c 'id -Gn' | tr ' ' '\n' | grep -qx admin && echo yes || echo no)"
+  check "$C" "sudo without a password" "$ADMIN" "$(c 'sudo -n true' 2>/dev/null && echo yes || echo no)"
+  check "$C" "console session after automatic login" "$LOGIN" "$(console)"
+  [ "$profile" != desktop ] || check "$C" "Screen Sharing switched on" enabled "$(c "sudo -n $GUEST_LIB/utm-base-desktop status" | sed -n 's/^screen_sharing=\([^ ]*\).*/\1/p')"
+  check "$C" "disk is writable and its own" "$C" "$(c "echo $C > ~/verify-marker && sync && cat ~/verify-marker")"
+  check "$C" "pinned mise and uv" "$(jq -r '.inputs.tools | "\(.mise.version) \(.uv.version)"' "$RECORD")" "$(c 'echo $(mise --version 2>/dev/null | cut -d " " -f 1) $(uv --version | cut -d " " -f 2)')"
+  check "$C" "shim library digest equals the manifest" "$SHIM_SHA" "$(c "shasum -a 256 $SHIM_DIR/LumeMetalCapabilities-arm64.dylib" | awk '{print $1}')"
+  check "$C" "shim files match their SHA256SUMS and signature" ok "$(c "cd $SHIM_DIR && shasum -a 256 -c SHA256SUMS >/dev/null && codesign --verify --strict LumeMetalCapabilities-arm64.dylib && test -s LICENSE && test -s SOURCE && echo ok")"
+  RC=0; c 'utm-metal-shim probe' > "$REPORT/$C.probe.txt" 2>&1 || RC=$?
+  check "$C" "capability probe with the shim, as at the build" "$PROBE_AT_BUILD" "$([ $RC -eq 0 ] && echo true || echo false)"
+  c "$SHIM_DIR/metal-capabilities 1009" > "$REPORT/$C.probe-stock.txt" 2>&1 || true
+  check "$C" "without the shim the device does not answer for Apple GPU family 1009" supports_family=false "$(grep '^supports_family' "$REPORT/$C.probe-stock.txt")"
+  # The library stays inactive for a ceiling outside the Apple family range (1001 to 1999), so this probe fails for real.
+  RC=0; c 'UTM_METAL_APPLE_FAMILY_MAX=2002 utm-metal-shim run /usr/bin/true' > "$REPORT/$C.failed-probe.txt" 2>&1 || RC=$?
+  check "$C" "failed capability probe: the launcher refuses to start the program" "70 the capability probe failed" "$RC $(grep -o 'the capability probe failed' "$REPORT/$C.failed-probe.txt" | head -1)"
+  if [ "$ADMIN" = yes ]; then
+    RC=0; c "sudo -n mv $SHIM_DIR $SHIM_DIR.aside; utm-metal-shim run /usr/bin/true; rc=\$?; sudo -n mv $SHIM_DIR.aside $SHIM_DIR; exit \$rc" > "$REPORT/$C.missing-shim.txt" 2>&1 || RC=$?
+    check "$C" "missing shim: the launcher refuses to start the program" "69 the Metal capability shim is not installed" "$RC $(grep -o 'the Metal capability shim is not installed' "$REPORT/$C.missing-shim.txt" | head -1)"
+  fi
+  if [ -n "$PREV_KEY" ]; then
+    check "$C" "host key differs from the copy before" different "$([ "$HOSTKEY" != "$PREV_HOSTKEY" ] && echo different || echo same)"
+    check "$C" "instance differs from the copy before" different "$([ "$INSTANCE" != "$PREV_INSTANCE" ] && echo different || echo same)"
+    check "$C" "account password differs from the copy before" different "$([ "$CREDENTIAL" != "$PREV_CREDENTIAL" ] && echo different || echo same)"
+    check "$C" "key of the copy before is refused" denied "$(refused -i "$PREV_KEY" -o IdentitiesOnly=yes)"
+    check "$C" "no marker of the copy before" none "$(c 'ls ~ | grep -v "^verify-marker$" | grep -c verify- || true' | sed 's/^0$/none/')"
+  fi
+
+  step "copy $n ($profile): restart"
+  "$COPY" stop "$C" 2>> "$LOG"
+  T1=$(now)
+  "$COPY" start "$C" 2>> "$LOG"
+  say "       ready after $(( $(now) - T1 )) s"
+  check "$C" "after restart: console session after automatic login" "$LOGIN" "$(console)"
+  check "$C" "after restart: same host key" "$HOSTKEY" "$(ssh-keygen -lf "$S/known_hosts" | awk '{print $2}')"
+  check "$C" "after restart: same instance" "$INSTANCE" "$(c "sed -n 's/^instance_id=//p' /var/db/utm-base/instance")"
+  check "$C" "after restart: the marker is still on its disk" "$C" "$(c 'cat ~/verify-marker')"
+  RC=0; c 'utm-metal-shim probe' > "$REPORT/$C.probe-restart.txt" 2>&1 || RC=$?
+  check "$C" "after restart: capability probe with the shim, as at the build" "$PROBE_AT_BUILD" "$([ $RC -eq 0 ] && echo true || echo false)"
+
+  # The copy's key stays in the report folder only to try it against the next copy.
+  cp "$S/key" "$REPORT/previous-key"; PREV_KEY="$REPORT/previous-key"
+  PREV_HOSTKEY=$HOSTKEY; PREV_INSTANCE=$INSTANCE; PREV_CREDENTIAL=$CREDENTIAL
+  "$COPY" stop "$C" 2>> "$LOG"
+  "$COPY" remove "$C" 2>> "$LOG"
+  CURRENT=""
+done
+rm -f "$REPORT/previous-key"
+
+step "base, after the copies"
+check base "bundle digest equals the manifest, after the copies" "$(jq -r .bundle.tree_sha256 "$RECORD")" "$(tree_digest "$BASE")"
+TOTAL=$(wc -l < "$RESULTS" | tr -d ' '); BAD=$(grep -c '^FAIL' "$RESULTS" || true)
+step "$([ $FAILED -eq 0 ] && echo PASS || echo FAIL): $TOTAL checks, $BAD failed, $(( $(now) - T0 )) s; results in $RESULTS"
+exit $FAILED

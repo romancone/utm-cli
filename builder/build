@@ -1,0 +1,13 @@
+#!/bin/bash
+# Common entry point of the image builders: builder/build <os> [options] runs builder/<os>/build with the
+# same options. Each operating system has its own implementation and its own inputs.
+#   builder/build ubuntu --help
+#   builder/build macos --help
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd -P)"
+case "${1:-}" in
+  ubuntu|macos) OS=$1; shift; exec "$DIR/$OS/build" "$@" ;;
+  --version) tr -d ' \n' < "$DIR/shared/VERSION"; echo ;;
+  -h|--help) echo "usage: builder/build ubuntu|macos [options]   (builder/build <os> --help lists them)" ;;
+  *) echo "usage: builder/build ubuntu|macos [options]   (builder/build <os> --help lists them)" >&2; exit 2 ;;
+esac

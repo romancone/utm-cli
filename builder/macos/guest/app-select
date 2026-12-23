@@ -1,0 +1,56 @@
+#!/bin/bash
+# utm-app-select: install an application folder (a mise.toml with install and start tasks) for this account and
+# start it at login. No application-specific branches.
+set -euo pipefail
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+usage() { die 'usage: app-select <guest recipe folder> [--env-file <file>] [--no-start] [--start-command <command>]'; }
+[ "$(id -u)" != 0 ] || die 'select the application as its guest user'
+[ $# -ge 1 ] || usage
+RECIPE=$1
+shift
+[ -f "$RECIPE/mise.toml" ] || die 'recipe directory must contain mise.toml'
+ENV_FILE=""
+DISABLED=false
+START_CMD=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env-file) [ $# -ge 2 ] || usage; ENV_FILE=$2; shift 2 ;;
+    --no-start) DISABLED=true; shift ;;
+    --start-command) [ $# -ge 2 ] || usage; START_CMD=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+
+ROOT="$HOME/.local/share/utm-base"
+GUI="gui/$(id -u)"
+SERVICE="$GUI/org.utm.base.app"
+mkdir -p "$ROOT"
+STAGE=$(mktemp -d "$ROOT/recipe.XXXXXXXX")
+LINK="$STAGE.link"
+trap 'rm -f "$LINK"; [ -L "$ROOT/current" ] && [ "$(readlink "$ROOT/current")" = "$STAGE" ] || rm -rf "$STAGE"' EXIT
+# The recipe's own files (mise.toml and, where it has one, a dependency lock). Hidden files such as .env.example stay behind.
+find "$RECIPE" -maxdepth 1 -type f ! -name '.*' -exec cp {} "$STAGE/" \;
+if [ -n "$ENV_FILE" ]; then install -m 0600 "$ENV_FILE" "$STAGE/.env"; fi
+if [ -n "$START_CMD" ]; then printf '%s\n' "$START_CMD" > "$STAGE/start-command"; fi
+if $DISABLED; then touch "$STAGE/disabled"; fi
+
+(
+  cd "$STAGE"
+  mise trust ./mise.toml
+  mise install
+  mise run install
+)
+
+if launchctl print "$SERVICE" >/dev/null 2>&1; then launchctl bootout "$SERVICE"; fi
+# Protect against replacing the selection during a sessionless test using app-start.
+ln -s "$STAGE" "$LINK"
+lockf -k -t 0 "$ROOT/app.lock" mv -fh "$LINK" "$ROOT/current"
+if $DISABLED; then exit 0; fi
+if launchctl print "$GUI" >/dev/null 2>&1; then
+  launchctl bootstrap "$GUI" /Library/LaunchAgents/org.utm.base.app.plist
+else
+  printf '%s\n' 'Selected. Login starts the LaunchAgent. To test without a GUI, use app-start directly.'
+fi

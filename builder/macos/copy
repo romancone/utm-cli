@@ -1,0 +1,166 @@
+#!/bin/bash
+# Working copies of a sealed macOS base made by builder/macos/build, in stock UTM on the same Mac.
+# Run `copy --help` for the commands; docs/macos-image-builder.md explains them.
+. "$(cd "$(dirname "$0")" && pwd -P)/lib.sh"
+
+usage() {
+  cat <<'U'
+usage: builder/macos/copy <command>
+
+  create <base.utm> <name> base|developer|desktop [--fresh-identity] [--key <key.pub>] [--skip-base-check]
+                    a writable clone of the sealed base, registered in UTM with its own identifier,
+                    network address, SSH key and first-boot seed; the base is not changed. It first compares
+                    the base with its manifest, which reads the whole disk (about two minutes);
+                    --skip-base-check leaves that out when the base was checked just before
+  start <name> [--show]   start the copy and wait for SSH; the first start sets the copy up and restarts it once.
+                    Its UTM window is then minimized (it keeps its display and GPU); --show leaves it open
+  ssh <name> [command]    run a command, or open a shell, as the copy's account
+  credential <name>       the copy's own password, for its console or Screen Sharing
+  screen <name>           Screen Sharing through an SSH forward (desktop profile)
+  stop <name>             shut the copy down
+  drop-seed <name>        detach the first-boot seed disk of a stopped copy
+  remove <name>           delete a stopped copy from UTM and its local state
+
+State of a copy: $UTM_DATA/instances/<name>/ (UTM_DATA defaults to ~/utm-data).
+U
+}
+
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+VERB=$1; shift
+case "$VERB" in
+  -h|--help) usage; exit 0 ;;
+  create)
+    [ $# -ge 3 ] || { usage >&2; exit 2; }
+    BASE=${1%/}; NAME=$2; PROFILE=$3; shift 3
+    FRESH=false; KEY=""; CHECK=true
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --fresh-identity) FRESH=true; shift ;;
+        --skip-base-check) CHECK=false; shift ;;
+        --key) [ $# -ge 2 ] || die "--key needs a public key file"; KEY=$2; shift 2 ;;
+        *) usage >&2; die "unknown option: $1" ;;
+      esac
+    done
+    need osascript hdiutil ssh ssh-keygen jq shasum plutil uuidgen
+    need_macos_host
+    RECORD="${BASE%.utm}.manifest.json"
+    [ -f "$BASE/config.plist" ] && [ -f "$RECORD" ] || die "expected a sealed base bundle with its manifest next to it: $BASE"
+    S=$(copy_state "$NAME")
+    [ ! -e "$S" ] || die "a copy named $NAME exists already: $S"
+    install -d -m 700 "$UTM_DATA/instances" "$UTM_DATA/staging"
+    T=$(mktemp -d "$UTM_DATA/staging/$NAME.XXXXXX"); trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
+    mkdir "$T/seed"
+    if [ -n "$KEY" ]; then cp "$KEY" "$T/key.pub"; else ssh-keygen -q -t ed25519 -N '' -C "$NAME" -f "$T/key"; fi
+    macos_seed "$NAME" "$PROFILE" "$(cat "$T/key.pub")" > "$T/seed/first-boot.seed"
+    if $CHECK; then
+      say "comparing the base with its manifest"
+      [ "$(tree_digest "$BASE")" = "$(jq -r .bundle.tree_sha256 "$RECORD")" ] || die "the base does not match its manifest: $BASE"
+    fi
+    seed_iso "$T/seed" "$T/seed.iso"
+    # The clone is made writable before UTM sees it: UTM keeps the permissions of what it imports.
+    STAGE="$T/$NAME.utm"
+    cp -cR "$BASE" "$STAGE"
+    chmod -R u+w "$STAGE"
+    ID=$(uuidgen); C="$STAGE/config.plist"
+    plutil -replace Information.UUID -string "$ID" "$C"
+    plutil -replace Information.Name -string "$NAME" "$C"
+    plutil -replace Network.0.MacAddress -string "$(new_mac | lower)" "$C"
+    if $FRESH; then
+      command -v swift >/dev/null || die "--fresh-identity needs swift (the Command Line Tools)"
+      plutil -replace System.MacPlatform.MachineIdentifier -data "$(swift "$MACOS_DIR/machine-identifier.swift")" "$C"
+    fi
+    SEED_ID=$(uuidgen)
+    cp "$T/seed.iso" "$STAGE/Data/$SEED_ID.iso"
+    plutil -insert Drive.1 -json "{\"Identifier\":\"$SEED_ID\",\"ImageName\":\"$SEED_ID.iso\",\"ReadOnly\":true,\"Nvme\":false}" "$C"
+    GOT=$(utm import "$STAGE")
+    [ "$GOT" = "$ID" ] || die "UTM registered the copy under an unexpected identifier: $GOT"
+    install -d -m 700 "$S"
+    mv "$T/key.pub" "$S/"; [ ! -f "$T/key" ] || mv "$T/key" "$S/"
+    [ -z "$KEY" ] || [ ! -f "${KEY%.pub}" ] || ln -s "$(cd "$(dirname "$KEY")" && pwd -P)/$(basename "${KEY%.pub}")" "$S/key"
+    echo "$ID" > "$S/id"; echo "$PROFILE" > "$S/profile"; echo "$BASE" > "$S/base"; echo "$FRESH" > "$S/fresh-identity"
+    say "created $NAME ($ID), profile $PROFILE, fresh identity $FRESH; state in $S"
+    ;;
+  start)
+    [ $# -ge 1 ] && [ $# -le 2 ] || { usage >&2; exit 2; }
+    SHOW=false; [ "${2:-}" != --show ] || SHOW=true
+    [ $# -eq 1 ] || $SHOW || { usage >&2; exit 2; }
+    copy_load "$1"
+    [ "$(utm status "$ID")" = stopped ] || die "$1 is not stopped"
+    T0=$(now)
+    utm start "$ID"
+    IP=""
+    for _ in $(seq 300); do
+      IP=$(guest_ip "$ID"); [ -n "$IP" ] && nc -z -G 2 "$IP" 22 >/dev/null 2>&1 && break
+      sleep 1
+    done
+    [ -n "$IP" ] || die "$1 got no address"
+    echo "$IP" > "$S/ip"
+    for _ in $(seq 120); do copy_ssh "$1" true </dev/null 2>/dev/null && break; sleep 1; done
+    copy_ssh "$1" true </dev/null || die "$1 does not accept its key"
+    say "$1 ready for SSH at $IP after $(( $(now) - T0 )) s; host key $(ssh-keygen -lf "$S/known_hosts" | cut -d ' ' -f 2)"
+    if ! $SHOW; then
+      for _ in 1 2 3 4 5 6; do [ "$(apple_utm minimize "$1" 2>/dev/null)" = true ] && break; sleep 2; done
+    fi
+    ;;
+  ssh)
+    [ $# -ge 1 ] || { usage >&2; exit 2; }
+    N=$1; shift
+    copy_ssh "$N" "$@"
+    ;;
+  credential)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    copy_ssh "$1" 'cat /var/db/utm-base/credential'
+    ;;
+  screen)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    copy_load "$1"
+    [ "$(cat "$S/profile")" = desktop ] || die "$1 does not use the desktop profile"
+    [ ! -f "$S/tunnel.pid" ] || { kill "$(cat "$S/tunnel.pid")" 2>/dev/null || true; rm -f "$S/tunnel.pid"; }
+    PORT=""
+    for p in $(seq 5901 5999); do nc -z 127.0.0.1 "$p" 2>/dev/null || { PORT=$p; break; }; done
+    [ -n "$PORT" ] || die "no free local port between 5901 and 5999"
+    ssh -f -N -i "$S/key" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$S/known_hosts" \
+      -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o LogLevel=ERROR \
+      -L "127.0.0.1:$PORT:127.0.0.1:5900" "$LOGIN@$(cat "$S/ip")"
+    pgrep -f "127.0.0.1:$PORT:127.0.0.1:5900 $LOGIN@$(cat "$S/ip")" | head -1 > "$S/tunnel.pid"
+    say "$1: Screen Sharing on 127.0.0.1:$PORT (user $LOGIN; password: builder/macos/copy credential $1)"
+    open "vnc://$LOGIN@127.0.0.1:$PORT"
+    ;;
+  stop)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    copy_load "$1"
+    [ ! -f "$S/tunnel.pid" ] || { kill "$(cat "$S/tunnel.pid")" 2>/dev/null || true; rm -f "$S/tunnel.pid"; }
+    [ "$(utm status "$ID")" != stopped ] || exit 0
+    # UTM's stop request reaches macOS as a press of the power button, which an unattended guest ignores or answers
+    # with a confirmation window. So the copy is shut down over SSH where its account may (developer and desktop),
+    # then asked, then forced after its disks are flushed.
+    T0=$(now); HOW=""
+    if [ -f "$S/ip" ] && copy_ssh "$1" 'sudo -n true' </dev/null >/dev/null 2>&1; then
+      copy_ssh "$1" 'sudo -n /sbin/shutdown -h now' </dev/null >/dev/null 2>&1 || true
+      wait_status "$ID" stopped 60 && HOW="shut down over SSH"
+    fi
+    if [ -z "$HOW" ]; then
+      [ ! -f "$S/ip" ] || copy_ssh "$1" sync </dev/null >/dev/null 2>&1 || true
+      utm stop "$ID" request || true
+      if wait_status "$ID" stopped 30; then HOW="stopped on request"
+      else utm stop "$ID" force; wait_status "$ID" stopped 30 || die "$1 did not stop"; HOW="forced: the guest did not shut down on request"; fi
+    fi
+    say "$1 is stopped ($HOW, $(( $(now) - T0 )) s)"
+    ;;
+  drop-seed)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    copy_load "$1"
+    [ "$(utm status "$ID")" = stopped ] || die "stop $1 first"
+    [ "$(apple_utm drop-seed "$ID")" = 1 ] || die "the seed disk is still attached"
+    say "$1 has its system disk only"
+    ;;
+  remove)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    copy_load "$1"
+    [ "$(utm status "$ID")" = stopped ] || die "stop $1 first"
+    utm delete "$ID"
+    rm -rf "$S"
+    say "$1 removed"
+    ;;
+  *) usage >&2; die "unknown command: $VERB" ;;
+esac

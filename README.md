@@ -111,3 +111,9 @@ Verify that managed sessions close and that the revoked key cannot reconnect or 
 ## 4. Build an Ubuntu image
 
 The image builder works today, without the planned CLI. On an Apple Silicon Mac with stock UTM, `builder/ubuntu/build` turns an official Ubuntu 26.04 ARM64 cloud image and a build-only cloud-init document into a sealed VM and a `ubuntu-26.04-arm64-<revision>-utm.zip` archive that UTM imports. `builder/ubuntu/verify` tests the archive with fresh copies, new first-boot data, Docker Compose and hardware Vulkan. See [docs/ubuntu-image-builder.md](docs/ubuntu-image-builder.md).
+
+## 5. Build a macOS base
+
+`builder/build ubuntu` and `builder/build macos` are the common entry point of the builders; `builder/ubuntu/build` keeps working as before.
+
+On a Mac with macOS 27, `builder/build macos` restores Apple's official macOS 27 image locally into one sealed base with SSH, first-boot setup, `mise`, `uv` and a preinstalled Metal capability shim for GPU workloads. `builder/macos/copy` makes independent copies of it without repeating the restore, and `builder/macos/verify` tests them. A macOS base and its restore image stay on the Mac that built them. See [docs/macos-image-builder.md](docs/macos-image-builder.md).

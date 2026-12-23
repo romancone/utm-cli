@@ -29,7 +29,7 @@ builder/ubuntu/build \
   --output ~/utm-data/images/ubuntu-26.04-arm64/r1
 ```
 
-The URL, serial and SHA-256 are Canonical's published values for the 20261212 release; take newer ones from [cloud-images.ubuntu.com/releases/resolute/](https://cloud-images.ubuntu.com/releases/resolute/) and its `SHA256SUMS`. `builder/ubuntu/build --help` lists every option. Downloads are cached in `~/utm-data/cache` and the workspace is in `~/utm-data/work`; set `UTM_DATA` or pass `--cache` and `--work` to use other folders.
+The URL, serial and SHA-256 are Canonical's published values for the 20261212 release; take newer ones from [cloud-images.ubuntu.com/releases/resolute/](https://cloud-images.ubuntu.com/releases/resolute/) and its `SHA256SUMS`. `builder/ubuntu/build --help` lists every option; `builder/build ubuntu` runs the same command with the same options, next to `builder/build macos` ([macOS](macos-image-builder.md)). Downloads are cached in `~/utm-data/cache` and the workspace is in `~/utm-data/work`; set `UTM_DATA` or pass `--cache` and `--work` to use other folders.
 
 ### What it does
 

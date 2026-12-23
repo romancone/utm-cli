@@ -1,0 +1,391 @@
+#!/bin/bash
+# Builds a sealed macOS ARM64 base for stock UTM on Apple Silicon from Apple's official restore image.
+# The result stays on this Mac: a read-only VM bundle and a manifest. Copies are made with builder/macos/copy.
+# Run `build --help` for the options; docs/macos-image-builder.md explains each step.
+. "$(cd "$(dirname "$0")" && pwd -P)/lib.sh"
+
+usage() {
+  cat <<'U'
+usage: builder/macos/build --source-url <url> --build <build> --sha256 <hex>
+                           --inputs <file> --revision <rN> --output <folder> [options]
+
+Required
+  --source-url <url>     macOS restore image (UniversalMac_*_Restore.ipsw) published by Apple
+  --build <build>        macOS build of that image, e.g. 26C62; checked against the installed guest
+  --sha256 <hex>         expected SHA-256 of the image; checked before anything is installed
+  --inputs <file>        JSON document with the pinned guest tools (mise, uv) and the Metal capability shim source
+  --revision <rN>        image revision, e.g. r1
+  --output <folder>      where the sealed bundle, the manifest and the logs are written
+
+Options
+  --release <version>    macOS major release (default 27; the only one supported)
+  --cache <folder>       download cache (default $UTM_DATA/cache, UTM_DATA defaults to ~/utm-data)
+  --work <folder>        build workspace (default $UTM_DATA/work/<name>-<time>)
+  --keep-work            keep the workspace after a successful build
+  --disk-gib <n>         virtual disk size (default 64)
+  --memory-mib <n>       memory of the image (default 6144)
+  --cpu-cores <n>        CPU cores of the image (default 4)
+  --source-commit <sha>  commit of the repository the inputs document comes from, recorded in the manifest
+                         (default: detected when the document is in a Git checkout)
+  --no-publisher-check   do not require Apple's restore catalog to list the same image for virtual Macs
+  --no-screen-sharing    skip the one step a person does at the build machine; desktop copies then need
+                         that consent themselves
+  --check-source         download and verify the restore image, then stop
+  --version              print the builder version
+U
+}
+
+OS=macos; RELEASE=27; ARCH=arm64
+URL=""; BUILD=""; SHA=""; INPUTS=""; REVISION=""; OUT=""
+CACHE=""; WORK=""; KEEP=0; DISK_GIB=64; MEMORY=6144; CORES=4; SOURCE_COMMIT=""; PUBLISHER_CHECK=1; CHECK_ONLY=0; SCREEN=1
+APPLE_CATALOG=https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source-url) URL=$2; shift 2 ;;
+    --build) BUILD=$2; shift 2 ;;
+    --sha256) SHA=$2; shift 2 ;;
+    --inputs) INPUTS=$2; shift 2 ;;
+    --revision) REVISION=$2; shift 2 ;;
+    --output) OUT=$2; shift 2 ;;
+    --release) RELEASE=$2; shift 2 ;;
+    --cache) CACHE=$2; shift 2 ;;
+    --work) WORK=$2; shift 2 ;;
+    --keep-work) KEEP=1; shift ;;
+    --disk-gib) DISK_GIB=$2; shift 2 ;;
+    --memory-mib) MEMORY=$2; shift 2 ;;
+    --cpu-cores) CORES=$2; shift 2 ;;
+    --source-commit) SOURCE_COMMIT=$2; shift 2 ;;
+    --no-publisher-check) PUBLISHER_CHECK=0; shift ;;
+    --no-screen-sharing) SCREEN=0; shift ;;
+    --check-source) CHECK_ONLY=1; shift ;;
+    --version) echo "$BUILDER_VERSION"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+
+# Arguments.
+[ -n "$URL" ] || die "--source-url is required"
+[ -n "$BUILD" ] || die "--build is required"
+[ -n "$SHA" ] || die "--sha256 is required"
+[ $CHECK_ONLY -eq 1 ] || { [ -n "$INPUTS" ] || die "--inputs is required"; [ -n "$REVISION" ] || die "--revision is required"; [ -n "$OUT" ] || die "--output is required"; }
+[ "$RELEASE" = 27 ] || die "unsupported release: $RELEASE (supported: 27)"
+case "$URL" in https://*|file:///*) ;; *) die "--source-url must be an https:// URL (or file:/// for a local mirror)" ;; esac
+case "$URL" in *.ipsw) ;; *) die "--source-url must name a restore image ending in .ipsw" ;; esac
+[[ "$BUILD" =~ ^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?$ ]] || die "--build must look like 26C62"
+SHA=$(printf '%s' "$SHA" | lower); is_sha256 "$SHA" || die "--sha256 must be 64 hexadecimal digits"
+[ $CHECK_ONLY -eq 1 ] || [[ "$REVISION" =~ ^r[0-9]+$ ]] || die "--revision must look like r1"
+for n in "$DISK_GIB" "$MEMORY" "$CORES"; do [[ "$n" =~ ^[0-9]+$ ]] || die "not a number: $n"; done
+need curl shasum awk jq
+if [ $CHECK_ONLY -eq 0 ]; then
+  [ -f "$INPUTS" ] && [ ! -L "$INPUTS" ] || die "--inputs must be a regular file: $INPUTS"
+  jq -e '
+    def inside: strings and test("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$") and (split("/") | all(. != ".." and . != "."));
+    def pinned: (.url | strings | startswith("https://")) and (.sha256 | strings | test("^[0-9a-f]{64}$"))
+      and (.version | strings | test("^[A-Za-z0-9._-]+$")) and (.archive_binary | inside);
+    (keys | sort) == ["metal_shim", "tools"] and (.tools | keys | sort) == ["mise", "uv"]
+    and (.tools.mise | pinned) and (.tools.uv | pinned)
+    and (.metal_shim | (.repository | strings | startswith("https://")) and (.commit | strings | test("^[0-9a-f]{40}$"))
+         and (.path | inside))' \
+    "$INPUTS" >/dev/null 2>&1 || die "--inputs must hold exactly tools.mise, tools.uv (url, sha256, version, archive_binary) and metal_shim (repository, commit, path); see docs/macos-image-builder.md"
+fi
+
+CACHE=${CACHE:-$UTM_DATA/cache}
+mkdir -p "$CACHE"; CACHE=$(cd "$CACHE" && pwd -P)
+
+# 1. Restore image: download once, verify against the given digest and Apple's restore catalog.
+IPSW="$CACHE/$(basename "$URL")"
+if [ ! -f "$IPSW" ]; then
+  say "downloading $URL"
+  curl -fL --proto '=https,file' --retry 3 -C - -o "$IPSW.part" "$URL" || die "download failed: $URL (run again to resume)"
+  mv "$IPSW.part" "$IPSW"
+fi
+say "verifying the restore image against --sha256"
+GOT=$(sha256_of "$IPSW")
+[ "$GOT" = "$SHA" ] || die "restore image digest $GOT does not match --sha256 $SHA ($IPSW); nothing was installed"
+if [ $PUBLISHER_CHECK -eq 1 ]; then
+  # Apple lists the current restore image of every Mac model, with its build, address and SHA-1.
+  # VirtualMac2,1 is the model of a macOS guest on Apple Silicon; the SHA-1 is listed with the same address under other models.
+  LISTED=$(curl -fsS --proto '=https' "$APPLE_CATALOG" | plutil -convert json -o - - \
+    | jq -r --arg b "$BUILD" --arg u "$URL" '. as $c
+        | [.. | objects | select(has("VirtualMac2,1")) | .["VirtualMac2,1"] | .. | objects | select(.BuildVersion? == $b and .FirmwareURL? == $u)]
+        | if length == 0 then empty else [$c | .. | objects | select(.FirmwareURL? == $u) | .FirmwareSHA1 // empty] | unique
+          | if length == 1 then .[0] else empty end end') \
+    || die "could not read $APPLE_CATALOG (use --no-publisher-check for an image Apple no longer lists)"
+  [ -n "$LISTED" ] || die "Apple's restore catalog does not list build $BUILD at this address for virtual Macs (use --no-publisher-check for an image Apple no longer lists)"
+  [ "$(shasum -a 1 "$IPSW" | awk '{print $1}')" = "$LISTED" ] || die "the restore image does not have the SHA-1 Apple's catalog lists for build $BUILD"
+  CHECKSUM_CHECK="equal to --sha256; build, address and SHA-1 equal to Apple's restore catalog for VirtualMac2,1 at $APPLE_CATALOG, fetched at build time"
+else
+  CHECKSUM_CHECK="equal to --sha256; Apple's restore catalog was not compared (--no-publisher-check)"
+fi
+say "restore image: $CHECKSUM_CHECK"
+if [ $CHECK_ONLY -eq 1 ]; then echo "source ok  $SHA  $IPSW"; exit 0; fi
+
+# 2. Everything else the build needs. The shim is compiled on this Mac, so the guest never holds a compiler.
+need osascript hdiutil ssh ssh-keygen plutil uuidgen nc git tar openssl xcrun codesign lipo
+need_macos_host
+xcrun --find clang >/dev/null 2>&1 || die "the Metal capability shim needs Apple's compiler on this Mac: install the Command Line Tools (xcode-select --install)"
+xcrun --show-sdk-path >/dev/null 2>&1 || die "the Command Line Tools have no macOS SDK; reinstall them (xcode-select --install)"
+
+NAME="$OS-$RELEASE-$ARCH-$REVISION"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -P)
+BUNDLE="$OUT/$NAME.utm"; MANIFEST="$OUT/$NAME.manifest.json"
+for f in "$BUNDLE" "$MANIFEST"; do [ -e "$f" ] && die "$f exists already; choose another --output"; done
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+BUILD_VM="build-$NAME-$STAMP"
+WORK=${WORK:-$UTM_DATA/work/$NAME-$STAMP}
+install -d -m 700 "$WORK"; WORK=$(cd "$WORK" && pwd -P)
+LOG="$WORK/build.log"
+T0=$(now)
+
+VM=""
+cleanup() {
+  local rc=$?
+  rm -f "$WORK/build-password" "$WORK/askpass" "$WORK/build_key" "$WORK/build_key.pub"
+  if [ $rc -ne 0 ]; then
+    [ -z "$VM" ] || say "build failed; the build machine $BUILD_VM is left in UTM for inspection. Delete it there when done"
+    say "workspace kept: $WORK"
+  fi
+}
+trap cleanup EXIT
+
+INPUTS_SHA=$(sha256_of "$INPUTS")
+if [ -z "$SOURCE_COMMIT" ] && git -C "$(dirname "$INPUTS")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  SOURCE_COMMIT=$(git -C "$(dirname "$INPUTS")" rev-parse HEAD)
+  [ -z "$(git --no-optional-locks -C "$(dirname "$INPUTS")" status --porcelain -- "$(basename "$INPUTS")")" ] \
+    || die "the inputs document has uncommitted changes in its repository; commit them or pass --source-commit"
+fi
+BUILDER_COMMIT=""; BUILDER_DIRTY=null
+if BUILDER_COMMIT=$(git -C "$BUILDER_ROOT" rev-parse HEAD 2>/dev/null); then
+  BUILDER_DIRTY=$(git --no-optional-locks -C "$BUILDER_ROOT" status --porcelain -- . | wc -l | tr -d ' ')
+  [ "$BUILDER_DIRTY" = 0 ] || say "warning: the builder has $BUILDER_DIRTY uncommitted files; the manifest records that"
+else
+  BUILDER_COMMIT=""; say "warning: the builder is not a Git checkout; the manifest records no builder commit"
+fi
+step "builder $BUILDER_VERSION ${BUILDER_COMMIT:-(no Git checkout)}, image $NAME, workspace $WORK"
+
+# 3. Guest tools: each archive is downloaded once and must match its pinned digest.
+for tool in mise uv; do
+  A="$CACHE/$tool-$(jq -r ".tools.$tool.version" "$INPUTS").tar.gz"
+  if [ ! -f "$A" ]; then
+    curl -fsSL --proto '=https' --retry 3 -o "$A.part" "$(jq -r ".tools.$tool.url" "$INPUTS")" || die "download failed: $tool"
+    mv "$A.part" "$A"
+  fi
+  [ "$(sha256_of "$A")" = "$(jq -r ".tools.$tool.sha256" "$INPUTS")" ] || die "$A does not match the pinned SHA-256 of $tool"
+done
+step "guest tools: mise $(jq -r .tools.mise.version "$INPUTS"), uv $(jq -r .tools.uv.version "$INPUTS"), digests equal to the inputs"
+
+# 4. Metal capability shim: the pinned source, built and checked with its own scripts on this Mac.
+SHIM_REPO=$(jq -r .metal_shim.repository "$INPUTS"); SHIM_COMMIT=$(jq -r .metal_shim.commit "$INPUTS")
+SHIM_PATH=$(jq -r .metal_shim.path "$INPUTS")
+step "Metal capability shim: fetching $SHIM_REPO at $SHIM_COMMIT"
+SRC="$WORK/shim-source"
+git init -q "$SRC"
+git -C "$SRC" remote add origin "$SHIM_REPO"
+git -C "$SRC" sparse-checkout set "$SHIM_PATH"
+git -C "$SRC" fetch -q --depth 1 --filter=blob:none origin "$SHIM_COMMIT" || die "could not fetch the shim source"
+git -C "$SRC" checkout -q FETCH_HEAD
+[ "$(git -C "$SRC" rev-parse HEAD)" = "$SHIM_COMMIT" ] || die "the shim source is not at the pinned commit"
+P="$SRC/$SHIM_PATH"
+[ -f "$P/Scripts/build.sh" ] && [ -f "$P/Scripts/verify.sh" ] && [ -f "$P/LICENSE" ] || die "the shim source has no build script, verify script or LICENSE at $SHIM_PATH"
+STAGE="$WORK/utm-build"
+mkdir -p "$STAGE/metal-shim"
+"$P/Scripts/build.sh" "$STAGE/metal-shim" > "$WORK/shim-build.txt" 2>&1 || { cat "$WORK/shim-build.txt" >&2; die "the shim did not build"; }
+"$P/Scripts/verify.sh" --no-build "$STAGE/metal-shim" > "$WORK/shim-verify.txt" 2>&1 || { cat "$WORK/shim-verify.txt" >&2; die "the shim failed its own artifact verification"; }
+cp "$P/LICENSE" "$STAGE/metal-shim/LICENSE"
+printf 'repository=%s\ncommit=%s\npath=%s\n' "$SHIM_REPO" "$SHIM_COMMIT" "$SHIM_PATH" > "$STAGE/metal-shim/SOURCE"
+( cd "$P" && find Sources Tests/metal-capabilities.m Scripts/build.sh Scripts/verify.sh LICENSE -type f | LC_ALL=C sort | xargs shasum -a 256 ) > "$WORK/shim-source.sha256"
+SHIM_SHA=$(sha256_of "$STAGE/metal-shim/LumeMetalCapabilities-arm64.dylib")
+CLANG=$(xcrun clang --version | head -1); SDK=$(xcrun --show-sdk-version)
+step "Metal capability shim: built with $CLANG, SDK $SDK; library sha256 $SHIM_SHA; artifact verification passed"
+
+# 5. Restore: a new Apple virtual machine in stock UTM, installed from the restore image.
+step "creating the build machine in UTM ($CORES cores, $MEMORY MiB, $DISK_GIB GiB) and installing macOS; this takes several minutes"
+VM=$(apple_utm restore "$BUILD_VM" "$IPSW" "$MEMORY" "$CORES" "$(( DISK_GIB * 1024 ))")
+for _ in $(seq 360); do
+  PROGRESS=$(apple_utm progress "$VM") || die "macOS installation failed"
+  [ "${PROGRESS%%$'\t'*}" = true ] || break
+  sleep 5
+done
+[ "${PROGRESS%%$'\t'*}" = false ] || die "macOS installation did not finish in 30 minutes"
+step "macOS installed"
+
+# 6. Guest Provisioning: the console account with a throwaway password, automatic login and Remote Login.
+# The password is 12 hexadecimal characters, so a person can type it at the build machine if ever needed.
+(umask 077; openssl rand -hex 6 | tr -d '\n' > "$WORK/build-password")
+apple_utm provision "$VM" "$WORK/build-password"
+step "waiting for the provisioned guest to answer on SSH"
+IP=""
+for _ in $(seq 600); do
+  IP=$(guest_ip "$VM"); [ -n "$IP" ] && nc -z -G 2 "$IP" 22 >/dev/null 2>&1 && break
+  sleep 2
+done
+[ -n "$IP" ] || die "the build machine got no address"
+ssh-keygen -q -t ed25519 -N '' -C "build-$STAMP" -f "$WORK/build_key"
+printf '#!/bin/sh\ncat "%s"\n' "$WORK/build-password" > "$WORK/askpass"; chmod 700 "$WORK/askpass"
+for _ in $(seq 30); do
+  SSH_ASKPASS="$WORK/askpass" SSH_ASKPASS_REQUIRE=force ssh -o UserKnownHostsFile="$WORK/known_hosts" \
+    -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no -o ConnectTimeout=10 -o LogLevel=ERROR \
+    -o PreferredAuthentications=password,keyboard-interactive "$LOGIN@$IP" \
+    'umask 077; mkdir -p .ssh; cat > .ssh/authorized_keys' < "$WORK/build_key.pub" 2>/dev/null && break
+  sleep 5
+done
+rm -f "$WORK/askpass"
+g() { ssh -i "$WORK/build_key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o UserKnownHostsFile="$WORK/known_hosts" \
+        -o StrictHostKeyChecking=yes -o LogLevel=ERROR -o ServerAliveInterval=5 -o ServerAliveCountMax=6 "$LOGIN@$IP" "$@"; }
+# sudo reads the build password from standard input; it never appears in an argument list.
+gsudo() { { cat "$WORK/build-password"; printf '\n'; } | g "sudo -S -p '' $(printf '%q ' "$@")"; }
+wait_ssh 60 g || die "the build machine does not accept the build key"
+G_VERSION=$(g sw_vers -productVersion); G_BUILD=$(g sw_vers -buildVersion); G_MODEL=$(g sysctl -n hw.model)
+[ "$G_BUILD" = "$BUILD" ] || die "the installed guest reports build '$G_BUILD', not --build $BUILD"
+[ "${G_VERSION%%.*}" = "$RELEASE" ] || die "the installed guest reports macOS $G_VERSION, not release $RELEASE"
+step "guest: macOS $G_VERSION ($G_BUILD), $G_MODEL, at $IP"
+
+# 7. Prepare: the copy service and its helpers, the guest firewall, the pinned tools and the shim.
+step "preparing the guest"
+cp -R "$MACOS_DIR/guest" "$STAGE/macos"
+cp "$INPUTS" "$STAGE/inputs.json"
+for tool in mise uv; do cp "$CACHE/$tool-$(jq -r ".tools.$tool.version" "$INPUTS").tar.gz" "$STAGE/$tool.tar.gz"; done
+tar -C "$WORK" -cf - utm-build | g 'rm -rf /private/tmp/utm-build && tar -C /private/tmp -xf -'
+# sudo reads the first line; prepare.sh reads the second to move the secure token. Enabling the firewall can drop
+# this session after the work is done, so the result is read back in a second session.
+{ cat "$WORK/build-password"; printf '\n'; cat "$WORK/build-password"; printf '\n'; } \
+  | g "sudo -S -p '' /bin/bash /private/tmp/utm-build/macos/prepare.sh /private/tmp/utm-build" > "$WORK/prepare.txt" 2>&1 || true
+wait_ssh 60 g || die "the build machine stopped answering during prepare"
+grep -q '^prepared: ' "$WORK/prepare.txt" || {
+  { cat "$WORK/build-password"; printf '\n'; cat "$WORK/build-password"; printf '\n'; } \
+    | g "sudo -S -p '' /bin/bash /private/tmp/utm-build/macos/prepare.sh /private/tmp/utm-build" > "$WORK/prepare.txt" 2>&1 \
+    || { cat "$WORK/prepare.txt" >&2; die "preparing the guest failed"; }
+}
+[ "$(g "shasum -a 256 $SHIM_DIR/LumeMetalCapabilities-arm64.dylib" | awk '{print $1}')" = "$SHIM_SHA" ] || die "the shim in the guest is not the one built here"
+
+# 8. Shim in the guest: the probe without it, then through the launcher every application uses.
+g "$SHIM_DIR/metal-capabilities 1009" > "$WORK/probe-stock.txt" 2>&1 || true
+PROBE_RC=0; g /usr/local/bin/utm-metal-shim probe > "$WORK/probe-shim.txt" 2>&1 || PROBE_RC=$?
+HOST_OVERRIDE=$(defaults read com.apple.gpusw.ParavirtualizedGraphics ForceUnrestrictedDeviceFeatureLevel 2>/dev/null || echo "not set")
+if [ $PROBE_RC -eq 0 ]; then step "capability probe in the guest: passed with the shim ($(grep '^supports_family' "$WORK/probe-stock.txt" | tr '\n' ' ')without it)"
+else
+  cat "$WORK/probe-shim.txt" >&2
+  step "warning: the capability probe failed in the guest (exit $PROBE_RC). The base is built, but applications that require the shim will refuse to start on this Mac"
+fi
+
+# 9. Self-test: the real first-boot service with a test seed for each profile, a key login and a refused password login.
+for profile in base developer desktop; do
+  T="$WORK/utm-selftest"; rm -rf "$T"; mkdir -p "$T/seed"
+  ssh-keygen -q -t ed25519 -N '' -C selftest -f "$T/key"
+  macos_seed selftest "$profile" "$(cat "$T/key.pub")" > "$T/seed/first-boot.seed"
+  seed_iso "$T/seed" "$T/seed.iso"
+  cp "$MACOS_DIR/guest/selftest.sh" "$T/"
+  tar -C "$WORK" -cf - utm-selftest | g 'rm -rf /private/tmp/utm-selftest && tar -C /private/tmp -xf -'
+  gsudo /bin/bash /private/tmp/utm-selftest/selftest.sh /private/tmp/utm-selftest > "$WORK/selftest-$profile.txt" 2>&1 \
+    || { cat "$WORK/selftest-$profile.txt" >&2; die "the first-boot self-test failed for profile $profile"; }
+  rm -rf "$T"
+done
+step "first-boot self-test passed for base, developer and desktop"
+
+# 10. The one step for a person: macOS grants Screen Sharing its screen and input permissions only to someone
+# at the machine. The build password is on the guest's own clipboard while this waits, and is cleared afterwards.
+grant() { gsudo "$GUEST_LIB/utm-base-desktop" status | sed -n 's/.* permission=\([^ ]*\).*/\1/p'; }
+clip() { { cat "$WORK/build-password"; printf '\n'; cat; } | g "sudo -S -p '' launchctl asuser \$(id -u $LOGIN) sudo -u $LOGIN /usr/bin/pbcopy"; }
+MANUAL='[]'
+if [ $SCREEN -eq 1 ]; then
+  if [ "$(grant)" != granted ]; then
+    clip < "$WORK/build-password"
+    T1=$(now)
+    cat >&2 <<T
+
+ACTION NEEDED in the UTM window of $BUILD_VM (logged in as "UTM guest"):
+  1. Open System Settings > General > Sharing and switch Screen Sharing on.
+  2. If it asks for a password: click the password field, press Cmd-V, then Return.
+     (Or type it: it is the 12 characters in $WORK/build-password)
+The build continues by itself when the guest reports the permission (it waits up to 45 minutes).
+
+T
+    for _ in $(seq 270); do [ "$(grant)" = granted ] && break; sleep 10; done
+    printf '' | clip || true
+    [ "$(grant)" = granted ] || die "Screen Sharing was not switched on at the build machine; run the build again, or pass --no-screen-sharing"
+    MANUAL=$(jq -n --argjson s "$(( $(now) - T1 ))" '[{action: "Screen Sharing switched on by a person in the build machine window, so macOS granted its screen and input permissions", waited_seconds: $s}]')
+  fi
+  step "Screen Sharing permission: granted at the build machine"
+else
+  step "Screen Sharing permission: skipped (--no-screen-sharing)"
+fi
+gsudo "$GUEST_LIB/utm-base-desktop" status | sed 's/ console_user=[^ ]*//; s/ viewers=[^ ]*//' > "$WORK/screen-sharing.txt"
+
+# 11. Seal: checks first, then a detached phase that replaces both passwords with random ones nobody keeps,
+# removes the build key, host keys, history and logs, and shuts the guest down.
+step "sealing"
+g 'rm -rf /private/tmp/utm-seal && mkdir -m 700 /private/tmp/utm-seal && cat > /private/tmp/utm-seal/seal.sh' < "$MACOS_DIR/guest/seal.sh"
+gsudo /bin/bash /private/tmp/utm-seal/seal.sh > "$WORK/seal.txt" 2>&1 || { cat "$WORK/seal.txt" >&2; die "sealing failed; nothing was exported"; }
+grep -qx 'seal=phase1-done; phase 2 closes build access and shuts down' "$WORK/seal.txt" || { cat "$WORK/seal.txt" >&2; die "sealing was not confirmed; nothing was exported"; }
+wait_status "$VM" stopped 360 || die "the build machine did not shut down after the seal"
+rm -f "$WORK/build-password" "$WORK/build_key" "$WORK/build_key.pub" "$WORK/known_hosts"
+step "sealed and powered off; the build password and key are deleted"
+
+# 12. Export under the final name, without UTM's screenshot, and make the bundle read-only.
+step "exporting the bundle from UTM"
+rm -rf "$WORK/export.utm"
+utm export "$VM" "$WORK/export.utm"
+for _ in $(seq 600); do [ -f "$WORK/export.utm/config.plist" ] && break; sleep 1; done
+[ -f "$WORK/export.utm/config.plist" ] || die "UTM did not export the bundle"
+utm delete "$VM"; VM=""
+rm -f "$WORK/export.utm/screenshot.png"
+plutil -replace Information.Name -string "$NAME" "$WORK/export.utm/config.plist"
+[ -z "$(find "$WORK/export.utm" -type l)" ] || die "symlinks in the exported bundle"
+mv "$WORK/export.utm" "$BUNDLE"
+xattr -cr "$BUNDLE" 2>/dev/null || true
+chmod -R a-w "$BUNDLE"
+step "computing the bundle digest"
+tree_listing "$BUNDLE" > "$WORK/bundle.sha256"
+TREE_SHA=$(sha256_of "$WORK/bundle.sha256")
+
+# 13. Manifest.
+step "writing the manifest"
+( cd "$MACOS_DIR/guest" && shasum -a 256 * ) > "$WORK/guest-files.sha256"
+( cd "$STAGE/metal-shim" && shasum -a 256 * ) > "$WORK/shim-files.sha256"
+pairs='split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add'
+jq -n \
+  --arg name "$NAME" --arg os "$OS" --arg release "$RELEASE" --arg arch "$ARCH" --arg revision "$REVISION" \
+  --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson seconds "$(( $(now) - T0 ))" \
+  --arg url "$URL" --arg build "$BUILD" --arg sha "$SHA" --argjson src_bytes "$(bytes_of "$IPSW")" --arg checksum_check "$CHECKSUM_CHECK" \
+  --arg inputs_name "$(basename "$INPUTS")" --arg inputs_sha "$INPUTS_SHA" --arg source_commit "$SOURCE_COMMIT" --slurpfile inputs "$INPUTS" \
+  --arg builder_commit "$BUILDER_COMMIT" --argjson builder_dirty "$BUILDER_DIRTY" --arg builder_version "$BUILDER_VERSION" \
+  --rawfile guest_files "$WORK/guest-files.sha256" --argjson tools "$(tool_versions_json)" --arg clang "$CLANG" --arg sdk "$SDK" \
+  --arg g_version "$G_VERSION" --arg g_build "$G_BUILD" --arg g_model "$G_MODEL" --rawfile seal "$WORK/seal.txt" --rawfile screen "$WORK/screen-sharing.txt" \
+  --rawfile shim_source "$WORK/shim-source.sha256" --rawfile shim_files "$WORK/shim-files.sha256" --arg shim_dir "$SHIM_DIR" \
+  --rawfile probe_stock "$WORK/probe-stock.txt" --rawfile probe_shim "$WORK/probe-shim.txt" --argjson probe_rc "$PROBE_RC" --arg host_override "$HOST_OVERRIDE" \
+  --argjson manual "$MANUAL" --argjson disk_gib "$DISK_GIB" --argjson memory "$MEMORY" --argjson cores "$CORES" \
+  --arg bundle "$NAME.utm" --arg tree_sha "$TREE_SHA" --rawfile bundle_files "$WORK/bundle.sha256" \
+  --argjson bundle_bytes "$(find "$BUNDLE" -type f -exec stat -f %z {} + | awk '{s+=$1} END {print s}')" \
+  --argjson bundle_disk_kb "$(du -sk "$BUNDLE" | cut -f 1)" \
+  "def pairs: $pairs; def lines: split(\"\n\") | map(select(length > 0));"'
+  {
+    name: $name, os: $os, release: $release, arch: $arch, revision: $revision,
+    built_utc: $built, build_seconds: $seconds,
+    source: {url: $url, build: $build, version: $g_version, sha256: $sha, bytes: $src_bytes, checksum_check: $checksum_check},
+    inputs: {file: $inputs_name, sha256: $inputs_sha, source_repository_commit: (if $source_commit == "" then null else $source_commit end),
+             tools: $inputs[0].tools},
+    builder: {version: $builder_version, commit: (if $builder_commit == "" then null else $builder_commit end),
+              uncommitted_files: $builder_dirty, guest_files: ($guest_files | pairs)},
+    tools: ($tools + {clang: $clang, macos_sdk: $sdk} | del(.qemu_img, .zip)),
+    guest: {version: $g_version, build: $g_build, model: $g_model, login_user: "vmuser", seal: ($seal | lines), screen_sharing: ($screen | lines | first)},
+    metal_shim: ($inputs[0].metal_shim + {
+      source_files: ($shim_source | pairs), built_on: "the build Mac, with the toolchain in tools.clang",
+      install_dir: $shim_dir, launcher: "/usr/local/bin/utm-metal-shim", files: ($shim_files | pairs),
+      verification: {artifacts: "Scripts/verify.sh of the source passed; the library in the guest has the digest in files",
+                     probe_without_shim: ($probe_stock | lines), probe_with_shim: ($probe_shim | lines), probe_passed: ($probe_rc == 0),
+                     host_ForceUnrestrictedDeviceFeatureLevel: $host_override}}),
+    profiles: {base: "standard account", developer: "administrator, sudo without a password", desktop: "administrator, sudo without a password, Screen Sharing on"},
+    manual_actions: $manual,
+    hardware: {architecture: "aarch64", cpu_cores: $cores, memory_mib: $memory, disk_gib: $disk_gib, backend: "Apple", network: "shared"},
+    bundle: {name: $bundle, tree_sha256: $tree_sha, bytes: $bundle_bytes, disk_usage_kb: $bundle_disk_kb,
+             digest_method: "SHA-256 over the sorted `shasum -a 256` lines of every file in the bundle",
+             files: ($bundle_files | lines | map(split("  ") | {path: (.[1] | ltrimstr("./")), sha256: .[0]}))}
+  }' > "$MANIFEST"
+chmod a-w "$MANIFEST"
+step "done"
+mkdir -p "$OUT/logs"
+cp "$LOG" "$WORK"/{prepare,seal,shim-build,shim-verify,probe-stock,probe-shim,screen-sharing,selftest-base,selftest-developer,selftest-desktop}.txt "$OUT/logs/"
+[ $KEEP -eq 1 ] || rm -rf "$WORK"
+echo "bundle    $BUNDLE  (tree sha256 $TREE_SHA)"
+echo "manifest  $MANIFEST"
