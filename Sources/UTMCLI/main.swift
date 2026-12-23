@@ -48,20 +48,24 @@ Local data (cache, workspaces, copies): ~/utm-data, or the folder in UTM_DATA.
 
 func say(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
+/// Where this executable is, as the system reports it. The first argument is only what the caller typed: started
+/// through PATH it is a bare name, which names no file.
+func executablePath() -> String {
+    var size = UInt32(0)
+    _NSGetExecutablePath(nil, &size)
+    var buffer = [CChar](repeating: 0, count: Int(size))
+    guard _NSGetExecutablePath(&buffer, &size) == 0 else { return CommandLine.arguments[0] }
+    return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path
+}
 /// The checkout this executable was built in: the nearest folder above it that holds the guest assets.
 func findRepository(_ explicit: String?) throws -> URL {
     if let explicit { return URL(fileURLWithPath: explicit).standardizedFileURL }
-    var url = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-    if !url.path.hasPrefix("/") { url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(CommandLine.arguments[0]).resolvingSymlinksInPath() }
+    var url = URL(fileURLWithPath: executablePath())
     while url.path != "/" {
         url.deleteLastPathComponent()
         if FileManager.default.fileExists(atPath: url.appendingPathComponent("builder/macos/guest/seal.sh").path) { return url }
     }
     throw UTMError("cannot find the utm-cli checkout with builder/macos/guest; pass --repository <folder>")
-}
-func executablePath() -> String {
-    let a = CommandLine.arguments[0]
-    return a.hasPrefix("/") ? a : URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(a).standardizedFileURL.path
 }
 func requireUTM() throws {
     guard StockUTM.installed else { throw UTMError("UTM is not installed in /Applications (https://mac.getutm.app)") }
@@ -161,10 +165,7 @@ func verifyCommand(_ argv: [String]) throws {
     guard argv.first == "macos" else { throw UTMError("usage: utm-cli verify macos --base <base.utm> [options]", code: 2) }
     let a = try Arguments(Array(argv.dropFirst()), options: ["base", "profiles", "report"], flags: ["keep-failed"])
     let base = URL(fileURLWithPath: try a.required("base")).standardizedFileURL
-    let profiles = try (a.value("profiles") ?? "base,developer,desktop").split(separator: ",").map { p -> Profile in
-        guard let v = Profile(rawValue: String(p)) else { throw UTMError("unknown profile: \(p)", code: 2) }
-        return v
-    }
+    let profiles = try a.value("profiles").map(Profile.list) ?? Profile.allCases
     try requireUTM()
     let runner = SystemRunner(), data = DataRoot()
     let report = a.value("report").map { URL(fileURLWithPath: $0) } ?? data.work.appendingPathComponent("verify-\(base.deletingPathExtension().lastPathComponent)-\(Stamp.compact())")

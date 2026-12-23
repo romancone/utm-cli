@@ -16,17 +16,26 @@ final class ScriptedRunner: CommandRunner {
 
 /// UTM, as far as the host logic can tell: a list of machines, with the failures a test asks for.
 final class FakeUTM: VMController {
-    struct Machine { var name: String; var status: String; var readOnlyEntries: Int; var machineIdentifier: String }
+    struct Machine { var name: String; var status: String; var readOnlyEntries: Int; var machineIdentifier: String; var mac: [String] = [] }
     var machines: [String: Machine] = [:]
     var importError: UTMError?
     var importReturns: String?          // another identifier than the bundle's
     var addressesByID: [String: [String]] = [:]
     var stopsHonoured: Set<StopMethod> = [.force, .kill]
+    var listError: UTMError?
+    var statusSeconds: TimeInterval = 0     // how long one status request takes
     private(set) var deleted: [String] = []
     private(set) var stopRequests: [StopMethod] = []
 
     func version() throws -> String { "5.0.9" }
-    func list() throws -> [VMInfo] { machines.map { VMInfo(id: $0.key, name: $0.value.name, status: $0.value.status) } }
+    private(set) var listCalls = 0
+    func list() throws -> [VMInfo] {
+        listCalls += 1
+        if statusSeconds > 0 { Thread.sleep(forTimeInterval: statusSeconds) }
+        if let listError { throw listError }
+        return machines.map { VMInfo(id: $0.key, name: $0.value.name, status: $0.value.status) }
+    }
+    func hardwareAddresses(_ id: String) throws -> [String] { machines[id]?.mac ?? [] }
     func start(_ id: String) throws { machines[id]?.status = "started" }
     func stop(_ id: String, by method: StopMethod) throws { stopRequests.append(method); if stopsHonoured.contains(method) { machines[id]?.status = "stopped" } }
     func delete(_ id: String) throws { guard machines.removeValue(forKey: id) != nil else { throw UTMError("no such machine") }; deleted.append(id) }
@@ -34,7 +43,7 @@ final class FakeUTM: VMController {
         let config = try BundleConfig(bundle: bundle)
         let id = importReturns ?? config.uuid
         machines[id] = Machine(name: config.name, status: "stopped", readOnlyEntries: try CopyManager.readOnlyEntries(bundle).count,
-                                machineIdentifier: (try? HardwareIdentity(config: config).machineIdentifier) ?? "")
+                                machineIdentifier: (try? HardwareIdentity(config: config).machineIdentifier) ?? "", mac: config.macAddresses)
         if let importError { throw importError }
         return id
     }

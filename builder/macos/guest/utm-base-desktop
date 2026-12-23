@@ -2,6 +2,8 @@
 # utm-base-desktop enable|disable|status|autologin on|autologin off   (root; vmuser runs it through sudo)
 #   enable      Screen Sharing on, for the copy's account only. The base was sealed with the macOS permission
 #               already granted, or the person at the guest grants it once (see docs/macos-image-builder.md).
+#               The service is started only while the guest firewall is loaded; otherwise the switch is recorded
+#               and the boot job starts the service at the next start, after the firewall.
 #   disable     Screen Sharing off. The permission granted in the image stays in place.
 #   status      one line: switch, service, permission, allowed users, console user, automatic login, viewers
 #   autologin   on: the copy's account logs in at boot with its per-copy password. macOS keeps that password
@@ -20,6 +22,10 @@ permission() {
   n=$(sqlite3 "$TCC" "select count(distinct service) from access where client='com.apple.screensharing.agent'
     and auth_value=2 and service in ('kTCCServiceScreenCapture','kTCCServicePostEvent')" 2>/dev/null || echo unreadable)
   case "$n" in 2) echo granted ;; unreadable) echo unreadable ;; *) echo "missing($n/2)" ;; esac
+}
+# The same test as the boot job's: pf is on and holds the ruleset that leaves only SSH reachable from outside.
+guarded() {
+  pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && pfctl -s rules 2>/dev/null | grep -q '^block drop in quick proto tcp '
 }
 status() {
   local en ac
@@ -44,7 +50,11 @@ case "${1:-}" in
     # loaded now for the running boot and stays disabled in launchd, so macOS never starts it by itself.
     install -d -o root -g wheel -m 0755 "$STATE"
     touch "$STATE/screen-sharing"
-    if ! launchctl print "$SVC" >/dev/null 2>&1; then
+    if ! guarded; then
+      launchctl bootout "$SVC" 2>/dev/null || true
+      launchctl disable "$SVC"
+      echo 'the guest firewall is not loaded: Screen Sharing is switched on but not started; it starts at the next boot, after the firewall' >&2
+    elif ! launchctl print "$SVC" >/dev/null 2>&1; then
       launchctl enable "$SVC"
       launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist || { launchctl disable "$SVC"; exit 1; }
     fi

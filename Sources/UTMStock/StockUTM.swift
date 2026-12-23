@@ -78,6 +78,11 @@ public struct StockUTM: VMController {
                             "update configuration of vm with cfg", "return count of (drives of (configuration of vm))"], [id])
         return Int(out) ?? -1
     }
+    public func hardwareAddresses(_ id: String) throws -> [String] {
+        let out = try tell(["set cfg to configuration of virtual machine id (item 1 of argv)", "set o to \"\"", "repeat with n in (network interfaces of cfg)",
+                            "set o to o & (address of n) & linefeed", "end repeat", "return o"], [id], timeout: 30)
+        return out.split(separator: "\n").map(String.init)
+    }
     public func minimizeWindow(named name: String) throws -> Bool {
         try tell(["set miniaturized of window (item 1 of argv) to true", "return miniaturized of window (item 1 of argv)"], [name], timeout: 20) == "true"
     }

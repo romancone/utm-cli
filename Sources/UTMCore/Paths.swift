@@ -17,14 +17,16 @@ public struct DataRoot {
 public enum Names {
     /// A host name: 1 to 63 lower-case letters, digits or hyphens, not starting or ending with a hyphen.
     public static func valid(_ s: String) -> Bool {
-        s.range(of: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", options: .regularExpression) != nil
+        s.range(of: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z", options: .regularExpression) != nil
     }
-    public static func revision(_ s: String) -> Bool { s.range(of: "^r[0-9]+$", options: .regularExpression) != nil }
-    public static func sha256(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil }
-    public static func commit(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil }
+    public static func revision(_ s: String) -> Bool { s.range(of: "^r[0-9]+\\z", options: .regularExpression) != nil }
+    public static func sha256(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil }
+    /// A lower-case UUID, the grammar the guest's seed reader applies to an instance identifier.
+    public static func uuid(_ s: String) -> Bool { s.range(of: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\\z", options: .regularExpression) != nil }
+    public static func commit(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{40}\\z", options: .regularExpression) != nil }
     /// A path that stays inside its folder: plain components, no ".", no "..", not absolute.
     public static func relativePath(_ s: String) -> Bool {
-        s.range(of: "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$", options: .regularExpression) != nil
+        s.range(of: "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\z", options: .regularExpression) != nil
             && !s.split(separator: "/").contains { $0 == "." || $0 == ".." }
     }
 }
@@ -44,7 +46,7 @@ public enum PathSafety {
         return i.hasPrefix(o)
     }
     /// The workspace of a build is removed afterwards. So it must be a folder the build creates (absent or empty
-    /// before) and must not contain the output folder; the output must not contain files of the same names.
+    /// before), and it and the output folder must be separate trees: neither holds the other.
     public static func checkWorkspace(work: URL, output: URL) throws {
         if Files.exists(work) {
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: work.path)) ?? ["?"]
@@ -55,6 +57,9 @@ public enum PathSafety {
         }
         guard !isInside(output, work) else {
             throw UTMError("the output folder \(output.path) is inside the workspace \(work.path), which is removed after the build", code: 2)
+        }
+        guard !isInside(work, output) else {
+            throw UTMError("the workspace \(work.path) is inside the output folder \(output.path); the build writes its results there, so name a folder outside it", code: 2)
         }
     }
 }
@@ -73,5 +78,41 @@ public struct OwnedDirectory {
     public func remove() {
         Files.setWritable(url, true)
         try? FileManager.default.removeItem(at: url)
+    }
+}
+
+/// The workspace of one build, held by this process alone. A folder that does not exist is created exclusively.
+/// A folder that exists is adopted only while it is empty, and by one process: the claim is a file that only one
+/// caller can create, and the folder is looked at again once the claim is in it.
+public struct Workspace {
+    public static let claim = ".utm-cli-workspace"
+    public let directory: OwnedDirectory
+    public let created: Bool
+    public var url: URL { directory.url }
+
+    public static func acquire(_ url: URL) throws -> Workspace {
+        if mkdir(url.path, 0o700) == 0 {
+            try Files.write("\(getpid())\n", to: url.appendingPathComponent(claim))
+            return Workspace(directory: OwnedDirectory(url: url), created: true)
+        }
+        guard errno == EEXIST else { throw UTMError("cannot create the workspace \(url.path): \(String(cString: strerror(errno)))") }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw UTMError("the workspace \(url.path) is not a folder", code: 2) }
+        let fd = open(url.appendingPathComponent(claim).path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard fd >= 0 else {
+            if errno == EEXIST { throw UTMError("the workspace \(url.path) belongs to another build", code: 2) }
+            throw UTMError("cannot claim the workspace \(url.path): \(String(cString: strerror(errno)))")
+        }
+        close(fd)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? ["?"]
+        guard entries == [claim] else {
+            unlink(url.appendingPathComponent(claim).path)
+            throw UTMError("the workspace \(url.path) exists and is not empty; it is removed after the build, so name a new folder", code: 2)
+        }
+        return Workspace(directory: OwnedDirectory(url: url), created: false)
+    }
+    /// Gives up a workspace nothing was written to: a folder this build created goes, an adopted one stays, empty.
+    public func release() {
+        if created { directory.remove() } else { unlink(url.appendingPathComponent(Workspace.claim).path) }
     }
 }

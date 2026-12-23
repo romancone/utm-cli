@@ -77,7 +77,7 @@ phase2() {
   scutil --set ComputerName utm-base && scutil --set LocalHostName utm-base && scutil --set HostName utm-base || fail "the host name could not be reset"
   did identity
   rm -f /var/log/utm-base.log
-  log erase --all || true
+  log erase --all || fail "the system log could not be erased"
   did logs
   touch "$STATE/sealed" || fail "the base could not be marked as sealed"
   echo "seal=complete $(echo $SEAL_ITEMS | wc -w | tr -d ' ') $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SEAL_LOG"

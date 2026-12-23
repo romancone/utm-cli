@@ -9,10 +9,13 @@ public struct UTMError: Error, CustomStringConvertible, Equatable {
 }
 
 public struct ProcessResult: Equatable {
+    /// Why this program, not the one it ran, produced the result: the program never started, or was ended at its time limit.
+    public enum LocalFailure: Equatable { case notStarted, timedOut }
     public let status: Int32
     public let stdout: String
     public let stderr: String
-    public init(status: Int32, stdout: String = "", stderr: String = "") { self.status = status; self.stdout = stdout; self.stderr = stderr }
+    public let local: LocalFailure?
+    public init(status: Int32, stdout: String = "", stderr: String = "", local: LocalFailure? = nil) { self.status = status; self.stdout = stdout; self.stderr = stderr; self.local = local }
     public var ok: Bool { status == 0 }
     public var out: String { stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
     public var err: String { stderr.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -51,14 +54,14 @@ public struct SystemRunner: CommandRunner {
         let fm = FileManager.default
         let capture = fm.temporaryDirectory.appendingPathComponent("utm-cli-run-\(UUID().uuidString)")
         guard (try? fm.createDirectory(at: capture, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])) != nil else {
-            return ProcessResult(status: 127, stderr: "cannot create \(capture.path)")
+            return ProcessResult(status: 127, stderr: "cannot create \(capture.path)", local: .notStarted)
         }
         defer { try? fm.removeItem(at: capture) }
         let outFile = capture.appendingPathComponent("out"), errFile = capture.appendingPathComponent("err")
         fm.createFile(atPath: outFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
         fm.createFile(atPath: errFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
         guard let out = FileHandle(forWritingAtPath: outFile.path), let err = FileHandle(forWritingAtPath: errFile.path) else {
-            return ProcessResult(status: 127, stderr: "cannot write in \(capture.path)")
+            return ProcessResult(status: 127, stderr: "cannot write in \(capture.path)", local: .notStarted)
         }
         let inp = Pipe()
         p.standardOutput = out; p.standardError = err
@@ -67,7 +70,7 @@ public struct SystemRunner: CommandRunner {
         // thread's run loop and can wait for ever when several threads use it at once.)
         let ended = DispatchSemaphore(value: 0)
         p.terminationHandler = { _ in ended.signal() }
-        do { try p.run() } catch { return ProcessResult(status: 127, stderr: "cannot run \(executable): \(error.localizedDescription)") }
+        do { try p.run() } catch { return ProcessResult(status: 127, stderr: "cannot run \(executable): \(error.localizedDescription)", local: .notStarted) }
         try? out.close(); try? err.close()
         if let input {
             try? inp.fileHandleForReading.close()
@@ -83,7 +86,7 @@ public struct SystemRunner: CommandRunner {
         } else { ended.wait() }
         let so = String(decoding: (try? Data(contentsOf: outFile)) ?? Data(), as: UTF8.self)
         let se = String(decoding: (try? Data(contentsOf: errFile)) ?? Data(), as: UTF8.self)
-        if timedOut { return ProcessResult(status: 124, stdout: so, stderr: se + "\n[timed out after \(Int(timeout ?? 0)) s]") }
+        if timedOut { return ProcessResult(status: 124, stdout: so, stderr: se + "\n[timed out after \(Int(timeout ?? 0)) s]", local: .timedOut) }
         // A program ended by a signal is a failure, whatever status the system reports for it.
         if p.terminationReason == .uncaughtSignal { return ProcessResult(status: 128 + p.terminationStatus, stdout: so, stderr: se) }
         return ProcessResult(status: p.terminationStatus, stdout: so, stderr: se)

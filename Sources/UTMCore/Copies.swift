@@ -92,18 +92,22 @@ public final class CopyManager {
         let reserved: OwnedDirectory
         do { reserved = try OwnedDirectory.create(directory(name)) }
         catch { throw UTMError("a copy named \(name) exists already, or is being created: \(directory(name).path)") }
-        let scratch = try OwnedDirectory.create(data.staging.appendingPathComponent("\(name).\(UUID().uuidString.prefix(8))"))
         // The machine this call brings into UTM: known by the identifier this call chose for it (checked to be
-        // unused beforehand) or by the one UTM returned. Nothing else is ever removed on failure.
+        // unused beforehand) or by the one UTM returned. Nothing else is ever removed on failure. The cleanup is
+        // in place before anything else can fail, so a reserved name is never left without its copy.
         var mine: Set<String> = []
         var done = false
+        var scratchSpace: OwnedDirectory?
         defer {
-            scratch.remove()
+            scratchSpace?.remove()
             if !done {
-                for id in mine where vm.exists(id) { try? vm.delete(id) }
+                // A listing that fails does not mean the machine is absent: removal is tried then as well.
+                for id in mine where (try? vm.exists(id)) != false { try? vm.delete(id) }
                 reserved.remove()
             }
         }
+        let scratch = try OwnedDirectory.create(data.staging.appendingPathComponent("\(name).\(UUID().uuidString.prefix(8))"))
+        scratchSpace = scratch
 
         if !options.skipBaseCheck {
             log("comparing the base with its manifest")
@@ -139,7 +143,7 @@ public final class CopyManager {
         let written = try HardwareIdentity(config: try BundleConfig(bundle: stage))
         guard written == identity, personal.uuid == identity.uuid else { throw UTMError("the copy's configuration does not hold the identity it was given") }
         if let why = identity.refusal(against: [baseIdentity] + all().map(\.identity)) { throw UTMError("refused before first boot: \(why)") }
-        guard !vm.exists(identity.uuid) else { throw UTMError("UTM already lists a machine with the new identifier") }
+        guard try !vm.exists(identity.uuid) else { throw UTMError("UTM already lists a machine with the new identifier") }
 
         mine.insert(identity.uuid)
         let got = try vm.importBundle(stage)
@@ -182,9 +186,14 @@ public final class CopyManager {
         var r = try load(name)
         guard let info = try ownedMachine(r) else { throw UTMError("UTM no longer lists \(name)") }
         guard info.status == "stopped" else { throw UTMError("\(name) is not stopped (\(info.status))") }
-        // Before every boot: the identity this copy was given is still its own alone.
-        if let why = r.identity.refusal(against: [r.baseIdentity] + all().filter({ $0.name != name }).map(\.identity)) {
-            throw UTMError("\(name) is not started: \(why)")
+        // Before every boot: the identity this copy was given is still its own alone, and the machine UTM holds
+        // still has it. The record alone does not show a hardware address changed in UTM afterwards, so the
+        // addresses are read from UTM. (UTM does not report the Apple machine identifier of a registered machine.)
+        let others = [r.baseIdentity] + all().filter({ $0.name != name }).map(\.identity)
+        if let why = r.identity.refusal(against: others) { throw UTMError("\(name) is not started: \(why)") }
+        let current = try vm.hardwareAddresses(r.id).map { $0.lowercased() }
+        guard current == r.mac.map({ $0.lowercased() }) else {
+            throw UTMError("\(name) is not started: its hardware address in UTM (\(current.joined(separator: ", "))) is not the one it was given (\(r.mac.joined(separator: ", ")))")
         }
         let began = Date()
         try vm.start(r.id)
@@ -273,7 +282,9 @@ public final class CopyManager {
             _ = kill(pid, SIGTERM)
             throw UTMError("the forward to \(name) did not come up; is Screen Sharing on in the copy?")
         }
-        r.tunnel = .init(process: process, port: port); try save(r)
+        // Until the record names the forward, nothing else could close it: a failed save ends it here.
+        r.tunnel = .init(process: process, port: port)
+        do { try save(r) } catch { process.stop(runner: runner); throw error }
         return port
     }
     /// Starts a program that keeps running after this one ends, without a terminal.

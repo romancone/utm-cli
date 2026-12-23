@@ -31,8 +31,9 @@ mkdir -p "$ROOT"
 STAGE=$(mktemp -d "$ROOT/recipe.XXXXXXXX")
 LINK="$STAGE.link"
 trap 'rm -f "$LINK"; [ -L "$ROOT/current" ] && [ "$(readlink "$ROOT/current")" = "$STAGE" ] || rm -rf "$STAGE"' EXIT
-# The recipe's own files (mise.toml and, where it has one, a dependency lock). Hidden files such as .env.example stay behind.
-find "$RECIPE" -maxdepth 1 -type f ! -name '.*' -exec cp {} "$STAGE/" \;
+# The recipe's own files (mise.toml and, where it has one, a dependency lock). Hidden files such as .env.example stay
+# behind. -H follows the folder itself when it is given as a symbolic link, and no link inside it.
+find -H "$RECIPE" -maxdepth 1 -type f ! -name '.*' -exec cp {} "$STAGE/" \;
 if [ -n "$ENV_FILE" ]; then install -m 0600 "$ENV_FILE" "$STAGE/.env"; fi
 if [ -n "$START_CMD" ]; then printf '%s\n' "$START_CMD" > "$STAGE/start-command"; fi
 if $DISABLED; then touch "$STAGE/disabled"; fi

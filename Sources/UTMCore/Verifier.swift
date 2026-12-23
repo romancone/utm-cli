@@ -41,43 +41,56 @@ public final class Verifier {
         progress.step("base \(base.path)")
         check("base", "bundle digest equals the manifest, before the copies", expected: manifest.bundle.tree_sha256, observed: try Digest.tree(base).digest)
         check("base", "no file of the base is writable", expected: "0", observed: String(try Verifier.writableEntries(base)))
-        let machinesBefore = Set(try vm.list().map(\.id))
+        guard !profiles.isEmpty else { throw UTMError("name at least one profile to verify", code: 2) }
 
         var previous: Previous?
         var stops: [String] = []
-        for (n, profile) in profiles.enumerated() {
-            let name = "verify-\(n + 1)-\(profile.rawValue)-\(UUID().uuidString.prefix(6).lowercased())"
-            let failuresBefore = failures
-            progress.step("copy \(n + 1) (\(profile.rawValue)): \(name)")
-            var options = CopyManager.CreateOptions(); options.skipBaseCheck = true
-            // Until create has returned, nothing with this name is this run's to clean up.
-            let record = try copies.create(base: base, name: name, profile: profile, options: options)
-            var owned = true
-            func finish(error: Bool) {
-                guard owned else { return }
-                owned = false
-                if keepFailed && (error || failures != failuresBefore) { progress.note("left in UTM for inspection: \(name)"); return }
-                if let how = try? copies.stop(name), how != .alreadyStopped { stops.append("\(name): \(how.description)") }
-                try? copies.remove(name)
-            }
-            do {
-                previous = try exercise(record, profile: profile, manifest: manifest, baseConfig: baseConfig, previous: previous, report: report, stops: &stops)
-            } catch {
-                check(name, "the copy could be exercised to the end", expected: "yes", observed: "no: \(error)")
-                finish(error: true)
-                throw error
-            }
-            finish(error: false)
+        var created: Set<String> = []      // UTM identifiers of the copies this run made: the only ones it answers for
+        // The results and the shutdown record are written however the run ends, so a run that stops on an error
+        // still leaves the checks it completed.
+        func writeReports() throws {
+            try Files.write(results.map(\.line).joined(separator: "\n") + "\n", to: report.appendingPathComponent("results.tsv"), mode: 0o644)
+            try Files.write(stops.joined(separator: "\n") + "\n", to: report.appendingPathComponent("shutdowns.txt"), mode: 0o644)
         }
-        if let p = previous { try? FileManager.default.removeItem(at: p.key) }
+        func run() throws {
+            for (n, profile) in profiles.enumerated() {
+                let name = "verify-\(n + 1)-\(profile.rawValue)-\(UUID().uuidString.prefix(6).lowercased())"
+                let failuresBefore = failures
+                progress.step("copy \(n + 1) (\(profile.rawValue)): \(name)")
+                var options = CopyManager.CreateOptions(); options.skipBaseCheck = true
+                // Until create has returned, nothing with this name is this run's to clean up.
+                let record: CopyRecord
+                do { record = try copies.create(base: base, name: name, profile: profile, options: options) }
+                catch { check(name, "the copy could be created", expected: "yes", observed: "no: \(error)"); throw error }
+                created.insert(record.id)
+                var owned = true
+                func finish(error: Bool) {
+                    guard owned else { return }
+                    owned = false
+                    if keepFailed && (error || failures != failuresBefore) { progress.note("left in UTM for inspection: \(name)"); return }
+                    if let how = try? copies.stop(name), how != .alreadyStopped { stops.append("\(name): \(how.description)") }
+                    try? copies.remove(name)
+                }
+                do {
+                    previous = try exercise(record, profile: profile, manifest: manifest, baseConfig: baseConfig, previous: previous, report: report, stops: &stops)
+                } catch {
+                    check(name, "the copy could be exercised to the end", expected: "yes", observed: "no: \(error)")
+                    finish(error: true)
+                    throw error
+                }
+                finish(error: false)
+            }
 
-        progress.step("base, after the copies")
-        check("base", "bundle digest equals the manifest, after the copies", expected: manifest.bundle.tree_sha256, observed: try Digest.tree(base).digest)
-        if !keepFailed || failures == 0 {
-            check("base", "no machine of this run is left in UTM", expected: "0", observed: String(Set(try vm.list().map(\.id)).subtracting(machinesBefore).count))
+            progress.step("base, after the copies")
+            check("base", "bundle digest equals the manifest, after the copies", expected: manifest.bundle.tree_sha256, observed: try Digest.tree(base).digest)
+            if !keepFailed || failures == 0 {
+                check("base", "no machine of this run is left in UTM", expected: "0", observed: String(Set(try vm.list().map(\.id)).intersection(created).count))
+            }
         }
-        try Files.write(results.map(\.line).joined(separator: "\n") + "\n", to: report.appendingPathComponent("results.tsv"), mode: 0o644)
-        try Files.write(stops.joined(separator: "\n") + "\n", to: report.appendingPathComponent("shutdowns.txt"), mode: 0o644)
+        // The key kept to try against the next copy goes with the run, however it ends.
+        defer { try? FileManager.default.removeItem(at: report.appendingPathComponent("previous-key")) }
+        do { try run() } catch { try? writeReports(); throw error }
+        try writeReports()
         progress.step("\(failures == 0 ? "PASS" : "FAIL"): \(results.count) checks, \(failures) failed, \(progress.seconds) s; results in \(report.appendingPathComponent("results.tsv").path)")
         return failures == 0
     }
@@ -97,6 +110,16 @@ public final class Verifier {
         progress.note("       first start to SSH: \(started.seconds) s")
         let ssh = try copies.ssh(try copies.load(name))
         func remote(_ command: String) -> String { ssh.run(command).stdout }
+        /// Two values read from guests differ only when both were read: an answer that never came is not a difference.
+        func differ(_ a: String, _ b: String) -> String { a.isEmpty || b.isEmpty ? "not read" : (a != b ? "different" : "same") }
+        /// yes or no as the guest's program answered; a connection that failed is neither.
+        func answered(_ r: RemoteOutcome) -> String {
+            switch r {
+            case .exited(0, _, _): return "yes"
+            case .exited: return "no"
+            case .transport(let why): return "error: \(why)"
+            }
+        }
         func save(_ suffix: String, _ text: String) { try? Files.write(text + "\n", to: report.appendingPathComponent("\(name).\(suffix).txt"), mode: 0o644) }
         func refused(_ extra: [String]) -> String {
             let r = runner.run("/usr/bin/ssh", extra + ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
@@ -129,7 +152,7 @@ public final class Verifier {
         check(name, "password login refused", expected: "denied", observed: refused(["-o", "PubkeyAuthentication=no"]))
         let admin = profile.administrator ? "yes" : "no"
         check(name, "administrator", expected: admin, observed: remote("id -Gn | tr ' ' '\\n' | grep -qx admin && echo yes || echo no"))
-        check(name, "sudo without a password", expected: admin, observed: ssh.run("sudo -n true").succeeded ? "yes" : "no")
+        check(name, "sudo without a password", expected: admin, observed: answered(ssh.run("sudo -n true")))
         check(name, "console session after automatic login", expected: CopyManager.login, observed: console())
         check(name, "pinned mise and uv", expected: "\(manifest.inputs.tools.mise.version) \(manifest.inputs.tools.uv.version)",
               observed: remote("echo $(mise --version 2>/dev/null | cut -d ' ' -f 1) $(uv --version | cut -d ' ' -f 2)"))
@@ -137,11 +160,11 @@ public final class Verifier {
             check(name, "UTM identifier differs from the copy before", expected: "different", observed: record.id != p.uuid ? "different" : "same")
             check(name, "hardware address differs from the copy before", expected: "different", observed: Set(record.mac).isDisjoint(with: p.mac) ? "different" : "same")
             check(name, "Apple machine identifier differs from the copy before", expected: "different", observed: record.machineIdentifier != p.machineIdentifier ? "different" : "same")
-            check(name, "platform UUID differs from the copy before", expected: "different", observed: hardware.uuid != p.platformUUID ? "different" : "same")
-            check(name, "serial number differs from the copy before", expected: "different", observed: hardware.serial != p.serial ? "different" : "same")
-            check(name, "host key differs from the copy before", expected: "different", observed: started.hostKey != p.hostKey ? "different" : "same")
-            check(name, "instance differs from the copy before", expected: "different", observed: instance != p.instance ? "different" : "same")
-            check(name, "account password differs from the copy before", expected: "different", observed: credential != p.credential ? "different" : "same")
+            check(name, "platform UUID differs from the copy before", expected: "different", observed: differ(hardware.uuid, p.platformUUID))
+            check(name, "serial number differs from the copy before", expected: "different", observed: differ(hardware.serial, p.serial))
+            check(name, "host key differs from the copy before", expected: "different", observed: differ(started.hostKey, p.hostKey))
+            check(name, "instance differs from the copy before", expected: "different", observed: differ(instance, p.instance))
+            check(name, "account password differs from the copy before", expected: "different", observed: differ(credential, p.credential))
             check(name, "key of the copy before is refused", expected: "denied", observed: refused(["-i", p.key.path, "-o", "IdentitiesOnly=yes"]))
             // Before this copy writes anything of its own.
             check(name, "the marker of the copy before is not on this disk", expected: "absent", observed: remote("test -e ~/\(p.marker) && echo present || echo absent"))

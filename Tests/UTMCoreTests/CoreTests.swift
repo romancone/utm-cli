@@ -145,7 +145,7 @@ import Testing
 @Suite struct TransportAndProbes {
     @Test func aFailedConnectionIsNotAnAnswer() {
         #expect(RemoteOutcome.classify(ProcessResult(status: 255, stderr: "ssh: connect to host 192.0.2.1 port 22: Operation timed out")) == .transport("ssh: connect to host 192.0.2.1 port 22: Operation timed out"))
-        #expect(RemoteOutcome.classify(ProcessResult(status: 124)) == .transport("ssh exited 124"))
+        #expect(RemoteOutcome.classify(ProcessResult(status: 124, local: .timedOut)) == .transport("ssh exited 124"))
         #expect(RemoteOutcome.classify(ProcessResult(status: 70, stdout: "x")) == .exited(status: 70, stdout: "x", stderr: ""))
     }
     @Test func probeOutcomes() {
@@ -374,5 +374,163 @@ import Testing
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir)
         let sh = SystemRunner().run("/bin/sh", ["-c", "cd \"$1\" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 \"$f\"; done | shasum -a 256 | cut -d ' ' -f 1", "_", base.path])
         #expect(try Digest.tree(base).digest == sh.out)
+    }
+}
+
+/// Regressions for defects found in review.
+@Suite struct ReviewFindings {
+    func quietBuilder(_ data: URL) -> BaseBuilder {
+        let log = StepLog(); log.quiet = true
+        return BaseBuilder(runner: ScriptedRunner(), vm: FakeUTM(), data: DataRoot(data), progress: log)
+    }
+    func manager(_ dir: URL, _ vm: FakeUTM, runner: CommandRunner = SystemRunner()) -> CopyManager {
+        let m = CopyManager(runner: runner, vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        m.sleep = { _ in }
+        return m
+    }
+
+    @Test func aValueWithATrailingLineBreakIsNotValid() {
+        #expect(Names.valid("demo") && !Names.valid("demo\n"))
+        #expect(Names.revision("r1") && !Names.revision("r1\n"))
+        #expect(!Names.sha256(String(repeating: "a", count: 64) + "\n") && !Names.commit(String(repeating: "a", count: 40) + "\n"))
+        #expect(Names.relativePath("libs/shim") && !Names.relativePath("libs/shim\n"))
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo\n", profile: .base, publicKey: Seeds.key) }
+    }
+    @Test func aWorkspaceInsideTheOutputFolderIsRefused() throws {
+        let dir = try Fixture.temporary()
+        var r = BuildRequest(restore: try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)),
+                             inputsFile: try Fixture.writeInputs(Fixture.inputs, in: dir), revision: "r1", output: dir.appendingPathComponent("out"), repository: Fixture.repository, executable: "/usr/bin/true")
+        r.work = dir.appendingPathComponent("out/logs")
+        #expect(throws: UTMError.self) { try quietBuilder(dir).validate(r) }
+        r.work = dir.appendingPathComponent("out/elsewhere/job")
+        #expect(throws: UTMError.self) { try quietBuilder(dir).validate(r) }
+    }
+    @Test func aWorkspaceIsHeldByOneBuildAndAFilledOneIsLeftAlone() throws {
+        let dir = try Fixture.temporary()
+        // A new folder: created, and gone when released unused.
+        let new = try Workspace.acquire(dir.appendingPathComponent("new"))
+        #expect(new.created && Files.isDirectory(new.url))
+        #expect(throws: UTMError.self) { try Workspace.acquire(new.url) }                 // another build cannot adopt it
+        new.release()
+        #expect(!Files.exists(new.url))
+        // An empty folder of the caller's: adopted once, and still there when released unused.
+        let empty = dir.appendingPathComponent("empty"); try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        let adopted = try Workspace.acquire(empty)
+        #expect(!adopted.created)
+        #expect(throws: UTMError.self) { try Workspace.acquire(empty) }
+        adopted.release()
+        #expect(Files.isDirectory(empty))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: empty.path).isEmpty)
+        // A folder that was filled after it was checked: refused, and nothing in it is touched or added.
+        let filled = dir.appendingPathComponent("filled"); try FileManager.default.createDirectory(at: filled, withIntermediateDirectories: true)
+        try "keep".write(to: filled.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        #expect(throws: UTMError.self) { try Workspace.acquire(filled) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: filled.path) == ["notes.txt"])
+        #expect(Files.text(filled.appendingPathComponent("notes.txt")) == "keep")
+    }
+    @Test func aGuestProgramsStatusIsNotATransportFailure() {
+        // Through a working connection ssh passes on what the guest's program returned, 127 and 124 included.
+        #expect(RemoteOutcome.classify(ProcessResult(status: 127, stderr: "bash: nosuch: command not found")) == .exited(status: 127, stdout: "", stderr: "bash: nosuch: command not found"))
+        #expect(RemoteOutcome.classify(ProcessResult(status: 124)) == .exited(status: 124, stdout: "", stderr: ""))
+        // ssh that never started, or was ended at its time limit, is no answer.
+        #expect(RemoteOutcome.classify(ProcessResult(status: 127, stderr: "cannot run /usr/bin/ssh", local: .notStarted)) == .transport("cannot run /usr/bin/ssh"))
+        #expect(RemoteOutcome.classify(ProcessResult(status: 124, local: .timedOut)) == .transport("ssh exited 124"))
+        #expect(SystemRunner().run("/nonexistent/program", []).local == .notStarted)
+        #expect(SystemRunner().run("/bin/sleep", ["5"], timeout: 0.2).local == .timedOut)
+        #expect(SystemRunner().run("/bin/sh", ["-c", "exit 127"]).local == nil)
+    }
+    @Test func aHostKeyFileWithSpacesIsOneFileToSSH() throws {
+        let file = URL(fileURLWithPath: "/tmp/utm data/100% \"mine\"/known_hosts")
+        let ssh = GuestSSH(user: "vmuser", host: "192.0.2.1", key: URL(fileURLWithPath: "/nonexistent"), knownHosts: file, runner: SystemRunner())
+        // ssh -G prints the configuration it would use, without connecting.
+        let shown = SystemRunner().run("/usr/bin/ssh", ["-G"] + ssh.options + [ssh.destination]).stdout.split(separator: "\n").filter { $0.hasPrefix("userknownhostsfile ") }
+        #expect(shown == ["userknownhostsfile \(file.path)"])
+    }
+    @Test func aSeedTheGuestWouldRejectIsRefusedOnTheHost() {
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", profile: .base, publicKey: Seeds.key, instanceID: "invalid") }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", profile: .base, publicKey: Seeds.key, instanceID: UUID().uuidString) }   // upper case
+        #expect((try? Seed(hostname: "demo", profile: .base, publicKey: Seeds.key)) != nil)
+        // 68 base64 characters that are not an Ed25519 key in SSH's wire form.
+        #expect(Seed.plainKey("ssh-ed25519 " + String(repeating: "A", count: 68)) == nil)
+        #expect(Seed.plainKey("ssh-ed25519 AAAAB3NzaC1yc2EAAAAI" + String(repeating: "A", count: 44)) == nil)
+        #expect(Seed.plainKey(Seeds.key) == Seeds.key)
+    }
+    @Test func anEmptyProfileSelectionIsRefused() throws {
+        #expect(try Profile.list("base,desktop") == [.base, .desktop])
+        for bad in ["", ",,", "base,", ",base", "base,,desktop", "server"] { #expect(throws: UTMError.self) { try Profile.list(bad) } }
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        let log = StepLog(); log.quiet = true
+        let verifier = Verifier(runner: SystemRunner(), vm: vm, copies: manager(dir, vm), progress: log)
+        #expect(throws: UTMError.self) { try verifier.verify(base: base, profiles: [], report: dir.appendingPathComponent("report")) }
+    }
+    @Test func aNameIsNotLeftReservedWhenItsScratchSpaceCannotBeMade() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let staging = dir.appendingPathComponent("data/staging")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: staging.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path) }
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo", profile: .base) }
+        #expect(!Files.exists(m.directory("demo")))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
+        #expect((try? m.create(base: base, name: "demo", profile: .base)) != nil)       // the name is free again
+    }
+    @Test func aCopyWhoseHardwareAddressWasChangedInUTMIsNotStarted() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let r = try m.create(base: base, name: "demo", profile: .base)
+        // The record still holds the address the copy was given; the machine in UTM now has the base's.
+        vm.machines[r.id]?.mac = try BundleConfig(bundle: base).macAddresses
+        #expect(throws: UTMError.self) { try m.start("demo", waitSeconds: 1) }
+        #expect(vm.machines[r.id]?.status == "stopped")
+    }
+    @Test func aForwardWhoseRecordCannotBeSavedIsStopped() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        let runner = ScriptedRunner { exe, _ in exe == "/usr/bin/nc" ? ProcessResult(status: 0) : nil }
+        let m = manager(dir, vm, runner: runner)
+        var r = try m.create(base: base, name: "demo", profile: .desktop)
+        r.address = "192.0.2.1"; try Files.writeJSON(r, to: m.directory("demo").appendingPathComponent("copy.json"))
+        var started: Int32 = 0
+        // The state folder cannot be written from the moment the forward runs.
+        let spawn: (String, [String]) throws -> Int32 = { _, _ in
+            started = try CopyManager.spawnDetached("/bin/sleep", ["60"])
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: m.directory("demo").path)
+            return started
+        }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: m.directory("demo").path); _ = kill(started, SIGKILL) }
+        #expect(throws: UTMError.self) { try m.openScreenTunnel("demo", spawn: spawn) }
+        #expect(started > 0)
+        var gone = false
+        for _ in 0..<50 where !gone { gone = OwnedProcess.startTime(of: started, runner: SystemRunner()) == nil; if !gone { Thread.sleep(forTimeInterval: 0.1) } }
+        #expect(gone)
+        #expect(try m.load("demo").tunnel == nil)
+    }
+    @Test func aListingThatFailsIsNotAnAbsentMachine() throws {
+        let vm = FakeUTM()
+        vm.machines["a"] = .init(name: "a", status: "stopped", readOnlyEntries: 0, machineIdentifier: "m")
+        #expect(try vm.exists("a"))
+        #expect(try !vm.exists("b"))
+        vm.listError = UTMError("UTM: no answer")
+        #expect(throws: UTMError.self) { try vm.exists("a") }
+    }
+    @Test func waitingIsLimitedByTimeNotByTheNumberOfRequests() {
+        let vm = FakeUTM()
+        vm.machines["a"] = .init(name: "a", status: "started", readOnlyEntries: 0, machineIdentifier: "m")
+        vm.statusSeconds = 0.3                                  // every request to UTM is slow
+        let began = Date()
+        #expect(!vm.wait("a", status: "stopped", seconds: 3, sleep: { _ in }))
+        // 3 s of budget at 1.3 s a round (0.3 s asked, 1 s paused): three requests, not thirty.
+        #expect(vm.listCalls == 3 && Date().timeIntervalSince(began) < 2.5)
+        vm.statusSeconds = 0; vm.machines["a"]?.status = "stopped"
+        #expect(vm.wait("a", status: "stopped", seconds: 1, sleep: { _ in }))
+    }
+    @Test func theResultsAreWrittenWhenVerificationEndsOnAnError() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), report = dir.appendingPathComponent("report")
+        vm.importError = UTMError("UTM: the import failed")
+        let log = StepLog(); log.quiet = true
+        let verifier = Verifier(runner: SystemRunner(), vm: vm, copies: manager(dir, vm), progress: log)
+        #expect(throws: UTMError.self) { try verifier.verify(base: base, profiles: [.base], report: report) }
+        let lines = (Files.text(report.appendingPathComponent("results.tsv")) ?? "").split(separator: "\n")
+        #expect(lines.contains { $0.hasPrefix("PASS\tbase\tbundle digest equals the manifest, before the copies") })
+        #expect(lines.contains { $0.hasPrefix("FAIL\t") && $0.contains("the copy could be created") })
+        #expect(Files.exists(report.appendingPathComponent("shutdowns.txt")))
     }
 }

@@ -121,14 +121,17 @@ public final class BaseBuilder {
         guard runner.run("/usr/bin/sw_vers", ["-productVersion"]).out.split(separator: ".").first.flatMap({ Int($0) }) ?? 0 >= 27 else {
             throw UTMError("macOS guests with Guest Provisioning need macOS 27 or later on this Mac")
         }
-        let image = try verifiedRestoreImage(request.restore, publisherCheck: request.publisherCheck)
-        progress.step("restore image: \(image.check)")
-
-        // The workspace is this build's own folder: created here, or adopted while empty, and the only thing removed.
+        // The workspace is this build's own folder: created here, or adopted while empty, and the only thing
+        // removed. It is taken now, before the long download and verification, so nothing else can fill or adopt
+        // the folder in between.
         let fm = FileManager.default
         try Files.makeDirectory(checked.work.deletingLastPathComponent())
-        if !Files.exists(checked.work) { _ = try OwnedDirectory.create(checked.work) }
-        let work = OwnedDirectory(url: checked.work)
+        let workspace = try Workspace.acquire(checked.work)
+        let work = workspace.directory
+        let image: (file: URL, check: String)
+        do { image = try verifiedRestoreImage(request.restore, publisherCheck: request.publisherCheck) }
+        catch { workspace.release(); throw error }
+        progress.step("restore image: \(image.check)")
         let logs = work.url.appendingPathComponent("logs"); try Files.makeDirectory(logs)
         progress.logFile = work.url.appendingPathComponent("build.log")
         let revision = BuilderRevision.read(repository: request.repository, runner: runner)
@@ -168,12 +171,18 @@ public final class BaseBuilder {
         defer {
             for secret in [passwordFile, key, key.appendingPathExtension("pub")] { try? fm.removeItem(at: secret) }
             if !finished {
-                if let id = machine, vm.exists(id) {
+                // A listing that fails does not mean the machine is gone: removal is tried then as well, and a
+                // machine that could not be removed is reported, not passed over.
+                if let id = machine, (try? vm.exists(id)) != false {
                     if request.keepFailedMachine { progress.note("build failed; the build machine \(machineName) is left in UTM for inspection") }
                     else {
                         try? vm.stop(id, by: .kill); _ = vm.wait(id, status: "stopped", seconds: 30, sleep: sleep)
-                        try? vm.delete(id)
-                        progress.note("build failed; the build machine \(machineName) was removed (keep it with --keep-failed)")
+                        do {
+                            try vm.delete(id)
+                            progress.note("build failed; the build machine \(machineName) was removed (keep it with --keep-failed)")
+                        } catch {
+                            progress.note("build failed, and the build machine \(machineName) (\(id)) could not be removed from UTM: \(error). Remove it in UTM")
+                        }
                     }
                 }
                 progress.note("nothing was written to \(output.path); workspace kept: \(work.url.path)")
@@ -409,7 +418,7 @@ public final class BaseBuilder {
         let publicKey = try Data(contentsOf: ssh.key.appendingPathExtension("pub"))
         var last = ProcessResult(status: 1)
         for _ in 0..<30 {
-            last = runner.run("/usr/bin/ssh", ["-o", "UserKnownHostsFile=\(ssh.knownHosts.path)", "-o", "StrictHostKeyChecking=accept-new", "-o", "PubkeyAuthentication=no",
+            last = runner.run("/usr/bin/ssh", ["-o", GuestSSH.knownHostsOption(ssh.knownHosts), "-o", "StrictHostKeyChecking=accept-new", "-o", "PubkeyAuthentication=no",
                                                "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-o", "PreferredAuthentications=password,keyboard-interactive",
                                                ssh.destination, "umask 077; mkdir -p .ssh; cat > .ssh/authorized_keys"],
                               input: publicKey, timeout: 60, environment: env, directory: nil)

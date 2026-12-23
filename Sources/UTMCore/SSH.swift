@@ -14,8 +14,9 @@ public enum RemoteOutcome: Equatable {
     }
     public var status: Int32? { if case .exited(let s, _, _) = self { return s }; return nil }
     public static func classify(_ r: ProcessResult) -> RemoteOutcome {
-        // OpenSSH exits 255 for its own errors; 124 is this program's timeout.
-        if r.status == 255 || r.status == 124 || r.status == 127 { return .transport(r.err.isEmpty ? "ssh exited \(r.status)" : r.err) }
+        // OpenSSH exits 255 for its own errors. Otherwise it passes the guest program's status on, 124 and 127
+        // included, so those are transport failures only when ssh itself never started or was ended at its time limit.
+        if r.status == 255 || r.local != nil { return .transport(r.err.isEmpty ? "ssh exited \(r.status)" : r.err) }
         return .exited(status: r.status, stdout: r.stdout, stderr: r.stderr)
     }
 }
@@ -34,9 +35,16 @@ public struct GuestSSH {
     public init(user: String, host: String, key: URL, knownHosts: URL, runner: CommandRunner) {
         self.user = user; self.host = host; self.key = key; self.knownHosts = knownHosts; self.runner = runner
     }
+    /// One host-key file as OpenSSH's configuration parser reads it. The value of UserKnownHostsFile is a list
+    /// split at spaces and expanded at "%", so the path goes in double quotes with its own quotes, backslashes and
+    /// percent signs escaped. This is configuration syntax, not the shell's.
+    public static func knownHostsOption(_ file: URL) -> String {
+        let escaped = file.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "%", with: "%%")
+        return "UserKnownHostsFile=\"\(escaped)\""
+    }
     public var options: [String] {
         ["-i", key.path, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-         "-o", "UserKnownHostsFile=\(knownHosts.path)", "-o", "StrictHostKeyChecking=\(acceptNewHostKey ? "accept-new" : "yes")",
+         "-o", GuestSSH.knownHostsOption(knownHosts), "-o", "StrictHostKeyChecking=\(acceptNewHostKey ? "accept-new" : "yes")",
          "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=6"]
     }
     public var destination: String { "\(user)@\(host)" }

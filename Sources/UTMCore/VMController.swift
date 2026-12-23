@@ -30,6 +30,8 @@ public protocol VMController {
     /// Keeps the first drive only. Returns the number of drives left.
     func keepFirstDriveOnly(_ id: String) throws -> Int
     func minimizeWindow(named name: String) throws -> Bool
+    /// The hardware addresses the registered machine has now, one for each network adapter.
+    func hardwareAddresses(_ id: String) throws -> [String]
 }
 
 public extension VMController {
@@ -37,14 +39,20 @@ public extension VMController {
         guard let vm = try list().first(where: { $0.id == id }) else { throw UTMError("UTM lists no machine \(id)") }
         return vm.status
     }
-    func exists(_ id: String) -> Bool { ((try? list()) ?? []).contains { $0.id == id } }
-    /// Polls until the machine has the status, or the time is up.
+    /// Whether UTM lists the machine. A listing that fails is an error, never "absent".
+    func exists(_ id: String) throws -> Bool { try list().contains { $0.id == id } }
+    /// Polls until the machine has the status, or the time is up. The budget is time, not polls: what each
+    /// request to UTM took counts against it, as does each pause. (Pauses count at their nominal length, so a
+    /// test that replaces `sleep` does not wait.)
     func wait(_ id: String, status wanted: String, seconds: Int, sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) -> Bool {
-        for _ in 0..<max(1, seconds) {
+        var spent: TimeInterval = 0
+        while true {
+            let asked = Date()
             if (try? status(id)) == wanted { return true }
-            sleep(1)
+            spent += Date().timeIntervalSince(asked)
+            guard spent + 1 <= TimeInterval(seconds) else { return false }
+            sleep(1); spent += 1
         }
-        return false
     }
     func ipv4(_ id: String) -> String? {
         ((try? addresses(id)) ?? []).first { $0.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$", options: .regularExpression) != nil }
