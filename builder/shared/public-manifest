@@ -1,0 +1,14 @@
+#!/bin/bash
+# public-manifest <builder manifest>
+#
+# Prints the manifest that is published next to the archive, derived from the manifest the build wrote:
+# what the image is, the archive's SHA-256 and the exact inputs. The builder's full manifest and its logs
+# stay on the Mac. Fails if the build had no recipe commit, no builder commit or uncommitted builder files.
+. "$(dirname "$0")/lib.sh"
+[ $# -eq 1 ] && [ -f "$1" ] || { say "usage: public-manifest <builder manifest>"; exit 2; }
+jq -e '{os, release, arch, revision, built_utc, sha256: .archive.sha256,
+        recipe: {commit: .inputs.source_repository_commit, source_sha256: .source.sha256, cloud_init_sha256: .inputs.cloud_init.sha256},
+        builder: {commit: .builder.commit}} as $public
+       | if .builder.uncommitted_files == 0 and ([$public | .. | scalars] | all(type == "string" and length > 0)) then $public
+         else error("the build is not from clean, recorded commits") end' "$1" \
+  || die "no public manifest for $1"

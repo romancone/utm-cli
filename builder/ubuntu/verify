@@ -12,7 +12,8 @@ usage() {
 usage: builder/ubuntu/verify --archive <name>-utm.zip --manifest <name>.manifest.json [options]
 
   --archive <zip>        the archive to test
-  --manifest <json>      its build manifest: expected archive SHA-256, bundle digest and hardware
+  --manifest <json>      the builder's manifest (expected archive SHA-256, bundle digest and memory) or the
+                         public manifest (expected archive SHA-256 only)
   --sha256 <hex>         expected archive SHA-256 instead of the manifest's (both must agree if both given)
   --sealed <bundle.utm>  the sealed bundle the archive was made from; checked unchanged at the end
   --copies <n>           number of fresh copies, tested one after another (default 2)
@@ -54,17 +55,26 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -f "$ZIP" ] || die "--archive must name a file"
-[ -f "$MANIFEST" ] || die "--manifest must name the build manifest"
+[ -f "$MANIFEST" ] || die "--manifest must name the builder's or the public manifest"
 [[ "$COPIES" =~ ^[1-9]$ ]] || die "--copies must be 1 to 9"
 [ -z "$GGUF" ] || [ -f "$GGUF" ] || die "--gguf must name a file"
 [ $CLONE -eq 0 ] || [ -z "$GGUF" ] || die "--clone checks identities only; it runs no GPU workload, so --gguf does not apply"
 need osascript hdiutil ssh ssh-keygen jq shasum unzip zipinfo plutil uuidgen nc
 need_utm
 
-M_SHA=$(jq -er .archive.sha256 "$MANIFEST"); M_TREE=$(jq -er .bundle.tree_sha256 "$MANIFEST")
-BUNDLE_NAME=$(jq -er .bundle.name "$MANIFEST"); NAME=$(jq -er .name "$MANIFEST")
+# The builder's manifest, or the public one (see shared/public-manifest). The public one has no bundle
+# digest and no memory size, so exactly those two comparisons (check_built) are recorded without an expected
+# value. Every other check needs a non-empty expected value as before.
+if jq -e 'has("sha256")' "$MANIFEST" >/dev/null; then
+  NAME=$(jq -er '[.os, .release, .arch, .revision] | join("-")' "$MANIFEST"); M_SHA=$(jq -er .sha256 "$MANIFEST"); M_TREE=""; M_MEMORY=""
+  [ -z "$SEALED" ] || die "--sealed needs the builder's manifest: the public manifest has no bundle digest"
+else
+  NAME=$(jq -er .name "$MANIFEST"); M_SHA=$(jq -er .archive.sha256 "$MANIFEST"); M_TREE=$(jq -er .bundle.tree_sha256 "$MANIFEST")
+  M_MEMORY=$(jq -er .hardware.memory_mib "$MANIFEST")
+fi
+BUNDLE_NAME=$NAME.utm
 [ -z "$WANT_SHA" ] || [ "$WANT_SHA" = "$M_SHA" ] || die "--sha256 differs from the manifest's archive digest"
-[ "$(basename "$ZIP")" = "$(jq -er .archive.file "$MANIFEST")" ] || die "the archive file name differs from the manifest's"
+[ "$(basename "$ZIP")" = "$NAME-utm.zip" ] || die "the archive file name is not $NAME-utm.zip, as the manifest says"
 WANT_SHA=$M_SHA
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -79,6 +89,10 @@ check() { # <copy> <name> <observed> <expected>
   if [ "$3" = "$4" ]; then line=$(printf 'ok\t%s\t%s\t%s' "$1" "$2" "$3")
   else line=$(printf 'FAIL\t%s\t%s\t%s (expected %s)' "$1" "$2" "$3" "$4"); FAIL=1; fi
   printf '%s\n' "$line" >> "$RESULTS"; printf '%s\n' "$line" >&2
+}
+# The two values the public manifest does not have: compared with the builder's manifest, recorded otherwise.
+check_built() { # <copy> <name> <observed> <expected from the builder's manifest, or empty>
+  if [ -n "$M_TREE" ]; then check "$@"; else record "$1" "$2 (no expected value in the public manifest)" "$3"; fi
 }
 record() { printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RESULTS"; printf 'info\t%s\t%s\t%s\n' "$1" "$2" "$3" >&2; }
 
@@ -166,7 +180,7 @@ if [ $CLONE -eq 1 ]; then
   step "template: extracting into a new folder"
   unzip -q "$ZIP" -d "$TD/extract"
   [ "$(ls "$TD/extract")" = "$BUNDLE_NAME" ] || die "template: the extraction holds $(ls "$TD/extract"), not $BUNDLE_NAME"
-  check template "extracted bundle digest equals the built bundle" "$(tree_digest "$TD/extract/$BUNDLE_NAME")" "$M_TREE"
+  check_built template "extracted bundle digest equals the built bundle" "$(tree_digest "$TD/extract/$BUNDLE_NAME")" "$M_TREE"
   ARCHIVE_UUID=$(plutil -extract Information.UUID raw -o - "$TD/extract/$BUNDLE_NAME/config.plist")
   check template "first import: no VM in UTM has the archive's identifier" "$(utm list | awk -F'\t' -v u="$ARCHIVE_UUID" '$1 == u' | wc -l | tr -d ' ')" 0
   step "template: importing; it is never started"
@@ -189,7 +203,7 @@ for i in $(seq "$COPIES"); do
     step "$C: extracting into a new folder"
     unzip -q "$ZIP" -d "$D/extract"
     [ "$(ls "$D/extract")" = "$BUNDLE_NAME" ] || die "$C: the extraction holds $(ls "$D/extract"), not $BUNDLE_NAME"
-    check "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
+    check_built "$C" "extracted bundle digest equals the built bundle" "$(tree_digest "$D/extract/$BUNDLE_NAME")" "$M_TREE"
   fi
 
   # New first-boot data: a key, an instance identity and a user only this copy has.
@@ -267,7 +281,7 @@ UD
   PORT=$(free_port)
   utm personalize "$ID" "$HOST" "$MAC" "$PORT" "$D/seed.iso"
   utm describe "$ID" > "$D/utm-configuration.txt"
-  check "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$(jq -r .hardware.memory_mib "$MANIFEST")"
+  check_built "$C" "memory MiB" "$(fact "$D/utm-configuration.txt" memory_mib)" "$M_MEMORY"
   check "$C" "display" "$(fact "$D/utm-configuration.txt" display)" virtio-gpu-gl-pci
   check "$C" "drives (disk and seed)" "$(fact "$D/utm-configuration.txt" drives)" 2
   echo "$ID" > "$D/id"; echo "$PORT" > "$D/port"; echo "${MACS:-$MAC}" > "$D/macs"
