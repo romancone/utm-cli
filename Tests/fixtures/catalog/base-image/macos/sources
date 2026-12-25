@@ -1,0 +1,7 @@
+[27-arm64-r1]
+build = "26C62"
+version = "27.3"
+url = "https://updates.example.invalid/UniversalMac_27.3_26C62_Restore.ipsw"
+sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+builder = "https://github.com/romancone/utm-cli"
+builder_commit = "3333333333333333333333333333333333333333"

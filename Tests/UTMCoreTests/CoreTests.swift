@@ -370,8 +370,12 @@ import Testing
         let r = try m.create(base: base, name: "demo")
         #expect(try m.stop("demo") == .alreadyStopped)
         vm.machines[r.id]?.status = "started"
-        guard case .forced = try m.stop("demo") else { Issue.record("a guest that ignores the request must be reported as forced"); return }
-        #expect(vm.stopRequests == [.request, .force])
+        // A guest that ignores the request keeps running: its power is cut only with explicit permission.
+        do { _ = try m.stop("demo"); Issue.record("a guest that ignores the request was stopped without permission to force") }
+        catch let e as UTMError { #expect(e.kind == .notPermitted) }
+        #expect(vm.stopRequests == [.request] && vm.machines[r.id]?.status == "started")
+        guard case .forced = try m.stop("demo", allowForce: true) else { Issue.record("a guest that ignores the request must be reported as forced"); return }
+        #expect(vm.stopRequests == [.request, .request, .force])
         vm.machines[r.id]?.status = "started"; vm.stopsHonoured = [.request, .force]
         guard case .stoppedOnRequest = try m.stop("demo") else { Issue.record("not reported as stopped on request"); return }
     }

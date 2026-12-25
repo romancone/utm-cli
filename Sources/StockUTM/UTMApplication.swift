@@ -4,7 +4,7 @@ import UTMCore
 /// Stock UTM through its documented scripting interface: one Apple Event exchange per operation, sent with
 /// osascript. No modified build and no private interface. Values travel as arguments of the script's run handler,
 /// never spliced into its text. macOS asks once whether the calling program may control UTM.
-public struct UTMApplication: VMController {
+public struct UTMApplication: BuildAdapter {
     public static let application = "/Applications/UTM.app"
     let runner: CommandRunner
     public init(runner: CommandRunner = SystemRunner()) { self.runner = runner }

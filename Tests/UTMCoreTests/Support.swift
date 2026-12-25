@@ -5,17 +5,21 @@ import Foundation
 final class ScriptedRunner: CommandRunner {
     var handler: (String, [String]) -> ProcessResult?
     private(set) var calls: [(String, [String])] = []
+    private let lock = NSRecursiveLock()        // a benchmark calls the runner from two threads
     init(_ handler: @escaping (String, [String]) -> ProcessResult? = { _, _ in nil }) { self.handler = handler }
     func run(_ executable: String, _ arguments: [String], input: Data?, timeout: TimeInterval?, environment: [String: String]?, directory: String?) -> ProcessResult {
+        lock.lock()
         calls.append((executable, arguments))
-        if let r = handler(executable, arguments) { return r }
+        let scripted = handler(executable, arguments)
+        lock.unlock()
+        if let r = scripted { return r }
         return SystemRunner().run(executable, arguments, input: input, timeout: timeout, environment: environment, directory: directory)
     }
     func called(_ executable: String) -> Int { calls.filter { $0.0 == executable }.count }
 }
 
 /// UTM, as far as the host logic can tell: a list of machines, with the failures a test asks for.
-final class FakeUTM: VMController {
+final class FakeUTM: BuildAdapter {
     struct Machine { var name: String; var status: String; var readOnlyEntries: Int; var machineIdentifier: String; var bundle: URL? = nil }
     var machines: [String: Machine] = [:]
     var importError: UTMError?
@@ -137,7 +141,7 @@ enum Fixture {
                                     "Information": ["Name": name, "UUID": "00000000-0000-4000-8000-000000000000"],
                                     "Network": [["MacAddress": "5e:1b:20:b4:7c:95", "Mode": "Shared"]],
                                     "Drive": [["Identifier": "D", "ImageName": "D.img", "ReadOnly": false, "Nvme": false]],
-                                    "System": ["MacPlatform": ["MachineIdentifier": Data([1, 2, 3])], "MemorySize": 6144]]
+                                    "System": ["Architecture": "aarch64", "CPUCount": 4, "MacPlatform": ["MachineIdentifier": Data([1, 2, 3])], "MemorySize": 6144]]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: bundle.appendingPathComponent("config.plist"))
         try Data((0..<4096).map { _ in UInt8.random(in: 0...255) }).write(to: bundle.appendingPathComponent("Data/D.img"))
         Files.setWritable(bundle, false)

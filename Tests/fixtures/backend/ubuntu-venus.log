@@ -1,0 +1,7 @@
+I cmn  common_param: system_info: n_threads = 4 (n_threads_batch = 4) / 4 | Vulkan : CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+I llama_prepare_model_devices: using device Vulkan0 (Virtio-GPU Venus (Apple M4)) (0000:00:02.0) - 16384 MiB free
+I load_tensors: offloaded 25/25 layers to GPU
+I load_tensors:      Vulkan0 model buffer size =  1211.05 MiB
+I load_tensors:  Vulkan_Host model buffer size =   397.85 MiB
+I resolve_fused_ops: Flash Attention enabled
+I resolve_fused_ops: Flash Attention over K/V rows enabled

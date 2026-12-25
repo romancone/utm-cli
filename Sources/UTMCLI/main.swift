@@ -2,12 +2,53 @@ import Foundation
 import UTMCore
 import StockUTM
 
-// ssh asks this executable for the build password once; see Askpass.
-Askpass.answerIfAsked()
+let version = "0.2.0"
+
+// During a build ssh starts this executable once to be told the build password: started with the variable set,
+// it prints the file the variable names and exits. Nothing else is done in that role.
+if let file = ProcessInfo.processInfo.environment[Askpass.variable] {
+    guard let secret = FileManager.default.contents(atPath: file) else { exit(1) }
+    FileHandle.standardOutput.write(secret + Data("\n".utf8))
+    exit(0)
+}
 
 let usage = """
-utm-cli: a local macOS base for stock UTM on Apple Silicon, its copies and their verification
+utm-cli: Ubuntu and macOS virtual machines for stock UTM on Apple Silicon, from pinned bases and recipes
 
+Instances
+  utm-cli catalog list [--os ubuntu|macos]     the bases and applications of the recipe catalog
+  utm-cli create <name> --base <base | bundle.utm> [options]
+      --base <base>            a base of the catalog, e.g. ubuntu-26.04-arm64-r1 (downloaded and verified) or
+                               macos-27-arm64-r1 (the one built on this Mac); or the path of a local bundle,
+                               which needs no catalog
+      --app <app>/<revision>   an application of the catalog, e.g. llama.cpp/b13499-r1; without it, a bare guest
+      --app-dir <folder>       an application folder of your own: compose.yaml for Ubuntu, mise.toml for macOS
+      --set KEY=VALUE          override one of the application's settings; every other keeps its default
+      --env-file <file>        overrides read from a file of KEY=VALUE lines
+      --cpu-cores <n>, --memory-mib <n>   resources of this instance (default: the base's)
+      --key <key.pub>          use this SSH key instead of a new one
+      --package-update, --package-upgrade   Ubuntu first boot: refresh the package index, install upgrades (each off)
+      run again with the same inputs to finish an interrupted creation
+  utm-cli start <name> [--show] [--no-app]     boots, waits for SSH and hands the application to the guest;
+                                               --no-app leaves the application for a later start
+  utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, benchmark
+  utm-cli stop <name> [--force]                asks the guest to shut down; --force may cut its power if it does not
+  utm-cli restart <name> [--force]             stops, waits for the confirmed stop, starts
+  utm-cli remove <name>                        removes a stopped instance and its disk; never its base
+  utm-cli list
+  utm-cli configure <name> [--set KEY=VALUE]... [--unset KEY]...
+  utm-cli ssh <name> [command...]
+  utm-cli put <name> <file> <path in the guest>
+  utm-cli bench <name> --url <url in the guest> --request <file.json> [--warm 5] [--metrics <key>]
+                [--evidence <pattern>]... [--artifact <path in the guest>]... [--output <folder>]
+
+Bases
+  utm-cli base get <base>                      download, verify and unpack a published Ubuntu base
+  utm-cli base verify <base | bundle.utm> [--quick]
+  utm-cli build macos --base <base> --output <folder> [options]        pins read from the catalog. The checkout must
+                                                                       be at the builder commit the catalog pins; at
+                                                                       any other it stops and prints the commands
+                                                                       for the pinned builder
   utm-cli build macos --restore-url <url> --build <build> --sha256 <hex> --revision <rN> --output <folder> [options]
       --restore-url <url>    macOS restore image (UniversalMac_*_Restore.ipsw) published by Apple
       --build <build>        macOS build of that image, e.g. 26C62; checked against the installed guest
@@ -27,86 +68,76 @@ utm-cli: a local macOS base for stock UTM on Apple Silicon, its copies and their
       --no-publisher-check   do not require Apple's restore catalog to list the same image for virtual Macs
       --no-screen-sharing    skip the one step a person does at the build machine
       --check-source         download and verify the restore image, then stop
+      --check-inputs         check the arguments, the paths and, with --base, the builder commit, then stop;
+                             nothing is downloaded or installed
       --repository <folder>  the utm-cli checkout with the guest assets (default: found from this executable)
+  utm-cli verify macos --base <base.utm> [--report <folder>] [--keep-failed]
+  An Ubuntu base is rebuilt with builder/ubuntu/build of the checkout (docs/ubuntu-image-builder.md).
 
+macOS copies (the same instances, by their earlier commands)
   utm-cli copy create <base.utm> <name> [--key <key.pub>] [--skip-base-check]
-                                          its owner is an administrator of the guest, on a native desktop; run again to finish an
-                                          interrupted creation
-  utm-cli copy start <name> [--show]
-  utm-cli copy ssh <name> [command...]
+  utm-cli copy start|stop|remove|list|ssh ...  as start, stop, remove, list and ssh above
   utm-cli copy credential <name>          the copy's own password, for its console, Screen Sharing, sudo and System Settings
   utm-cli copy screen <name> [--off]      switch Screen Sharing on in the copy over SSH and open it through an SSH
                                           forward; --off closes the forward and switches it off again
-  utm-cli copy stop <name>
   utm-cli copy drop-seed <name>           detach the first-boot seed disk of a stopped copy
-  utm-cli copy remove <name>
-  utm-cli copy list
-
-  utm-cli verify macos --base <base.utm> [--report <folder>] [--keep-failed]
 
   utm-cli version
 
-Local data (cache, workspaces, copies): ~/utm-data, or the folder in UTM_DATA.
+Catalog: romancone/utm-recipes at the commit this version was tested with; --catalog <folder> reads a local
+checkout, --catalog-commit <sha> another published commit. A --json flag prints a command's result as JSON.
+Local data (cache, bases, workspaces, instances): ~/utm-data, or the folder in UTM_DATA.
 """
-
-func say(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
-
-/// Where this executable is, as the system reports it. The first argument is only what the caller typed: started
-/// through PATH it is a bare name, which names no file.
-func executablePath() -> String {
-    var size = UInt32(0)
-    _NSGetExecutablePath(nil, &size)
-    var buffer = [CChar](repeating: 0, count: Int(size))
-    guard _NSGetExecutablePath(&buffer, &size) == 0 else { return CommandLine.arguments[0] }
-    return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path
-}
-/// The checkout this executable was built in: the nearest folder above it that holds the guest assets.
-func findRepository(_ explicit: String?) throws -> URL {
-    if let explicit { return URL(fileURLWithPath: explicit).standardizedFileURL }
-    var url = URL(fileURLWithPath: executablePath())
-    while url.path != "/" {
-        url.deleteLastPathComponent()
-        if FileManager.default.fileExists(atPath: url.appendingPathComponent("builder/macos/guest/seal.sh").path) { return url }
-    }
-    throw UTMError("cannot find the utm-cli checkout with builder/macos/guest; pass --repository <folder>")
-}
-func requireUTM() throws {
-    guard UTMApplication.installed else { throw UTMError("UTM is not installed in /Applications (https://mac.getutm.app)") }
-    #if !arch(arm64)
-    throw UTMError("an Apple Silicon Mac is required")
-    #endif
-}
 
 func buildCommand(_ argv: [String]) throws {
     guard argv.first == "macos" else { throw UTMError("usage: utm-cli build macos ... (utm-cli --help lists the options)", code: 2) }
-    let a = try Arguments(Array(argv.dropFirst()), options: ["restore-url", "build", "sha256", "config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"],
-                          flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source"])
+    let a = try Arguments(Array(argv.dropFirst()), options: catalogOptions.union(["base", "restore-url", "build", "sha256", "config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"]),
+                          flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source", "check-inputs"])
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
-    let restore = try RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
-    let runner = SystemRunner(), data = DataRoot(), progress = StepLog()
+    // The inputs are explicit values either way: named on the command line, or read from the catalog's pins
+    // for one base and then handed to the same builder. The builder itself never reads a catalog.
+    let runner = SystemRunner(), data = DataRoot(), progress = StepLog(emit: say)
+    var pinned: CatalogSnapshot.PinnedBuild?
+    var repository: URL?
+    if let id = a.value("base") {
+        for k in ["restore-url", "build", "sha256", "config", "revision"] where a.value(k) != nil { throw UTMError("--base reads \(k) from the catalog; do not give --\(k) as well", code: 2) }
+        let build = try Session().catalog(a).pinnedBuild(id)
+        say("\(id): restore image \(build.source.build), builder pinned at \(build.source.builder_commit)")
+        // A base of the catalog is the product of one exact builder. This is checked first, before the source
+        // check and before anything is downloaded or installed.
+        repository = try findRepository(a.value("repository"))
+        try build.require(checkout: BuilderRevision.read(repository: repository!, runner: runner))
+        pinned = build
+    }
+    let restore = try pinned.map { try RestoreSource(url: $0.source.url, build: $0.source.build, sha256: $0.source.sha256) }
+        ?? RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
     let builder = BaseBuilder(runner: runner, vm: UTMApplication(runner: runner), data: data, progress: progress)
-    // The source check reads only the restore image named on the command line: it needs no checkout.
+    // The source check reads only the restore image: it needs no checkout of its own.
     if a.flag("check-source") {
         let image = try builder.verifiedRestoreImage(restore, publisherCheck: !a.flag("no-publisher-check"))
         say("restore image: \(image.check)")
         print("source ok  \(restore.sha256)  \(image.file.path)")
         return
     }
-    let repository = try findRepository(a.value("repository"))
-    let configFile = a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
+    let checkout = try repository ?? findRepository(a.value("repository"))
+    let configFile = pinned?.config ?? a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? checkout.appendingPathComponent("builder/macos/build.toml")
     func number(_ k: String, _ d: Int) throws -> Int {
         guard let v = a.value(k) else { return d }
         guard let n = Int(v), n > 0 else { throw UTMError("--\(k) must be a number", code: 2) }
         return n
     }
-    var request = BuildRequest(restore: restore, configFile: configFile, revision: try a.required("revision"),
-                               output: URL(fileURLWithPath: try a.required("output")), repository: repository, executable: executablePath())
+    var request = BuildRequest(restore: restore, configFile: configFile, revision: try pinned?.revision ?? a.required("revision"),
+                               output: URL(fileURLWithPath: try a.required("output")), repository: checkout, executable: executablePath())
     request.work = a.value("work").map { URL(fileURLWithPath: $0) }
     request.keepWork = a.flag("keep-work"); request.keepFailedMachine = a.flag("keep-failed")
     request.diskGiB = try number("disk-gib", 64); request.memoryMiB = try number("memory-mib", 6144); request.cpuCores = try number("cpu-cores", 4)
     request.publisherCheck = !a.flag("no-publisher-check"); request.screenSharing = !a.flag("no-screen-sharing")
     request.sourceCommit = a.value("source-commit")
     _ = try builder.validate(request)      // arguments and paths, before UTM is even looked for
+    if a.flag("check-inputs") {
+        print("inputs ok  \(request.name)  restore \(restore.build)  config \(configFile.path)  builder \(BuilderRevision.read(repository: checkout, runner: runner).commit ?? "no commit")")
+        return
+    }
     try requireUTM()
     let result = try builder.build(request)
     print("bundle    \(result.bundle.path)  (tree sha256 \(result.treeDigest))")
@@ -116,9 +147,9 @@ func buildCommand(_ argv: [String]) throws {
 func copyCommand(_ argv: [String]) throws {
     guard let verb = argv.first else { throw UTMError("usage: utm-cli copy create|start|ssh|credential|screen|stop|drop-seed|remove|list", code: 2) }
     let rest = Array(argv.dropFirst())
-    let runner = SystemRunner()
-    let copies = CopyManager(runner: runner, vm: UTMApplication(runner: runner), data: DataRoot())
-    copies.log = say
+    // The lifecycle verbs are the top-level commands; `copy` keeps their earlier spelling.
+    if ["start", "stop", "remove", "list", "ssh"].contains(verb) { return try instanceCommand(verb, rest) }
+    let session = Session(), runner = session.runner, copies = session.copies
     func one(_ a: Arguments) throws -> String {
         guard a.positional.count == 1 else { throw UTMError("usage: utm-cli copy \(verb) <name>", code: 2) }
         return a.positional[0]
@@ -132,19 +163,6 @@ func copyCommand(_ argv: [String]) throws {
         o.skipBaseCheck = a.flag("skip-base-check"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
         let r = try copies.create(base: URL(fileURLWithPath: a.positional[0]), name: a.positional[1], options: o)
         say("created \(r.name) (\(r.id)), with its own UTM identifier, hardware address and Apple machine identifier; state in \(copies.directory(r.name).path)")
-    case "start":
-        let a = try Arguments(rest, options: [], flags: ["show"])
-        let name = try one(a)
-        let s = try copies.start(name, show: a.flag("show"))
-        say("\(name) ready for SSH at \(s.address) after \(s.seconds) s; host key \(s.hostKey)")
-    case "ssh":
-        guard let name = rest.first else { throw UTMError("usage: utm-cli copy ssh <name> [command...]", code: 2) }
-        let session = try copies.ssh(try copies.load(name))
-        // The terminal goes to ssh itself: this process is replaced by it.
-        let args = ["/usr/bin/ssh"] + session.options + [session.destination] + rest.dropFirst()
-        let c = args.map { strdup($0) } + [nil]
-        execv("/usr/bin/ssh", c)
-        throw UTMError("cannot run ssh: \(String(cString: strerror(errno)))")
     case "credential": print(try copies.credential(try one(try Arguments(rest, options: [], flags: []))))
     case "screen":
         let a = try Arguments(rest, options: [], flags: ["off"])
@@ -170,19 +188,9 @@ func copyCommand(_ argv: [String]) throws {
         let viewer = runner.run("/usr/bin/open", [address])
         guard viewer.ok else { throw UTMError("the viewer could not be started (\(viewer.err)); the forward stays open: open \(address) yourself") }
         say("\(name): viewer started for \(address)")
-    case "stop":
-        let name = try one(try Arguments(rest, options: [], flags: []))
-        say("\(name): \(try copies.stop(name).description)")
     case "drop-seed":
         let name = try one(try Arguments(rest, options: [], flags: []))
         try copies.dropSeed(name); say("\(name): the seed disk is detached; its other drives are as they were")
-    case "remove":
-        let name = try one(try Arguments(rest, options: [], flags: []))
-        try copies.remove(name); say("\(name) removed")
-    case "list":
-        for r in copies.all() { print("\(r.name)\t\(r.state == .ready ? "ready" : "creation interrupted")\tscreen-sharing=\(r.screenSharing ? "on" : "off")\t\(r.id)\t\(r.address ?? "-")") }
-        _ = try copies.entries()       // a folder that cannot be listed is an error, not an empty list
-        for name in copies.unreadable() { say("\(copies.directory(name).path): its identity record cannot be read; no copy is created or started until it is repaired or removed") }
     default: throw UTMError("unknown copy command: \(verb)", code: 2)
     }
 }
@@ -195,7 +203,7 @@ func verifyCommand(_ argv: [String]) throws {
     let runner = SystemRunner(), data = DataRoot()
     let report = a.value("report").map { URL(fileURLWithPath: $0) } ?? data.work.appendingPathComponent("verify-\(base.deletingPathExtension().lastPathComponent)-\(Stamp.compact())")
     try Files.makeDirectory(report, mode: 0o755)
-    let progress = StepLog(file: report.appendingPathComponent("verify.log"))
+    let progress = StepLog(file: report.appendingPathComponent("verify.log"), emit: say)
     let vm = UTMApplication(runner: runner)
     let verifier = Verifier(runner: runner, vm: vm, copies: CopyManager(runner: runner, vm: vm, data: data), progress: progress)
     verifier.keepFailed = a.flag("keep-failed")
@@ -204,11 +212,17 @@ func verifyCommand(_ argv: [String]) throws {
 
 let argv = Array(CommandLine.arguments.dropFirst())
 do {
+    let rest = Array(argv.dropFirst())
     switch argv.first {
-    case "build": try buildCommand(Array(argv.dropFirst()))
-    case "copy": try copyCommand(Array(argv.dropFirst()))
-    case "verify": try verifyCommand(Array(argv.dropFirst()))
-    case "version", "--version": print("utm-cli 0.1.0")
+    case "catalog": try catalogCommand(rest)
+    case "base": try baseCommand(rest)
+    case "create": try createCommand(rest)
+    case "start", "stop", "restart", "remove", "status", "list", "ssh", "put", "configure": try instanceCommand(argv[0], rest)
+    case "bench": try benchCommand(rest)
+    case "build": try buildCommand(rest)
+    case "copy": try copyCommand(rest)
+    case "verify": try verifyCommand(rest)
+    case "version", "--version": print("utm-cli \(version)")
     case "-h", "--help", "help": print(usage)
     default: say(usage); exit(2)
     }

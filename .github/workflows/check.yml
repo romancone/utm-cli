@@ -1,0 +1,43 @@
+# Portable checks only: the formats the library reads and writes are plain files, and this job reads them
+# without Swift. Builds, virtual machines and hardware checks run on a Mac, never here.
+name: check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Contract examples are JSON with the documented keys
+        run: |
+          set -euo pipefail
+          cd Tests/fixtures/contracts
+          for f in *.json; do jq -e . "$f" > /dev/null; done
+          jq -e '(keys == ["arch","builder","built_utc","os","recipe","release","revision","sha256"]) and (.recipe | keys == ["cloud_init_sha256","commit","source_sha256"]) and (.builder | keys == ["commit"])' release-manifest.json
+          jq -e '[.results[].check] == ["boot","connectivity","ssh","storage","service","acceleration","benchmark"] and ([.results[].outcome] | all(. == "passed" or . == "failed" or . == "untested"))' diagnostics.json
+          jq -e 'length == 11 and index("identityConflict") != null and index("notPermitted") != null' failure-kinds.json
+          jq -e '.guest == "ubuntu" and (.resources | keys == ["cpuCores","memoryMiB"]) and (.application.files | length <= 3) and (.settings | type == "object")' launch-plan.json
+          jq -e '.hardware.uuid != "" and (.hardware.mac | length >= 1) and (.sshPort | type == "number")' identity-binding.json
+          jq -e '.origin == "downloaded-archive" and (.notCompared | type == "array") and (.pin.os == "ubuntu")' verified-base.json
+          jq -e '.power != "" and .identity != "" and .recorded != ""' observation.json
+      - name: The fixture catalog is laid out like the recipe catalog
+        run: |
+          set -euo pipefail
+          cd Tests/fixtures/catalog
+          grep -Eq '^[0-9.]+-arm64-r[0-9]+=[0-9]+ https://[^ ]+ sha256:[0-9a-f]{64}$' base-image/ubuntu/sources
+          python3 - <<'PY'
+          import pathlib, tomllib
+          sources = tomllib.loads(pathlib.Path("base-image/macos/sources").read_text())
+          for name, pin in sources.items():
+              assert set(pin) == {"build", "version", "url", "sha256", "builder", "builder_commit"}, name
+          build = tomllib.loads(pathlib.Path("base-image/macos/27/r1/build.toml").read_text())
+          assert set(build) == {"tools", "metal_shim"} and set(build["tools"]) == {"mise", "uv"}
+          for app in pathlib.Path("apps").glob("*/*/*"):
+              files = [p for p in app.rglob("*") if p.is_file()]
+              assert len(files) <= 3 and all(p.parent == app for p in files), app
+              assert (app / ("compose.yaml" if app.parts[1] == "ubuntu" else "mise.toml")).is_file(), app
+          PY

@@ -1,0 +1,16 @@
+[tools.mise]
+version = "1.0"
+url = "https://example.invalid/mise-1.0.tar.gz"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+archive_binary = "mise/bin/mise"
+
+[tools.uv]
+version = "1.0"
+url = "https://example.invalid/uv-1.0.tar.gz"
+sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+archive_binary = "uv/uv"
+
+[metal_shim]
+repository = "https://example.invalid/shim"
+commit = "cccccccccccccccccccccccccccccccccccccccc"
+path = "libs/shim"

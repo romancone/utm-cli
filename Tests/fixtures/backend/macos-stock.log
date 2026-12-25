@@ -1,0 +1,8 @@
+llama.cpp: stock Metal, no capability shim (METAL_SHIM=off)
+I cmn  common_param: system_info: n_threads = 4 (n_threads_batch = 4) / 4 | MTL : EMBED_LIBRARY = 1 | CPU : NEON = 1 | ARM_FMA = 1 | DOTPROD = 1 | LLAMAFILE = 1 | ACCELERATE = 1 | REPACK = 1 | 
+I llama_prepare_model_devices: using device MTL0 (Apple Paravirtual device) (unknown id) - 4096 MiB free
+I load_tensors: offloaded 25/25 layers to GPU
+I load_tensors:   CPU_Mapped model buffer size =   397.85 MiB
+I load_tensors:   CPU_REPACK model buffer size =  1208.95 MiB
+W resolve_fused_ops: layer 3 is assigned to device MTL0 but Flash Attention is assigned to device CPU (usually due to missing support)
+W resolve_fused_ops: Flash Attention not supported, set to disabled

@@ -1,0 +1,65 @@
+{
+  "guest" : "ubuntu",
+  "name" : "demo",
+  "results" : [
+    {
+      "check" : "boot",
+      "detail" : "the machine is started",
+      "outcome" : "passed",
+      "values" : {
+        "power" : "started"
+      }
+    },
+    {
+      "check" : "connectivity",
+      "detail" : "the guest's SSH port answers",
+      "outcome" : "passed",
+      "values" : {
+        "address" : "127.0.0.1",
+        "port" : "2200"
+      }
+    },
+    {
+      "check" : "ssh",
+      "detail" : "the guest accepts the instance's key",
+      "outcome" : "passed",
+      "values" : {
+
+      }
+    },
+    {
+      "check" : "storage",
+      "detail" : "the disk is writable",
+      "outcome" : "passed",
+      "values" : {
+        "free_kib" : "20465820",
+        "size_kib" : "23284224"
+      }
+    },
+    {
+      "check" : "service",
+      "detail" : "echo/1.0-r1 is not running: no container",
+      "outcome" : "failed",
+      "values" : {
+
+      }
+    },
+    {
+      "check" : "acceleration",
+      "detail" : "Vulkan reaches the Mac's GPU: Virtio-GPU Venus (Apple M4)",
+      "outcome" : "passed",
+      "values" : {
+        "offers" : "vulkan-venus"
+      }
+    },
+    {
+      "check" : "benchmark",
+      "detail" : "no benchmark was run on this instance",
+      "outcome" : "untested",
+      "values" : {
+
+      }
+    }
+  ],
+  "taken" : "2026-12-25T12:00:00Z"
+}

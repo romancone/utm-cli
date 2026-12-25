@@ -1,0 +1,10 @@
+# A fixture application: one service that answers on the guest's loopback address.
+name: echo
+services:
+  echo:
+    image: registry.example.invalid/echo@sha256:4444444444444444444444444444444444444444444444444444444444444444
+    environment:
+      ECHO_TEXT: ${ECHO_TEXT:-hello}
+      ECHO_EXTRA: ${ECHO_EXTRA:?set ECHO_EXTRA}
+    ports:
+      - 127.0.0.1:${ECHO_PORT:-8080}:8080

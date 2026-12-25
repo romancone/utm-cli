@@ -1,0 +1,3 @@
+#cloud-config
+# build-time document of the fixture base
+packages: []

@@ -30,10 +30,11 @@ public enum ShellQuote {
 /// Key-only SSH to one guest. The host key of the guest is kept in a file of its own.
 public struct GuestSSH {
     public let user: String, host: String, key: URL, knownHosts: URL
+    public let port: Int
     public var acceptNewHostKey = true
     public let runner: CommandRunner
-    public init(user: String, host: String, key: URL, knownHosts: URL, runner: CommandRunner) {
-        self.user = user; self.host = host; self.key = key; self.knownHosts = knownHosts; self.runner = runner
+    public init(user: String, host: String, port: Int = 22, key: URL, knownHosts: URL, runner: CommandRunner) {
+        self.user = user; self.host = host; self.port = port; self.key = key; self.knownHosts = knownHosts; self.runner = runner
     }
     /// One host-key file as OpenSSH's configuration parser reads it. The value of UserKnownHostsFile is a list
     /// split at spaces and expanded at "%", so the path goes in double quotes with its own quotes, backslashes and
@@ -42,11 +43,14 @@ public struct GuestSSH {
         let escaped = file.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "%", with: "%%")
         return "UserKnownHostsFile=\"\(escaped)\""
     }
-    public var options: [String] {
+    /// Options that ssh and scp both take. The port is not among them: the two spell it differently.
+    var shared: [String] {
         ["-i", key.path, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
          "-o", GuestSSH.knownHostsOption(knownHosts), "-o", "StrictHostKeyChecking=\(acceptNewHostKey ? "accept-new" : "yes")",
          "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=6"]
     }
+    /// The options of ssh for this guest.
+    public var options: [String] { shared + (port == 22 ? [] : ["-p", String(port)]) }
     public var destination: String { "\(user)@\(host)" }
     /// Runs one command line in the guest's shell.
     public func run(_ command: String, input: Data? = nil, timeout: TimeInterval? = 120) -> RemoteOutcome {
@@ -66,7 +70,7 @@ public struct GuestSSH {
         run("sudo -S -p '' " + ShellQuote.join(arguments), input: Data((password + "\n" + moreInput).utf8), timeout: timeout)
     }
     public func copy(_ local: URL, to remote: String, recursive: Bool = false) throws {
-        let args = ["-q"] + (recursive ? ["-r"] : []) + options + [local.path, "\(destination):\(remote)"]
+        let args = ["-q"] + (recursive ? ["-r"] : []) + shared + (port == 22 ? [] : ["-P", String(port)]) + [local.path, "\(destination):\(remote)"]
         try runner.require("copying \(local.lastPathComponent) to the guest", "/usr/bin/scp", args, timeout: 600)
     }
     public func reachable() -> Bool { run("true", timeout: 15).succeeded }
