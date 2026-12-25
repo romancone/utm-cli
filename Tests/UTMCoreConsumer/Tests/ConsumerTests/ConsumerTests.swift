@@ -219,7 +219,8 @@ import UTMCore
         _ = try host.manager.start("demo", waitSeconds: 5)
         let around = try host.manager.restart("demo", waitSeconds: 5)
         #expect(around.stop.graceful && !around.start.alreadyRunning && !around.start.firstBoot && host.adapter.count("start") == 3)
-        #expect(try host.manager.load("demo").instanceID == record.instanceID && try host.manager.observe("demo").identity == "matches")
+        #expect(try host.manager.load("demo").instanceID == record.instanceID)
+        #expect(try host.manager.observe("demo").identity == "matches")
     }
     @Test func aForcedShutdownNeedsExplicitPermission() throws {
         let host = try Host()
@@ -272,7 +273,8 @@ import UTMCore
         #expect(host.adapter.machines[one.id] == nil && host.adapter.machines[two.id] != nil)
         #expect(host.registry.kept["one"] == nil && host.registry.kept["two"] != nil)
         #expect(!FileManager.default.fileExists(atPath: host.manager.directory("one").path) && FileManager.default.fileExists(atPath: host.manager.directory("two").path))
-        #expect(try Digest.tree(host.base.bundleURL).digest == before && try Data(contentsOf: external) == Data("external data".utf8))
+        #expect(try Digest.tree(host.base.bundleURL).digest == before)
+        #expect(try Data(contentsOf: external) == Data("external data".utf8))
     }
     @Test func discoveryAndReconciliationReportAndChangeNothing() throws {
         let host = try Host()

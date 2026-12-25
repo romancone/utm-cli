@@ -118,8 +118,8 @@ enum Scratch {
         try Data((0..<8192).map { _ in UInt8.random(in: 0...255) }).write(to: bundle.appendingPathComponent("Data/disk.qcow2"))
         try Data(count: 1024).write(to: bundle.appendingPathComponent("Data/efi_vars.fd"))
         let zip = folder.appendingPathComponent("\(tag)-utm.zip")
-        let entries = ["\(tag).utm/", "\(tag).utm/Data/", "\(tag).utm/Data/disk.qcow2", "\(tag).utm/Data/efi_vars.fd", "\(tag).utm/config.plist"].joined(separator: "\n")
-        let made = SystemRunner().run("/usr/bin/zip", ["-X", "-0", "-q", "-@", zip.path], input: Data(entries.utf8), timeout: 60, environment: nil, directory: folder.path)
+        // -r writes the explicit directory entries a base archive has; nothing is fed through a pipe.
+        let made = SystemRunner().run("/usr/bin/zip", ["-X", "-0", "-q", "-r", zip.path, "\(tag).utm"], input: nil, timeout: 60, environment: nil, directory: folder.path)
         guard made.ok else { throw UTMError("zip: \(made.err)") }
         try FileManager.default.removeItem(at: bundle)
         let manifest = folder.appendingPathComponent("\(tag).manifest.json")

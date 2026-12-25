@@ -84,7 +84,10 @@ public struct BundleConfig {
         var sys = dict("System"); sys["CPUCount"] = cpuCores; sys["MemorySize"] = memoryMiB; plist["System"] = sys
     }
     /// One entry for every forwarded TCP port of the first adapter: the address and port on the Mac, the port in the guest.
-    public struct Forward: Equatable { public let hostAddress: String, hostPort: Int, guestPort: Int }
+    public struct Forward: Equatable {
+        public let hostAddress: String, hostPort: Int, guestPort: Int
+        public init(hostAddress: String, hostPort: Int, guestPort: Int) { self.hostAddress = hostAddress; self.hostPort = hostPort; self.guestPort = guestPort }
+    }
     public var forwards: [Forward] {
         let first = (plist["Network"] as? [[String: Any]] ?? []).first ?? [:]
         return (first["PortForward"] as? [[String: Any]] ?? []).map {
