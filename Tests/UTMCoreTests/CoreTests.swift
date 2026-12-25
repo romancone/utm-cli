@@ -894,6 +894,13 @@ import Testing
         #expect(!(try m.load("demo").seedAttached))
         #expect(throws: UTMError.self) { try m.dropSeed("demo") }                 // detached already
         #expect(vm.removedDrives == [seed])
+        // A record that is behind (the drive went, the record was not written) is brought up to date, and nothing is detached.
+        var behind = try m.load("demo"); behind.seedAttached = true
+        try Files.writeJSON(behind, to: m.directory("demo").appendingPathComponent("copy.json"))
+        try m.dropSeed("demo")
+        #expect(vm.removedDrives == [seed])
+        #expect(!(try m.load("demo").seedAttached))
+        #expect(try BundleConfig(bundle: bundle).drives.map(\.identifier) == ["D", "EXTRA-1", "EXTRA-2"])
     }
     @Test func aSeedThatCannotBeToldApartIsNotDetached() throws {
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)

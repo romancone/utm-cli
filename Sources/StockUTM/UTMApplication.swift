@@ -81,7 +81,8 @@ public struct UTMApplication: VMController {
                             "end repeat",
                             "if found is not 1 then error \"the machine has \" & found & \" drives with that identifier\"",
                             "set drives of cfg to kept", "update configuration of vm with cfg",
-                            "set o to \"\"", "repeat with d in (drives of (configuration of vm))", "set o to o & (id of d) & linefeed", "end repeat", "return o"], [id, drive])
+                            // The configuration is read into a variable first: UTM does not answer for "drives of configuration of".
+                            "set now to configuration of vm", "set o to \"\"", "repeat with d in (drives of now)", "set o to o & (id of d) & linefeed", "end repeat", "return o"], [id, drive])
         return out.split(separator: "\n").map(String.init)
     }
     public func registeredBundle(_ id: String) throws -> URL {

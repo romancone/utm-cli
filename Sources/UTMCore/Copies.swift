@@ -423,6 +423,8 @@ public final class CopyManager {
         guard let seed = r.seedDrive else { throw UTMError("the record of \(name) does not name its seed disk, so it cannot be told from other drives; nothing is detached") }
         let drives = try BundleConfig(bundle: try vm.registeredBundle(r.id)).drives
         let matches = drives.indices.filter { drives[$0].identifier.caseInsensitiveCompare(seed) == .orderedSame }
+        // The machine has no drive with the seed's identifier: it was detached before, and only the record is behind.
+        if matches.isEmpty { log("the seed disk of \(name) is no longer attached in UTM; its record now says so"); r.seedAttached = false; try save(r); return }
         guard matches.count == 1, let at = matches.first, at > 0, drives[at].readOnly, drives[at].image.hasSuffix(".iso") else {
             throw UTMError("the seed disk of \(name) cannot be told apart for certain among its \(drives.count) drives; nothing is detached")
         }
