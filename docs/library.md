@@ -73,9 +73,23 @@ try instances.remove("lab")
 | `restart` | `stop`, the confirmed stop, then `start`. |
 | `shutdownAndRelease` | `stop`, the confirmed stop, then the adapter's `release`. The instance and its identity stay. |
 | `observe`, `discover`, `reconcile` | Read only. A machine the adapter holds that no instance owns is reported and left alone. Nothing is repaired or deleted. |
-| `remove` | Only a stopped instance, and only if the machine under its identifier still has its name and its identity. Deletes the machine, the instance's folder and its registry entry; never the base or anything outside the instance. |
+| `remove` | Only a stopped instance, and only once the machine under its identifier was read and seen to have its name and its identity. A configuration that cannot be read or holds another identity fails with `identityConflict`: the adapter gets no delete request, and the record and the registry entry stay for another try. Deletes the machine, the registry entry and the instance's folder, in that order; never the base or anything outside the instance. |
 | `diagnose` | Seven checks, each on its own: `boot`, `connectivity`, `ssh`, `storage`, `service`, `acceleration`, `benchmark`. A check that could not be made is `untested`, not `failed`. Which checks make an instance ready is the caller's decision. |
-| `benchmark` | One declared request, once cold and several times warm, with the workload's identity and the Mac's GPU load. A failed request is a failure in the report; the workload is never changed. |
+| `benchmark` | One declared request, once cold and several times warm, with the workload's identity and the Mac's GPU load. A failed request is a failure in the report; the workload is never changed. The report's `backend` is what the workload was seen to run on, see below. |
+
+**One operation at a time.** `create`, `start`, `stop`, `restart`, `shutdownAndRelease`, `configure`, `remove`, `benchmark` and the macOS desktop operations each hold a lock on the instance's name from their first step to their last; `restart` holds it from the request to shut down until the guest accepts its key again. A second operation on the same name, from this process or another, fails at once with `state` and changes nothing. Each operation reads the instance's record after it holds the lock, so none works from what an earlier one left behind. The read-only calls (`observe`, `discover`, `reconcile`, `diagnose`) take no lock.
+
+**Offered and observed backend.** A guest offers a GPU path: Vulkan through Venus in Ubuntu, Metal with the capability shim in macOS. That is `LaunchPlan.computeBackend` and the `acceleration` check, and it says nothing about a workload. A benchmark reports separately what the measured workload ran on, as `backend.observed` with the observations it rests on in `backend.basis`:
+
+| `observed` | Seen |
+| --- | --- |
+| `cpu` | The server's log places no layer on a GPU device |
+| `vulkan-venus` | Layers placed on the Venus device, and the Mac's GPU busy during the warm requests |
+| `metal-shim` | Layers placed on a Metal device, the serving process started with the shim, and the Mac's GPU busy |
+| `metal` | Layers placed on a Metal device by a process without the shim: stock Metal |
+| `unverified` | Anything less: the measured address is served by another process than the instance's application, the log says nothing about placement, the shim or the GPU load could not be read, or the GPU was idle |
+
+The log is read for what a llama.cpp server says when it loads a model (`offloaded N/M layers`, `using device …`); a service that says nothing of the kind is reported as `unverified`, never guessed.
 
 ## Failures
 
@@ -117,6 +131,7 @@ These are plain files. [Tests/fixtures](../Tests/fixtures) holds an example of e
 | Observation | `contracts/observation.json` | One instance as the record and the adapter show it. |
 | Diagnostics | `contracts/diagnostics.json` | The seven checks with `passed`, `failed` or `untested`. |
 | Failure kinds | `contracts/failure-kinds.json` | The values of `kind`. |
+| Server logs | `backend/*.log` | Excerpts of real server logs for the four ways a workload ran, which the backend tests read. |
 
 ## What a stand-in adapter proves
 

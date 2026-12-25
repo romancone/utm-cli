@@ -49,7 +49,7 @@
       "detail" : "Vulkan reaches the Mac's GPU: Virtio-GPU Venus (Apple M4)",
       "outcome" : "passed",
       "values" : {
-        "backend" : "vulkan-venus"
+        "offers" : "vulkan-venus"
       }
     },
     {

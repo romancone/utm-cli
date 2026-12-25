@@ -66,19 +66,26 @@ Ubuntu's first boot installs no updates. `--package-update` refreshes the packag
 
 ## 4. A macOS VM
 
-A macOS base is not offered as a download. Build it once on your Mac, about 40 minutes with one step at the VM's window. The catalog pins the base to one exact builder commit, so build it with that commit as [the recipes' guide](https://github.com/romancone/utm-recipes/blob/main/docs/build-macos.md) shows, and write it below your data folder, where `create` looks for it:
+A macOS base is not offered as a download. Build it once on your Mac, about 40 minutes with one step at the VM's window ([details](macos-image-builder.md)).
 
-```text
-${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/<any folder>/macos-27-arm64-r1.utm
-```
-
-When a checkout of utm-cli is at the commit the catalog pins, one command reads the pins and builds. Run it with the program inside that checkout, which is where the builder finds its guest files:
+The catalog pins `macos-27-arm64-r1` to one exact builder commit, `52786ea`. That builder takes its inputs as explicit values, so r1 is built with these commands. The values are the catalog's pins, and `utm-cli catalog list` has put the catalog, with the builder's configuration file, into your data folder:
 
 ```bash
-.build/release/utm-cli build macos --base macos-27-arm64-r1 --output "${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/r1"
+utm-cli catalog list --os macos
+git clone https://github.com/romancone/utm-cli utm-cli-52786ea && cd utm-cli-52786ea
+git checkout 52786ea08f57c7ccd033ceca11d1064a44101781 && swift build -c release
+.build/release/utm-cli build macos \
+  --restore-url https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw \
+  --build 26C62 --sha256 4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87 \
+  --config "${UTM_DATA:-$HOME/utm-data}/cache/catalog/76d5e9ec121260059a44671c142d76eeff386337/base-image/macos/27/r1/build.toml" \
+  --revision r1 --output "${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/r1"
 ```
 
-At any other commit it stops and says which commit the catalog wants. If Apple no longer lists the pinned restore image, add `--no-publisher-check`. Then:
+If Apple no longer lists the pinned restore image, add `--no-publisher-check`. The base must lie below `images/macos-27-arm64/` of your data folder, where `create` looks for it.
+
+`utm-cli build macos --base macos-27-arm64-r1 --output <folder>` reads the same pins from the catalog. It builds only from a checkout at the pinned commit; from any other, this one included, it starts nothing and prints the commands above with the catalog's values. Add `--check-inputs` to check the arguments and the builder commit without downloading or installing anything.
+
+Then:
 
 ```bash
 utm-cli create mac --base macos-27-arm64-r1
@@ -103,7 +110,8 @@ utm-cli remove lab
 - **`stop`** asks the guest to shut down and reports success only once UTM shows it stopped. If the guest does not shut down, `stop` fails and the VM keeps running; `stop --force` may then cut its power.
 - **`restart`** stops, waits for the confirmed stop and starts. A VM keeps its identity, its disk and its data across restarts, and its first boot never runs again.
 - **`stop`** on a stopped VM succeeds and changes nothing. **`start`** on a running VM starts nothing; if the VM has an application, it is handed to the guest when that has not happened yet, and in Ubuntu Docker Compose is asked to bring it up again, which can fail like any application start.
-- **`remove`** deletes a stopped VM and its disk. The base, your models on the Mac and other VMs stay.
+- **`remove`** deletes a stopped VM and its disk, after checking that the machine in UTM is still the one it created. The base, your models on the Mac and other VMs stay.
+- **One command at a time for a VM.** While `start`, `stop`, `restart`, `configure`, `bench` or `remove` runs on a VM, a second command on the same VM is refused at once and changes nothing.
 - **`create`** again with the same name and the same options finishes a creation that was interrupted, or finds the finished VM. Other options under the same name are refused.
 
 Add `--json` to `create`, `start`, `stop`, `status`, `list` or `bench` to get the result as JSON.
@@ -184,6 +192,8 @@ utm-cli bench llama --url http://127.0.0.1:8080/completion --request request.jso
   --evidence 'offloaded [0-9]+/[0-9]+ layers' --evidence 'model buffer size' \
   --artifact /srv/models/model.gguf --output ~/utm-data/work/bench-llama
 ```
+
+The result names two different things: what the guest offers (Vulkan through Venus, or Metal with the shim) and what this workload was seen to run on. The second comes from the application's log, the process that answered and the GPU's load, and is `unverified` when they do not settle it, for example when another server than the VM's application answers on that address.
 
 `--metrics timings` reads llama.cpp's own timing object; another service names another key, or none. `--evidence` keeps the lines of the application's log that match a pattern, and a pattern with no match is reported as a failure. A request that fails is reported as failed; nothing is retried with other settings.
 

@@ -22,7 +22,7 @@ public struct BenchmarkReport: Codable, Equatable {
         public let environmentSHA256: String?
         public let settings: [String: String]
         public let resources: Resources?
-        public let computeBackend: String
+        public let offeredBackend: String           // the GPU path the guest offers; what the workload used is `backend`
         public let url: String
         public let requestSHA256: String
         public let artifacts: [String: String]      // guest path: SHA-256, or the reason it could not be read
@@ -49,6 +49,7 @@ public struct BenchmarkReport: Codable, Equatable {
     public let warmMedianSeconds: Double?
     public let warmMedians: [String: Double]
     public let acceleration: ReadinessCheck            // what the guest offers
+    public let backend: ObservedBackend             // what this workload was seen to run on, or that it is not verified
     public let gpu: GPU?                            // what the Mac's GPU did during the warm runs
     public let evidence: [String: [String]]         // pattern: the log lines that matched
     public let memory: [String: String]             // the guest's memory after the runs
@@ -112,6 +113,10 @@ public extension CopyManager {
     /// workload: nothing is retried with other settings.
     @discardableResult
     func benchmark(_ name: String, request: BenchmarkRequest, responses: URL? = nil) throws -> BenchmarkReport {
+        // The instance is not started, stopped, reconfigured or removed while it is measured.
+        try exclusively(name) { try benchmarkLocked(name, request: request, responses: responses) }
+    }
+    internal func benchmarkLocked(_ name: String, request: BenchmarkRequest, responses: URL?) throws -> BenchmarkReport {
         var r = try ready(name)
         guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { throw UTMError(.state, "\(name) is not running; start it first") }
         let session = found.session
@@ -142,7 +147,7 @@ public extension CopyManager {
             base: plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest,
             application: plan?.application?.id, applicationFiles: plan?.application?.files ?? [],
             environmentSHA256: (try? plan?.environment()).flatMap { $0 }.map { Digest.sha256(Data($0.text.utf8)) }, settings: plan?.settings ?? [:],
-            resources: plan?.resources, computeBackend: r.kind.computeBackend, url: request.url, requestSHA256: Digest.sha256(request.body), artifacts: artifacts, guestSystem: system)
+            resources: plan?.resources, offeredBackend: r.kind.computeBackend, url: request.url, requestSHA256: Digest.sha256(request.body), artifacts: artifacts, guestSystem: system)
 
         // One request: the guest's own HTTP client sends the body it reads from this connection and reports the
         // status and the time on a last line of its own.
@@ -175,19 +180,23 @@ public extension CopyManager {
         var medians: [String: Double] = [:]
         for key in Set(warm.flatMap { $0.metrics.keys }) { medians[key] = Statistics.median(warm.compactMap { $0.metrics[key] }) }
 
-        // The application's own log, for the lines the caller asked for.
+        // Which process answered: the instance's application, or something else on that port.
+        let serving = servingProcess(r, session: session, port: URLComponents(string: request.url)?.port ?? 80)
+        // The application's own log, for the lines the caller asked for and for what the workload ran on.
         var evidence: [String: [String]] = [:]
-        if !request.evidence.isEmpty {
+        var applicationLog: [String] = []
+        if !request.evidence.isEmpty || serving.application == true {
             let log = session.run(r.kind == .ubuntu ? "cd .local/share/utm-cli/application 2>/dev/null && docker compose logs --no-color 2>&1" : "cat Library/Logs/utm-base-app.log", timeout: 120)
             if case .exited(0, let text, _) = log {
                 // Only what the application wrote is evidence: never the words of a command that failed.
                 let lines = text.split(separator: "\n").map(String.init)
+                applicationLog = lines
                 keep(Data(lines.joined(separator: "\n").utf8), "application.log")
                 for (pattern, re) in patterns {
                     evidence[pattern] = Array(lines.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }.suffix(20))
                     if evidence[pattern]?.isEmpty == true { failures.append("no line of the application log matches \(pattern)") }
                 }
-            } else { failures.append("the application log could not be read (\(log.output)); no evidence was taken from it") }
+            } else if !request.evidence.isEmpty { failures.append("the application log could not be read (\(log.output)); no evidence was taken from it") }
         }
         var memory: [String: String] = [:]
         let facts = r.kind == .ubuntu ? "grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo | tr -s ' '" : "sysctl -n hw.memsize vm.swapusage; vm_stat | sed -n '2,6p' | tr -s ' '"
@@ -196,6 +205,8 @@ public extension CopyManager {
 
         let report = BenchmarkReport(name: name, guest: r.kind, taken: Stamp.iso(), workload: workload, runs: runs,
                                      warmMedianSeconds: Statistics.median(warm.map(\.seconds)), warmMedians: medians, acceleration: accelerationCheck(r, session: session),
+                                     backend: ObservedBackend.classify(BackendEvidence(guest: r.kind, servedByApplication: serving.application, shimLoaded: serving.shim,
+                                                                                         log: applicationLog, gpuMean: gpu?.mean)),
                                      gpu: gpu, evidence: evidence, memory: memory, failures: failures)
         try Files.writeJSON(report, to: benchmarkFile(name), mode: 0o644)
         if let responses { try Files.writeJSON(report, to: responses.appendingPathComponent("report.json"), mode: 0o644) }

@@ -292,6 +292,47 @@ import UTMCore
         try host.manager.remove("demo")
         #expect(host.registry.kept.isEmpty && !FileManager.default.fileExists(atPath: host.manager.directory("demo").path))
     }
+    @Test func aMachineWhoseIdentityCannotBeReadIsNotDeleted() throws {
+        let host = try Host()
+        let record = try host.create("demo")
+        let config = try host.adapter.registeredBundle(record.id).appendingPathComponent("config.plist"), good = try Data(contentsOf: config)
+        try Data("unreadable".utf8).write(to: config)
+        #expect(kind { try host.manager.remove("demo") } == .identityConflict)
+        // The adapter received no delete request; the record and the binding are kept for another try.
+        #expect(host.adapter.count("delete") == 0 && host.adapter.machines[record.id] != nil && host.registry.kept["demo"] != nil)
+        #expect(try host.manager.load("demo").id == record.id)
+        try good.write(to: config)
+        try host.manager.remove("demo")
+        #expect(host.adapter.calls.filter { $0.hasPrefix("delete") } == ["delete \(record.id)"] && host.registry.kept.isEmpty)
+    }
+    @Test func anIdentityLeftWithoutARecordCanBeReleased() throws {
+        let host = try Host()
+        // A creation that could write neither its record nor release its identity leaves only the binding.
+        let orphan = try Identities.generate(name: "ghost", guest: .ubuntu, adapters: 1, takenPorts: [])
+        host.registry.kept["ghost"] = orphan
+        // While a machine holds that identity nothing is released.
+        host.adapter.machines[orphan.hardware.uuid] = .init(name: "ghost", status: "stopped", bundle: host.root)
+        #expect(kind { try host.manager.remove("ghost") } == .identityConflict && host.registry.kept["ghost"] != nil)
+        host.adapter.machines.removeValue(forKey: orphan.hardware.uuid)
+        try host.manager.remove("ghost")
+        #expect(host.registry.kept.isEmpty && host.adapter.count("delete") == 0)
+        #expect(kind { try host.manager.remove("ghost") } == .other)          // and then there is no such copy
+    }
+    @Test func aSecondOperationOnTheSameInstanceIsRefused() throws {
+        let host = try Host()
+        _ = try host.create("demo")
+        // A second manager over the same storage, adapter and registry, as a second process would be.
+        let other = CopyManager(runner: host.runner, vm: host.adapter, data: DataRoot(host.root.appendingPathComponent("data")), registry: host.registry)
+        var refused: [FailureKind?] = []
+        host.manager.checkpoint = { _ in }
+        host.runner.onGuestCommand = { command in
+            guard command.contains("cloud-init status"), refused.isEmpty else { return }
+            refused = [kind { _ = try other.stop("demo") }, kind { try other.remove("demo") }, kind { _ = try other.start("demo", waitSeconds: 1) }]
+        }
+        _ = try host.manager.start("demo", waitSeconds: 5)
+        #expect(refused == [.state, .state, .state])
+        #expect(host.adapter.count("start") == 1 && host.adapter.count("stop") == 0 && host.adapter.count("delete") == 0)
+    }
     @Test func discoveryAndReconciliationReportAndChangeNothing() throws {
         let host = try Host()
         let one = try host.create("one")

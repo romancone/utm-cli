@@ -69,6 +69,7 @@ final class GuestRunner: CommandRunner {
     var guestShutsDown = true
     private(set) var executables: [String] = []
     private(set) var guestCommands: [String] = []
+    var onGuestCommand: (String) -> Void = { _ in }
     init(adapter: RecordingAdapter, registry: MemoryRegistry) { self.adapter = adapter; self.registry = registry }
 
     /// The instance a connection to this loopback port reaches, if its machine runs.
@@ -83,6 +84,7 @@ final class GuestRunner: CommandRunner {
             let port = arguments.firstIndex(of: "-p").map { arguments[$0 + 1] }
             guard let guest = running(port: port), let command = arguments.last else { return ProcessResult(status: 255, stderr: "Connection refused") }
             guestCommands.append(command)
+            onGuestCommand(command)
             if command.contains("cloud-init status") { return ProcessResult(status: 0, stdout: "status: done\n") }
             if command.contains("cloud-init query v1.instance_id") { return ProcessResult(status: 0, stdout: "\(guest.binding.instanceID)\n\(guest.binding.name)\n1\n") }
             if command.contains("poweroff") { if guestShutsDown { adapter.machines[guest.id]?.status = "stopped" }; return ProcessResult(status: 0) }

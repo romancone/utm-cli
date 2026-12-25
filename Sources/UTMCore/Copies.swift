@@ -160,6 +160,15 @@ public final class CopyManager {
         do { return try FileManager.default.contentsOfDirectory(atPath: data.instances.path).filter { !$0.hasPrefix(".") }.sorted() }
         catch { throw UTMError("the copies in \(data.instances.path) cannot be listed (\(error.localizedDescription)), so a reused identity cannot be ruled out; nothing is created or started until then") }
     }
+    /// Runs one operation on an instance while holding its name's lock, so no other operation on the same name
+    /// runs beside it, in this process or another: a second one is refused at once and changes nothing. The
+    /// record is read inside, after the lock is held, so an operation never acts on what an earlier one left behind.
+    func exclusively<T>(_ name: String, _ body: () throws -> T) throws -> T {
+        guard Names.valid(name) else { throw UTMError(.invalidInput, "no copy named \(name)") }
+        let lock = try lockName(name)
+        defer { unlockName(lock) }
+        return try body()
+    }
     /// One process at a time creates, finishes or removes the copy of a name. The lock is a file outside the
     /// copy's folder, so it is the same file before the folder exists and after it is gone, and the system drops
     /// it when its holder ends, however it ends. The caller gives it up with `unlockName`.
@@ -169,7 +178,7 @@ public final class CopyManager {
         let fd = open(locks.appendingPathComponent("\(name).lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             if fd >= 0 { close(fd) }
-            throw UTMError("\(name) is being created or removed by another process")
+            throw UTMError(.state, "another operation on \(name) is in progress; it is not started a second time, and nothing was changed")
         }
         return fd
     }
@@ -295,7 +304,14 @@ public final class CopyManager {
                                 baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil,
                                 seedDrive: binding.seedDrive, suppliedKey: options.publicKey?.standardizedFileURL.path,
                                 guest: guest, sshPort: binding.sshPort, plan: plan)
-            do { try save(record) } catch { try? registry.release(name); OwnedDirectory(url: folder).remove(); throw error }
+            do { try save(record) } catch {
+                // Nothing was made yet. If the identity cannot be released either, the error says so: it stays
+                // kept for this name and `remove` releases it.
+                let released: String
+                do { try registry.release(name); released = "" } catch let second { released = ". Its identity could not be released (\(second)); it stays kept for \(name) until: utm-cli remove \(name)" }
+                OwnedDirectory(url: folder).remove()
+                throw UTMError("\(error)\(released)", code: (error as? UTMError)?.code ?? 1, kind: (error as? UTMError)?.kind ?? .other)
+            }
         } else {
             record = try load(name)
             try sameInputs(record, plan: plan, base: base, baseIdentity: baseIdentity, key: options.publicKey)
@@ -442,10 +458,15 @@ public final class CopyManager {
     func discard(_ r: CopyRecord) throws {
         if let info = try ownedMachine(r) {
             guard info.status == "stopped" else { throw UTMError(.state, "stop \(r.name) first") }
-            // The machine under this identifier and name must still be the one this instance was given: a
-            // configuration that can be read and holds another identity is not this instance's to delete.
-            if let held = try? HardwareIdentity(config: try BundleConfig(bundle: try vm.registeredBundle(r.id))), !held.same(as: r.identity) {
-                throw UTMError(.identityConflict, "the machine UTM holds as \(r.name) no longer has the identity this copy was given; it is left alone")
+            // The machine under this identifier and name must be seen to be the one this instance was given,
+            // before the adapter is asked to delete anything. A configuration that cannot be read verifies
+            // nothing, and one that holds another identity is not this instance's: either way nothing is
+            // deleted and the record and the kept identity stay, so the removal can be tried again.
+            let held: HardwareIdentity
+            do { held = try HardwareIdentity(config: try BundleConfig(bundle: try vm.registeredBundle(r.id))) }
+            catch { throw UTMError(.identityConflict, "the identity of the machine UTM holds as \(r.name) cannot be read (\(error)), so it is not verified to be this copy's; nothing is deleted") }
+            guard held.same(as: r.identity) else {
+                throw UTMError(.identityConflict, "the machine UTM holds as \(r.name) no longer has the identity this copy was given; nothing is deleted")
             }
             try vm.delete(r.id)
             guard try ownedMachine(r) == nil else { throw UTMError("UTM still lists the machine \(r.id) of \(r.name) after deleting it") }
@@ -528,6 +549,9 @@ public final class CopyManager {
     /// start, for a guest that first needs something the application reads.
     @discardableResult
     public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420, application wanted: Bool = true) throws -> StartResult {
+        try exclusively(name) { try startLocked(name, show: show, waitSeconds: waitSeconds, application: wanted) }
+    }
+    func startLocked(_ name: String, show: Bool, waitSeconds: Int, application wanted: Bool) throws -> StartResult {
         var r = try ready(name)
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         let alreadyRunning = info.status == "started"
@@ -604,6 +628,9 @@ public final class CopyManager {
     /// Stopping a stopped instance succeeds.
     @discardableResult
     public func stop(_ name: String, allowForce: Bool = false, graceSeconds: Int = 120) throws -> StopOutcome {
+        try exclusively(name) { try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds) }
+    }
+    func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
         try closeTunnel(&r); try save(r)
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
@@ -628,20 +655,25 @@ public final class CopyManager {
     /// Stops an instance, waits until the adapter confirms it is stopped, and only then starts it again.
     @discardableResult
     public func restart(_ name: String, allowForce: Bool = false, show: Bool = false, waitSeconds: Int = 420) throws -> (stop: StopOutcome, start: StartResult) {
-        let how = try stop(name, allowForce: allowForce)
-        guard try vm.status(try ready(name).id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; it is not started again") }
-        return (how, try start(name, show: show, waitSeconds: waitSeconds))
+        // One operation from the request to shut down to the accepted key: nothing else gets at the instance in between.
+        try exclusively(name) {
+            let how = try stopLocked(name, allowForce: allowForce)
+            guard try vm.status(try ready(name).id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; it is not started again") }
+            return (how, try startLocked(name, show: show, waitSeconds: waitSeconds, application: true))
+        }
     }
 
     /// Shuts an instance down, confirms it, and gives back what it held besides its storage: its forwards here
     /// and whatever the adapter holds for it. The instance, its disk and its identity stay.
     @discardableResult
     public func shutdownAndRelease(_ name: String, allowForce: Bool = false) throws -> (stop: StopOutcome, observation: Observation) {
-        let how = try stop(name, allowForce: allowForce)
-        let r = try ready(name)
-        guard try vm.status(r.id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; nothing is released") }
-        do { try vm.release(r.id) } catch { throw UTMError(.adapter, "\(name) is stopped, but the adapter did not release its resources: \(error)") }
-        return (how, try observe(name))
+        try exclusively(name) {
+            let how = try stopLocked(name, allowForce: allowForce)
+            let r = try ready(name)
+            guard try vm.status(r.id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; nothing is released") }
+            do { try vm.release(r.id) } catch { throw UTMError(.adapter, "\(name) is stopped, but the adapter did not release its resources: \(error)") }
+            return (how, try observe(name))
+        }
     }
 
     // MARK: Observation
@@ -739,6 +771,9 @@ public final class CopyManager {
     }
     /// Keeps the files of the plan's application with the instance, so later starts need no catalog.
     public func keepApplication(_ name: String, from folder: URL) throws {
+        try exclusively(name) { try keepApplicationLocked(name, from: folder) }
+    }
+    func keepApplicationLocked(_ name: String, from folder: URL) throws {
         let r = try load(name)
         guard let app = r.plan?.application else { return }
         let kept = directory(name).appendingPathComponent("application")
@@ -754,6 +789,9 @@ public final class CopyManager {
     /// change at once; a stopped one at its next start.
     @discardableResult
     public func configure(_ name: String, set changes: [String: String?]) throws -> (settings: [String: String], applied: String) {
+        try exclusively(name) { try configureLocked(name, set: changes) }
+    }
+    func configureLocked(_ name: String, set changes: [String: String?]) throws -> (settings: [String: String], applied: String) {
         var r = try ready(name)
         guard var plan = r.plan, let app = plan.application else { throw UTMError(.state, "\(name) has no application: there is nothing to configure") }
         for (k, v) in changes {
@@ -774,7 +812,8 @@ public final class CopyManager {
     /// copy's record names, found in the configuration UTM holds. Any other drive stays attached. It is refused
     /// until the copy has finished its first start, because the seed is what sets the copy up, and whenever the
     /// seed cannot be told apart for certain.
-    public func dropSeed(_ name: String) throws {
+    public func dropSeed(_ name: String) throws { try exclusively(name) { try dropSeedLocked(name) } }
+    func dropSeedLocked(_ name: String) throws {
         var r = try ready(name)
         guard r.seedAttached else { throw UTMError("the seed disk of \(name) is detached already") }
         guard r.address != nil, r.kind == .macos || r.firstBoot != nil else { throw UTMError(.state, "\(name) has not finished its first start, which needs the seed disk; start it once first") }
@@ -799,9 +838,20 @@ public final class CopyManager {
     /// name's lock is held throughout, so a creation of the same name cannot be finished beside the removal, and
     /// the record is read only once the lock is held.
     public func remove(_ name: String) throws {
-        guard Names.valid(name), Files.exists(recordFile(name)) else { throw UTMError("no copy named \(name)") }
+        guard Names.valid(name) else { throw UTMError("no copy named \(name)") }
         let lock = try lockName(name)
         defer { unlockName(lock) }
+        guard Files.exists(recordFile(name)) else {
+            // No record. An identity kept for the name by a creation that could neither write its record nor
+            // release the identity is released here, provided no machine holds it; otherwise there is no such copy.
+            guard let orphan = try registry.bindings().first(where: { $0.name == name }) else { throw UTMError("no copy named \(name)") }
+            guard try !vm.list().contains(where: { $0.id.caseInsensitiveCompare(orphan.hardware.uuid) == .orderedSame }) else {
+                throw UTMError(.identityConflict, "an identity is kept for \(name) and UTM holds a machine with it, but there is no record of the copy; nothing is removed")
+            }
+            try registry.release(name)
+            log("\(name) had no record; the identity kept for it was released")
+            return
+        }
         var r = try load(name)
         try closeTunnel(&r); try save(r)
         try discard(r)
@@ -821,6 +871,9 @@ public final class CopyManager {
     /// guest firewall.
     @discardableResult
     public func setScreenSharing(_ name: String, on: Bool) throws -> ScreenSharingStatus {
+        try exclusively(name) { try setScreenSharingLocked(name, on: on) }
+    }
+    func setScreenSharingLocked(_ name: String, on: Bool) throws -> ScreenSharingStatus {
         var r = try ready(name)
         guard r.kind == .macos else { throw UTMError(.incompatible, "\(name) is an Ubuntu instance: it has no desktop to share") }
         let session = try ssh(r)
@@ -858,6 +911,9 @@ public final class CopyManager {
     /// Forwards a loopback port of the Mac to the guest's Screen Sharing. The forward is an ssh process this
     /// program starts and records; it is the only way in, because the guest firewall lets only SSH through.
     public func openScreenTunnel(_ name: String, spawn: (String, [String]) throws -> Int32 = CopyManager.spawnDetached) throws -> Int {
+        try exclusively(name) { try openScreenTunnelLocked(name, spawn: spawn) }
+    }
+    func openScreenTunnelLocked(_ name: String, spawn: (String, [String]) throws -> Int32) throws -> Int {
         var r = try ready(name)
         let session = try ssh(r)
         try closeTunnel(&r)

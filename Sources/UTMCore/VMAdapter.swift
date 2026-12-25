@@ -85,7 +85,8 @@ public enum GuestKind: String, Codable, CaseIterable, Sendable {
     public var login: String { self == .ubuntu ? "ubuntu" : "vmuser" }
     /// The `Backend` of the bundle's configuration.
     public var bundleBackend: String { self == .ubuntu ? "QEMU" : "Apple" }
-    /// How the GPU of the Mac reaches a workload in the guest.
+    /// The GPU path this kind of guest offers a workload. Whether a workload used it is observed apart from
+    /// this, in a benchmark's `backend`.
     public var computeBackend: String { self == .ubuntu ? "vulkan-venus" : "metal-shim" }
     /// The declaration an application of this guest starts from.
     public var applicationFile: String { self == .ubuntu ? "compose.yaml" : "mise.toml" }

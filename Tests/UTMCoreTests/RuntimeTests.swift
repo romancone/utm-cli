@@ -414,7 +414,7 @@ enum Shared {
         #expect(report.runs.map(\.phase) == ["cold", "warm", "warm", "warm", "warm", "warm"] && report.runs.map(\.httpStatus) == [200, 200, 200, 500, 200, 200])
         // The medians are over the warm runs that were answered: 62, 63, 65, 66.
         #expect(report.warmMedians["predicted_per_second"] == 64 && report.warmMedians["predicted_n"] == 256)
-        #expect(report.workload.requestSHA256 == Digest.sha256(request.body) && report.workload.application == "echo/1.0-r1" && report.workload.computeBackend == "metal-shim")
+        #expect(report.workload.requestSHA256 == Digest.sha256(request.body) && report.workload.application == "echo/1.0-r1" && report.workload.offeredBackend == "metal-shim")
         #expect(report.workload.artifacts == ["/Users/vmuser/models/model.gguf": String(repeating: "a", count: 64)])
         #expect(report.evidence["offloaded [0-9]+/[0-9]+ layers"] == ["load_tensors: offloaded 25/25 layers to GPU"])
         #expect(report.failures == ["warm request 3 was answered with HTTP 500", "no line of the application log matches never appears"])
@@ -434,6 +434,200 @@ enum Shared {
         s.guest.answers.append(("utm-base-app.log", ProcessResult(status: 1, stderr: "cat: No such file or directory")))
         let noLog = try s.m.benchmark("demo", request: request)
         #expect(noLog.evidence.isEmpty && noLog.failures.contains { $0.hasPrefix("the application log could not be read") })
+    }
+}
+
+@Suite struct ObservedBackends {
+    /// Excerpts of real server logs, one for each way a workload ran: Tests/fixtures/backend.
+    static func log(_ name: String) throws -> [String] {
+        try String(contentsOf: Shared.fixtures.appendingPathComponent("backend/\(name).log"), encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+    static func seen(_ guest: GuestKind, _ file: String, served: Bool? = true, shim: Bool? = nil, gpu: Double?) throws -> ObservedBackend {
+        ObservedBackend.classify(BackendEvidence(guest: guest, servedByApplication: served, shimLoaded: shim, log: try log(file), gpuMean: gpu))
+    }
+    @Test func theFourWaysAWorkloadRanAreToldApart() throws {
+        #expect(try Self.seen(.macos, "macos-shim", shim: true, gpu: 94).observed == "metal-shim")
+        #expect(try Self.seen(.macos, "macos-stock", shim: false, gpu: 26).observed == "metal")
+        #expect(try Self.seen(.macos, "macos-cpu", shim: false, gpu: 12).observed == "cpu")
+        #expect(try Self.seen(.ubuntu, "ubuntu-venus", gpu: 97).observed == "vulkan-venus")
+        // The guest's kind does not decide it: a macOS guest that offers the shim ran this one on its CPU,
+        // whether or not the shim was loaded into the process.
+        #expect(try Self.seen(.macos, "macos-cpu", shim: true, gpu: 90).observed == "cpu")
+        // The basis names what was seen.
+        let shim = try Self.seen(.macos, "macos-shim", shim: true, gpu: 94)
+        #expect(shim.basis.contains { $0.contains("offloaded 25/25 layers") } && shim.basis.contains { $0.contains("MTL0_Mapped model buffer size") } && shim.basis.contains { $0.contains("94% busy") })
+        #expect(try Self.seen(.macos, "macos-stock", shim: false, gpu: 26).basis.contains { $0.contains("CPU_REPACK model buffer size") })
+    }
+    @Test func withoutEnoughEvidenceTheBackendIsUnverified() throws {
+        // The measured address is served by something else, or nobody could say: the log is not about this workload.
+        #expect(try Self.seen(.macos, "macos-shim", served: false, shim: true, gpu: 94).observed == "unverified")
+        #expect(try Self.seen(.macos, "macos-shim", served: nil, shim: true, gpu: 94).observed == "unverified")
+        // A Metal device and no word on the shim; the shim and an idle GPU; the shim and no GPU reading.
+        #expect(try Self.seen(.macos, "macos-shim", shim: nil, gpu: 94).observed == "unverified")
+        #expect(try Self.seen(.macos, "macos-shim", shim: true, gpu: 4).observed == "unverified")
+        #expect(try Self.seen(.macos, "macos-shim", shim: true, gpu: nil).observed == "unverified")
+        #expect(try Self.seen(.ubuntu, "ubuntu-venus", gpu: nil).observed == "unverified")
+        #expect(try Self.seen(.ubuntu, "ubuntu-venus", gpu: 3).observed == "unverified")
+        // A log of the other guest's device, and a log that says nothing about placement.
+        #expect(try Self.seen(.ubuntu, "macos-shim", gpu: 94).observed == "unverified")
+        #expect(try Self.seen(.macos, "ubuntu-venus", shim: true, gpu: 94).observed == "unverified")
+        #expect(ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: true, shimLoaded: true, log: ["server is listening"], gpuMean: 94)).observed == "unverified")
+        // Every unverified answer says why.
+        #expect(try Self.seen(.macos, "macos-shim", served: false, shim: true, gpu: 94).basis.last?.hasPrefix("not verified: ") == true)
+        // The last start in a log counts, not an earlier one.
+        let restarted = try Self.log("macos-shim") + (try Self.log("macos-cpu"))
+        #expect(ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: true, shimLoaded: true, log: restarted, gpuMean: 94)).observed == "cpu")
+    }
+    @Test func aBenchmarkReportsWhatItSawNotWhatTheGuestOffers() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        _ = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        var serving = "application=yes shim=yes"
+        let shimLog = try Self.log("macos-shim").joined(separator: "\n") + "\n"
+        let original = s.guest.runner.handler
+        s.guest.runner.handler = { exe, args in
+            if exe == "/usr/sbin/ioreg" { return ProcessResult(status: 0, stdout: "\"Device Utilization %\"=93") }
+            if exe == "/usr/bin/ssh", let c = args.last {
+                if c.hasPrefix("curl -sS -m 30 ") { return ProcessResult(status: 0, stdout: "{\"timings\":{\"predicted_per_second\":60}}\n200 1.0") }
+                if c.contains("lsof -nP -iTCP:8081") { return ProcessResult(status: 0, stdout: serving + "\n") }
+                if c.contains("utm-base-app.log") { return ProcessResult(status: 0, stdout: shimLog) }
+            }
+            return original(exe, args)
+        }
+        var request = BenchmarkRequest(url: "http://127.0.0.1:8081/completion", body: Data("{}".utf8))
+        request.metrics = "timings"; request.timeoutSeconds = 30; request.warmRuns = 1
+        let shim = try s.m.benchmark("demo", request: request)
+        #expect(shim.backend.observed == "metal-shim" && shim.workload.offeredBackend == "metal-shim")
+        // The same guest, the same log, but another process answers on that port: a server started by hand.
+        serving = "application=no shim=no"
+        let byHand = try s.m.benchmark("demo", request: request)
+        #expect(byHand.backend.observed == "unverified" && byHand.workload.offeredBackend == "metal-shim")
+        // The application's own process without the shim: stock Metal, though the guest offers the shim.
+        serving = "application=yes shim=no"
+        #expect(try s.m.benchmark("demo", request: request).backend.observed == "metal")
+        // Nobody could be asked.
+        serving = ""
+        #expect(try s.m.benchmark("demo", request: request).backend.observed == "unverified")
+    }
+}
+
+@Suite struct OneOperationAtATime {
+    @Test func aSecondOperationOnTheSameInstanceIsRefusedAndChangesNothing() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        let r = try s.create("demo", settings: ["ECHO_TEXT": "first"])
+        // A second manager on the same data, as a second process would be.
+        let other = CopyManager(runner: s.guest.runner, vm: s.vm, data: DataRoot(s.dir.appendingPathComponent("data")))
+        other.sleep = { _ in }
+        var refused: [FailureKind?] = [], tried = false
+        s.vm.onList = {
+            guard !tried else { return }
+            tried = true
+            refused = [Shared.kind { _ = try other.configure("demo", set: ["ECHO_TEXT": "second"]) }, Shared.kind { _ = try other.stop("demo") },
+                       Shared.kind { _ = try other.start("demo", waitSeconds: 1) }, Shared.kind { _ = try other.restart("demo", waitSeconds: 1) },
+                       Shared.kind { try other.remove("demo") }, Shared.kind { _ = try other.shutdownAndRelease("demo") }]
+        }
+        _ = try s.m.start("demo", waitSeconds: 5)
+        #expect(refused == Array(repeating: FailureKind.state, count: 6))
+        // Nothing of the refused operations happened: the settings, the machine and the record are as they were.
+        #expect(try s.m.load("demo").plan?.settings == ["ECHO_TEXT": "first"])
+        #expect(s.vm.machines[r.id]?.status == "started" && s.vm.stopRequests.isEmpty && s.guest.commands.filter { $0.contains("shutdown") }.isEmpty)
+        // Once the first operation is over, the same operations go through.
+        #expect(try other.configure("demo", set: ["ECHO_TEXT": "second"]).settings == ["ECHO_TEXT": "second"])
+    }
+    @Test func aRestartIsOneOperationFromTheStopToTheStart() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        _ = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        let other = CopyManager(runner: s.guest.runner, vm: s.vm, data: DataRoot(s.dir.appendingPathComponent("data")))
+        var between: [FailureKind?] = []
+        // The guest is asked to shut down in the middle of the restart; another operation tries to get in right then.
+        s.guest.onShutdown = { [vm = s.vm, guest = s.guest] in
+            vm.machines.keys.forEach { vm.machines[$0]?.status = "stopped" }
+            between = [Shared.kind { _ = try other.configure("demo", set: ["ECHO_TEXT": "stale"]) }, Shared.kind { try other.remove("demo") }]
+            _ = guest
+        }
+        let around = try s.m.restart("demo", waitSeconds: 5)
+        #expect(between == [.state, .state] && !around.start.alreadyRunning)
+        #expect(try s.m.load("demo").plan?.settings == [:])
+    }
+    @Test func anOperationNeverActsOnWhatAnEarlierOneLeftBehind() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        let first = try s.create("demo")
+        let other = CopyManager(runner: s.guest.runner, vm: s.vm, data: DataRoot(s.dir.appendingPathComponent("data")))
+        other.sleep = { _ in }
+        // Newer settings written by one manager are what the other then works with: nothing it held is written back.
+        _ = try other.configure("demo", set: ["ECHO_TEXT": "newer"])
+        _ = try s.m.start("demo", waitSeconds: 5)
+        _ = try s.m.stop("demo")
+        #expect(try other.load("demo").plan?.settings == ["ECHO_TEXT": "newer"])
+        // A replacement under the same name is another machine; an operation started afterwards reaches only that one.
+        try other.remove("demo")
+        let second = try s.create("demo")
+        #expect(second.id != first.id && s.vm.machines[first.id] == nil)
+        _ = try s.m.start("demo", waitSeconds: 5)
+        #expect(s.vm.machines[second.id]?.status == "started" && s.vm.deleted == [first.id])
+    }
+}
+
+@Suite struct RemovalNeedsAVerifiedIdentity {
+    @Test func aMachineWhoseIdentityCannotBeReadOrDiffersIsNotDeleted() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        let m = CopyManager(runner: SystemRunner(), vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        let r = try m.create(base: base, name: "demo")
+        let config = try vm.registeredBundle(r.id).appendingPathComponent("config.plist"), good = try Data(contentsOf: config)
+        let identity = dir.appendingPathComponent("data/instances/.identities/demo.json")
+        func untouched() throws -> Bool { try vm.deleted.isEmpty && vm.machines[r.id] != nil && m.load("demo").id == r.id && FileManager.default.fileExists(atPath: identity.path) }
+        // The configuration cannot be read.
+        try Data("not a property list".utf8).write(to: config)
+        #expect(Shared.kind { try m.remove("demo") } == .identityConflict)
+        #expect(try untouched())
+        // The bundle is gone altogether.
+        let bundle = try vm.registeredBundle(r.id)
+        vm.machines[r.id]?.bundle = nil
+        #expect(Shared.kind { try m.remove("demo") } == .identityConflict)
+        #expect(try untouched())
+        vm.machines[r.id]?.bundle = bundle
+        // It reads, and holds another hardware address.
+        try good.write(to: config)
+        var changed = try BundleConfig(bundle: bundle)
+        try changed.apply(name: "demo", uuid: r.id, mac: ["02:00:00:00:00:09"], machineIdentifier: Data([7, 7, 7]))
+        try changed.write(to: bundle)
+        #expect(Shared.kind { try m.remove("demo") } == .identityConflict)
+        #expect(try untouched())
+        // The verified machine is removed, with its record and its kept identity.
+        try good.write(to: config)
+        try m.remove("demo")
+        #expect(vm.deleted == [r.id] && !FileManager.default.fileExists(atPath: identity.path) && !FileManager.default.fileExists(atPath: m.directory("demo").path))
+    }
+}
+
+@Suite struct PinnedBuilds {
+    @Test func aCatalogBuildNeedsThePinnedBuilderAndSaysHowToUseIt() throws {
+        let build = try Shared.catalog().pinnedBuild("macos-27-arm64-r1")
+        #expect(build.revision == "r1" && build.source.builder_commit == String(repeating: "3", count: 40) && build.config.lastPathComponent == "build.toml")
+        // The pinned commit without local changes passes.
+        try build.require(checkout: BuilderRevision(commit: String(repeating: "3", count: 40), uncommitted: 0))
+        // Another commit, local changes, and no checkout at all are refused, each with the commands for the pinned builder.
+        for other in [BuilderRevision(commit: String(repeating: "9", count: 40), uncommitted: 0), BuilderRevision(commit: String(repeating: "3", count: 40), uncommitted: 2), BuilderRevision(commit: nil, uncommitted: nil)] {
+            do { try build.require(checkout: other); Issue.record("a checkout that is not the pinned builder was accepted") }
+            catch let e as UTMError {
+                #expect(e.kind == .incompatible && e.message.contains("Nothing was started"))
+                #expect(e.message.contains("git checkout \(String(repeating: "3", count: 40))") && e.message.contains("--restore-url https://updates.example.invalid/UniversalMac_27.3_26C62_Restore.ipsw"))
+                #expect(e.message.contains("--build 26C62 --sha256 \(String(repeating: "2", count: 64))") && e.message.contains("--revision r1") && e.message.contains("base-image/macos/27/r1/build.toml"))
+            }
+        }
+        #expect(Shared.kind { _ = try Shared.catalog().pinnedBuild("ubuntu-26.04-arm64-r1") } == .incompatible)
+    }
+}
+
+@Suite struct ComposeServices {
+    @Test func everyContainerOfEveryServiceCounts() {
+        #expect(CopyManager.composeRuns("web 1 running\nworker 2 running running"))
+        #expect(!CopyManager.composeRuns("web 1 running\nworker 2 running exited"))      // a second container that stopped
+        #expect(!CopyManager.composeRuns("web 1 running\nworker 1"))                     // a service with no container
+        #expect(!CopyManager.composeRuns("web 2 running"))                               // fewer containers than wanted
+        #expect(CopyManager.composeRuns("web 1 running\nbatch 0"))                       // none wanted, none there
+        #expect(!CopyManager.composeRuns("") && !CopyManager.composeRuns("web x running"))
     }
 }
 
@@ -471,7 +665,7 @@ enum Shared {
             ReadinessCheck("ssh", .passed, "the guest accepts the instance's key"),
             ReadinessCheck("storage", .passed, "the disk is writable", values: ["free_kib": "20465820", "size_kib": "23284224"]),
             ReadinessCheck("service", .failed, "echo/1.0-r1 is not running: no container"),
-            ReadinessCheck("acceleration", .passed, "Vulkan reaches the Mac's GPU: Virtio-GPU Venus (Apple M4)", values: ["backend": "vulkan-venus"]),
+            ReadinessCheck("acceleration", .passed, "Vulkan reaches the Mac's GPU: Virtio-GPU Venus (Apple M4)", values: ["offers": "vulkan-venus"]),
             ReadinessCheck("benchmark", .untested, "no benchmark was run on this instance"),
         ]))
         let kinds = try JSONDecoder().decode([FailureKind].self, from: Data(contentsOf: Shared.fixtures.appendingPathComponent("contracts/failure-kinds.json")))

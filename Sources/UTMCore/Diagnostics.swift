@@ -73,6 +73,18 @@ public extension CopyManager {
         return done()
     }
 
+    /// Whether every service has the containers its declaration wants and all of them run. A service declared
+    /// with no replicas wants none; a service with fewer containers than wanted, or with one that is not running, fails.
+    internal static func composeRuns(_ listing: String) -> Bool {
+        let services = listing.split(separator: "\n").map { $0.split(separator: " ").map(String.init) }
+        guard !services.isEmpty else { return false }
+        return services.allSatisfy { f in
+            guard f.count >= 2, let wanted = Int(f[1]) else { return false }
+            let states = f.dropFirst(2)
+            return states.count >= wanted && states.allSatisfy { $0 == "running" } && (wanted > 0 || states.isEmpty)
+        }
+    }
+
     /// A probe that never reached the guest says nothing about what it asks: the check is untested, not failed.
     internal static func notAsked(_ check: String, _ outcome: RemoteOutcome) -> ReadinessCheck? {
         guard case .transport(let why) = outcome else { return nil }
@@ -87,12 +99,13 @@ public extension CopyManager {
         let runs: RemoteOutcome
         switch r.kind {
         // Every service the declaration names is expected; a service with no container at all is listed as missing.
-        case .ubuntu: runs = session.run("cd .local/share/utm-cli/application && for s in $(docker compose config --services); do echo \"$s $(docker compose ps --all --format '{{.State}}' \"$s\" | head -1 | grep . || echo missing)\"; done", timeout: 60)
+        // One line for each service: its name, how many containers the declaration wants, and the state of every one it has.
+        case .ubuntu: runs = session.run("cd .local/share/utm-cli/application && c=$(docker compose config --format json) && for s in $(docker compose config --services); do echo \"$s $(printf '%s' \"$c\" | jq -r --arg s \"$s\" '.services[$s] | (.deploy.replicas // .scale // 1)') $(docker compose ps --all --format '{{.State}}' \"$s\" | tr '\\n' ' ')\"; done", timeout: 60)
         case .macos: runs = session.run("launchctl print gui/$(id -u)/org.utm.base.app | sed -n 's/^[[:space:]]*state = //p' | head -1", timeout: 30)
         }
         let state = runs.stdout
         values["state"] = state.replacingOccurrences(of: "\n", with: "; ")
-        let running = r.kind == .ubuntu ? (!state.isEmpty && state.split(separator: "\n").allSatisfy { $0.hasSuffix(" running") }) : state == "running"
+        let running = r.kind == .ubuntu ? CopyManager.composeRuns(state) : state == "running"
         if let lost = CopyManager.notAsked("service", runs) { return lost }
         guard runs.succeeded, running else { return ReadinessCheck("service", .failed, "\(app.id) is not running: \(runs.output)", values: values) }
         guard let url else { return ReadinessCheck("service", .passed, "\(app.id) runs; no address was given to ask", values: values) }
@@ -113,7 +126,7 @@ public extension CopyManager {
         case .ubuntu:
             let v = session.run("vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|deviceType|driverName'", timeout: 60)
             if let lost = CopyManager.notAsked("acceleration", v) { return lost }
-            var values: [String: String] = ["backend": r.kind.computeBackend]
+            var values: [String: String] = ["offers": r.kind.computeBackend]
             for line in v.stdout.split(separator: "\n") {
                 let kv = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
                 if kv.count == 2, values[kv[0]] == nil { values[kv[0]] = kv[1] }
@@ -126,7 +139,7 @@ public extension CopyManager {
         case .macos:
             let p = session.run("utm-metal-shim probe", timeout: 60)
             if let lost = CopyManager.notAsked("acceleration", p) { return lost }
-            let values = ["backend": r.kind.computeBackend, "probe": p.output.replacingOccurrences(of: "\n", with: "; ")]
+            let values = ["offers": r.kind.computeBackend, "probe": p.output.replacingOccurrences(of: "\n", with: "; ")]
             return p.succeeded ? ReadinessCheck("acceleration", .passed, "the Metal capability probe passes through the shim", values: values)
                                : ReadinessCheck("acceleration", .failed, "the Metal capability probe fails (exit \(p.status.map(String.init) ?? "none"))", values: values)
         }

@@ -1,0 +1,2 @@
+I load_tensors: offloaded 0/25 layers to GPU
+I load_tensors:   CPU_REPACK model buffer size =  1208.95 MiB

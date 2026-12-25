@@ -197,6 +197,31 @@ public struct CatalogSnapshot {
         guard pin.os == .macos, let s = try macosSources()["\(pin.release)-\(pin.arch)-\(pin.revision)"] else { throw UTMError(.incompatible, "\(id) is not a macOS base of the catalog") }
         return (s, root.appendingPathComponent("base-image/macos/\(pin.release)/\(pin.revision)/build.toml"))
     }
+    /// The build of one macOS base as the catalog pins it: the restore image, the configuration file and the one
+    /// builder commit whose product the catalog's pins describe.
+    public struct PinnedBuild: Equatable {
+        public let base: String, revision: String
+        public let source: MacOSSource
+        public let config: URL
+        /// The checkout that builds must be the pinned builder, without local changes. Any other would produce
+        /// a base that the catalog's pins do not match.
+        public func require(checkout: BuilderRevision) throws {
+            guard checkout.commit == source.builder_commit, checkout.uncommitted == 0 else {
+                let found = checkout.commit.map { "this checkout is at \($0)\((checkout.uncommitted ?? 0) > 0 ? " with uncommitted changes" : "")" } ?? "this is not a Git checkout"
+                throw UTMError(.incompatible, "the catalog pins \(base) to the builder at \(source.builder_commit); \(found). Nothing was started. Build it with the pinned builder:\n\(commands(output: nil).joined(separator: "\n"))")
+            }
+        }
+        /// The commands that build this base with the pinned builder, which takes its inputs as explicit values.
+        public func commands(output: String?) -> [String] {
+            let short = String(source.builder_commit.prefix(7))
+            return ["  git clone \(source.builder) utm-cli-\(short) && cd utm-cli-\(short) && git checkout \(source.builder_commit) && swift build -c release",
+                    "  .build/release/utm-cli build macos --restore-url \(source.url) --build \(source.build) --sha256 \(source.sha256) --config \(config.path) --revision \(revision) --output \(output ?? "<folder>")"]
+        }
+    }
+    public func pinnedBuild(_ id: String) throws -> PinnedBuild {
+        let inputs = try macosBuildInputs(id)
+        return PinnedBuild(base: id, revision: try BasePin(id: id).revision, source: inputs.source, config: inputs.config)
+    }
     /// Every application revision of one guest, sorted by path.
     public func applications(os: GuestKind) throws -> [ApplicationRecipe] {
         let apps = root.appendingPathComponent("apps/\(os.rawValue)")

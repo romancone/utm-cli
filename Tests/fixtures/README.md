@@ -11,3 +11,4 @@ Plain files that show the formats `UTMCore` reads and writes. They are data, not
 | `contracts/observation.json` | One instance as observed. |
 | `contracts/diagnostics.json` | The independent readiness checks of one instance. |
 | `contracts/failure-kinds.json` | Every kind a failure can have. |
+| `backend/*.log` | Excerpts of real llama.cpp server logs: a macOS guest with the Metal capability shim, on stock Metal and on its CPU, and an Ubuntu guest on Vulkan through Venus. |

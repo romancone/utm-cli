@@ -278,10 +278,12 @@ func benchCommand(_ argv: [String]) throws {
     let report = try s.copies.benchmark(name, request: request, responses: output)
     if a.flag("json") { try printJSON(report) }
     else {
-        print("\(name)  \(report.workload.base)  \(report.workload.application ?? "no application")  \(report.workload.computeBackend)  \(report.workload.guestSystem)")
+        print("\(name)  \(report.workload.base)  \(report.workload.application ?? "no application")  backend \(report.backend.observed) (guest offers \(report.workload.offeredBackend))  \(report.workload.guestSystem)")
         for r in report.runs { print("  \(r.phase) \(r.index)  HTTP \(r.httpStatus)  \(String(format: "%.2f", r.seconds)) s  \(r.metrics.sorted { $0.key < $1.key }.map { "\($0.key)=\(String(format: "%.2f", $0.value))" }.joined(separator: " "))") }
         if let m = report.warmMedianSeconds { print("  warm median  \(String(format: "%.2f", m)) s  \(report.warmMedians.sorted { $0.key < $1.key }.map { "\($0.key)=\(String(format: "%.2f", $0.value))" }.joined(separator: " "))") }
-        print("  acceleration \(report.acceleration.outcome.rawValue): \(report.acceleration.detail)")
+        print("  guest offers: \(report.acceleration.outcome.rawValue): \(report.acceleration.detail)")
+        print("  workload ran on: \(report.backend.observed)")
+        for b in report.backend.basis { print("    \(b)") }
         if let g = report.gpu { print("  Mac GPU during the warm runs: mean \(String(format: "%.0f", g.mean))%, median \(String(format: "%.0f", g.median))%, max \(String(format: "%.0f", g.max))% of \(g.samples) samples") }
         for (pattern, lines) in report.evidence.sorted(by: { $0.key < $1.key }) { print("  evidence /\(pattern)/: \(lines.last ?? "no line")") }
         print("  answers and report in \(output.path)")

@@ -45,8 +45,10 @@ Instances
 Bases
   utm-cli base get <base>                      download, verify and unpack a published Ubuntu base
   utm-cli base verify <base | bundle.utm> [--quick]
-  utm-cli build macos --base <base> --output <folder> [options]        pins read from the catalog; the checkout
-                                                                       must be at the builder commit it pins
+  utm-cli build macos --base <base> --output <folder> [options]        pins read from the catalog. The checkout must
+                                                                       be at the builder commit the catalog pins; at
+                                                                       any other it stops and prints the commands
+                                                                       for the pinned builder
   utm-cli build macos --restore-url <url> --build <build> --sha256 <hex> --revision <rN> --output <folder> [options]
       --restore-url <url>    macOS restore image (UniversalMac_*_Restore.ipsw) published by Apple
       --build <build>        macOS build of that image, e.g. 26C62; checked against the installed guest
@@ -66,6 +68,8 @@ Bases
       --no-publisher-check   do not require Apple's restore catalog to list the same image for virtual Macs
       --no-screen-sharing    skip the one step a person does at the build machine
       --check-source         download and verify the restore image, then stop
+      --check-inputs         check the arguments, the paths and, with --base, the builder commit, then stop;
+                             nothing is downloaded or installed
       --repository <folder>  the utm-cli checkout with the guest assets (default: found from this executable)
   utm-cli verify macos --base <base.utm> [--report <folder>] [--keep-failed]
   An Ubuntu base is rebuilt with builder/ubuntu/build of the checkout (docs/ubuntu-image-builder.md).
@@ -88,50 +92,52 @@ Local data (cache, bases, workspaces, instances): ~/utm-data, or the folder in U
 func buildCommand(_ argv: [String]) throws {
     guard argv.first == "macos" else { throw UTMError("usage: utm-cli build macos ... (utm-cli --help lists the options)", code: 2) }
     let a = try Arguments(Array(argv.dropFirst()), options: catalogOptions.union(["base", "restore-url", "build", "sha256", "config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"]),
-                          flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source"])
+                          flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source", "check-inputs"])
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
     // The inputs are explicit values either way: named on the command line, or read from the catalog's pins
     // for one base and then handed to the same builder. The builder itself never reads a catalog.
-    var pinned: (restore: RestoreSource, config: URL, revision: String, builder: String)?
+    let runner = SystemRunner(), data = DataRoot(), progress = StepLog(emit: say)
+    var pinned: CatalogSnapshot.PinnedBuild?
+    var repository: URL?
     if let id = a.value("base") {
         for k in ["restore-url", "build", "sha256", "config", "revision"] where a.value(k) != nil { throw UTMError("--base reads \(k) from the catalog; do not give --\(k) as well", code: 2) }
-        let inputs = try Session().catalog(a).macosBuildInputs(id)
-        pinned = (try RestoreSource(url: inputs.source.url, build: inputs.source.build, sha256: inputs.source.sha256), inputs.config, try BasePin(id: id).revision, inputs.source.builder_commit)
-        say("\(id): restore image \(inputs.source.build), builder pinned at \(inputs.source.builder_commit)")
+        let build = try Session().catalog(a).pinnedBuild(id)
+        say("\(id): restore image \(build.source.build), builder pinned at \(build.source.builder_commit)")
+        // A base of the catalog is the product of one exact builder. This is checked first, before the source
+        // check and before anything is downloaded or installed.
+        repository = try findRepository(a.value("repository"))
+        try build.require(checkout: BuilderRevision.read(repository: repository!, runner: runner))
+        pinned = build
     }
-    let restore = try pinned?.restore ?? RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
-    let runner = SystemRunner(), data = DataRoot(), progress = StepLog(emit: say)
+    let restore = try pinned.map { try RestoreSource(url: $0.source.url, build: $0.source.build, sha256: $0.source.sha256) }
+        ?? RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
     let builder = BaseBuilder(runner: runner, vm: UTMApplication(runner: runner), data: data, progress: progress)
-    // The source check reads only the restore image named on the command line: it needs no checkout.
+    // The source check reads only the restore image: it needs no checkout of its own.
     if a.flag("check-source") {
         let image = try builder.verifiedRestoreImage(restore, publisherCheck: !a.flag("no-publisher-check"))
         say("restore image: \(image.check)")
         print("source ok  \(restore.sha256)  \(image.file.path)")
         return
     }
-    let repository = try findRepository(a.value("repository"))
-    // A base of the catalog is the product of one exact builder. Another checkout would build a base that the
-    // catalog's pins then do not match, so it is refused before anything is installed.
-    if let pinned {
-        let own = BuilderRevision.read(repository: repository, runner: runner)
-        guard own.commit == pinned.builder, own.uncommitted == 0 else {
-            throw UTMError(.incompatible, "the catalog pins this base to the builder at \(pinned.builder); this checkout is at \(own.commit ?? "no commit")\((own.uncommitted ?? 0) > 0 ? " with uncommitted changes" : ""). Check out that commit of utm-cli and build there, or name the inputs yourself with --restore-url, --build, --sha256 and --revision")
-        }
-    }
-    let configFile = pinned?.config ?? a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
+    let checkout = try repository ?? findRepository(a.value("repository"))
+    let configFile = pinned?.config ?? a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? checkout.appendingPathComponent("builder/macos/build.toml")
     func number(_ k: String, _ d: Int) throws -> Int {
         guard let v = a.value(k) else { return d }
         guard let n = Int(v), n > 0 else { throw UTMError("--\(k) must be a number", code: 2) }
         return n
     }
     var request = BuildRequest(restore: restore, configFile: configFile, revision: try pinned?.revision ?? a.required("revision"),
-                               output: URL(fileURLWithPath: try a.required("output")), repository: repository, executable: executablePath())
+                               output: URL(fileURLWithPath: try a.required("output")), repository: checkout, executable: executablePath())
     request.work = a.value("work").map { URL(fileURLWithPath: $0) }
     request.keepWork = a.flag("keep-work"); request.keepFailedMachine = a.flag("keep-failed")
     request.diskGiB = try number("disk-gib", 64); request.memoryMiB = try number("memory-mib", 6144); request.cpuCores = try number("cpu-cores", 4)
     request.publisherCheck = !a.flag("no-publisher-check"); request.screenSharing = !a.flag("no-screen-sharing")
     request.sourceCommit = a.value("source-commit")
     _ = try builder.validate(request)      // arguments and paths, before UTM is even looked for
+    if a.flag("check-inputs") {
+        print("inputs ok  \(request.name)  restore \(restore.build)  config \(configFile.path)  builder \(BuilderRevision.read(repository: checkout, runner: runner).commit ?? "no commit")")
+        return
+    }
     try requireUTM()
     let result = try builder.build(request)
     print("bundle    \(result.bundle.path)  (tree sha256 \(result.treeDigest))")

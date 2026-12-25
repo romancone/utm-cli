@@ -22,7 +22,7 @@ public struct LaunchPlan: Codable, Equatable {
     public let guest: GuestKind
     public let base: BasePin
     public let baseTreeSHA256: String
-    public let computeBackend: String
+    public let computeBackend: String               // the GPU path the guest offers, not what a workload turns out to use
     public let resources: Resources
     public let firstBoot: FirstBootOptions
     public let application: ApplicationRecipe?      // nil: a bare guest
