@@ -1,0 +1,47 @@
+#!/bin/bash
+# utm-metal-shim probe | run <program> [arguments]
+# The Metal capability shim of the base image, for one process at a time. Nothing loads it globally.
+#   probe   checks that the shim is installed, that it becomes active in the probe and that the guest's Metal
+#           device then answers for the Apple GPU family in UTM_METAL_APPLE_FAMILY_MAX (default 1009). Prints
+#           the probe's answers.
+#   run     the same check, then replaces itself with the program, with the shim loaded into that program only.
+#           The program must be a real executable: macOS drops the loading variable for its own protected
+#           binaries, shell interpreters included.
+# Exit 69: the shim is not installed. Exit 70: the capability probe failed. Neither falls back to stock Metal.
+set -euo pipefail
+DIR=/usr/local/lib/utm-base/metal-shim
+LIB="$DIR/LumeMetalCapabilities-arm64.dylib"
+PROBE="$DIR/metal-capabilities"
+FAMILY=${UTM_METAL_APPLE_FAMILY_MAX:-1009}
+say() { printf 'utm-metal-shim: %s\n' "$*" >&2; }
+
+probe() {
+  local out
+  [ -f "$LIB" ] && [ -x "$PROBE" ] || { say "the Metal capability shim is not installed in $DIR"; exit 69; }
+  out=$(DYLD_INSERT_LIBRARIES="$LIB" LUME_METAL_APPLE_FAMILY_MAX="$FAMILY" "$PROBE" "$FAMILY" 2>&1) \
+    || { say "the capability probe could not run: $out"; exit 70; }
+  # Both must hold: the library reports that it is active in the probe, and the device then answers for the family.
+  # Either alone could be stock Metal answering, which would be a silent fallback.
+  grep -q '\[LumeMetalCapabilities\] Enabled for ' <<< "$out" && grep -qx 'supports_family=true' <<< "$out" || {
+    say "the capability probe failed: the shim is not active for Apple GPU family ceiling $FAMILY, or the Metal device does not answer for it"
+    say "check the ceiling (1001 to 1999) and, on the Mac that runs this VM, ForceUnrestrictedDeviceFeatureLevel in com.apple.gpusw.ParavirtualizedGraphics"
+    printf '%s\n' "$out" >&2
+    exit 70
+  }
+  printf '%s\n' "$out"
+}
+
+case "${1:-}" in
+  probe)
+    [ $# -eq 1 ] || { say 'usage: utm-metal-shim probe | run <program> [arguments]'; exit 64; }
+    probe
+    ;;
+  run)
+    [ $# -ge 2 ] || { say 'usage: utm-metal-shim probe | run <program> [arguments]'; exit 64; }
+    shift
+    probe >&2
+    say "on for $1 (Apple GPU family ceiling $FAMILY)"
+    DYLD_INSERT_LIBRARIES="$LIB" LUME_METAL_APPLE_FAMILY_MAX="$FAMILY" exec "$@"
+    ;;
+  *) say 'usage: utm-metal-shim probe | run <program> [arguments]'; exit 64 ;;
+esac

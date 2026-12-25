@@ -1,0 +1,22 @@
+# feed.exp <variables> <program> [arguments]: runs the program on a terminal and answers its password prompts with
+# the values of the named environment variables, in order; <variables> is one name or several separated by commas,
+# and the last one answers every further prompt. No password ever appears in an argument list.
+log_user 0
+set timeout 120
+set names [split [lindex $argv 0] ","]
+set asked 0
+spawn {*}[lrange $argv 1 end]
+expect {
+  -re {[Pp]assword[^\r\n]*:} {
+    set name [lindex $names [expr {min($asked, [llength $names] - 1)}]]
+    incr asked
+    after 300; send -- "$env($name)\r"; exp_continue
+  }
+  timeout { catch {exec kill [exp_pid]}; exit 124 }
+  eof
+}
+# A child ended by a signal reports exit value 0 with CHILDKILLED after it; that is a failure too.
+set status [wait]
+lassign $status pid spawn_id os_error value
+if {$os_error != 0 || [llength $status] > 4} { exit 1 }
+exit $value

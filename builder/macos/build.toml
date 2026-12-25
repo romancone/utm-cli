@@ -1,0 +1,22 @@
+# The builder's pins: what `utm-cli build macos` adds to macOS. Nothing else belongs here, and the build refuses a
+# document with any other key. Which macOS is installed is not in this file: the caller names Apple's restore image,
+# its build and its SHA-256 on the command line.
+
+# One binary from each release archive, taken after the archive's SHA-256 matched.
+[tools.mise]
+version = "2026.12.14"
+url = "https://github.com/jdx/mise/releases/download/v2026.12.14/mise-v2026.12.14-macos-arm64.tar.gz"
+sha256 = "57ee48b83441b48cecab84b88037f114621befa97ec0b67eba05d10a63155548"
+archive_binary = "mise/bin/mise"
+
+[tools.uv]
+version = "0.14.0"
+url = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-apple-darwin.tar.gz"
+sha256 = "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"
+archive_binary = "uv-aarch64-apple-darwin/uv"
+
+# The Metal capability shim, built on the Mac from this exact commit.
+[metal_shim]
+repository = "https://github.com/trycua/cua"
+commit = "043f13c29d1dd501f59e678696ab408d76ecd3e3"
+path = "libs/lume/metal-capability-shim"

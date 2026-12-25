@@ -1,0 +1,18 @@
+#!/bin/bash
+# utm-app-start: run the selected foreground application as the guest user, from launchd or SSH.
+# One application runs at a time: the lock is taken first and the selection is read under it, so a selection
+# replaced in between is never the one that starts. A second start exits 75 while the lock is held.
+set -euo pipefail
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+[ "$(id -u)" != 0 ] || { echo 'start the application as its guest user' >&2; exit 1; }
+ROOT="$HOME/.local/share/utm-base"
+[ -d "$ROOT" ] || exit 0
+if [ "${UTM_APP_LOCKED:-}" != 1 ]; then
+  UTM_APP_LOCKED=1 exec lockf -k -t 0 "$ROOT/app.lock" "$0"
+fi
+APP="$ROOT/current"
+[ -f "$APP/mise.toml" ] && [ ! -e "$APP/disabled" ] || exit 0
+cd -P "$APP"
+if [ -f start-command ]; then exec mise exec -- /bin/sh ./start-command; fi
+exec mise run start

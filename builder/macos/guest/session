@@ -1,0 +1,39 @@
+#!/bin/bash
+# session: the desktop settings for the console account, as root. Run by prepare.sh in the build VM and again by
+# firstboot in every copy (per-host preferences follow the machine identity, which a copy may replace).
+# The console account logs in by itself and its screen never locks or sleeps, so a person reaches a usable desktop
+# without a password prompt: the UTM window and Screen Sharing (through SSH) show it.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+U=vmuser
+[ "$(id -u)" = 0 ] || { echo 'run as root' >&2; exit 1; }
+id "$U" >/dev/null 2>&1 || { echo "no account $U" >&2; exit 1; }
+as_user() { sudo -u "$U" -H "$@"; }
+
+pmset -a sleep 0 displaysleep 0 disksleep 0 >/dev/null
+# macOS locks the screen right after an automatic login unless this is false.
+defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false
+as_user defaults -currentHost write com.apple.screensaver idleTime -int 0
+as_user defaults write com.apple.screensaver askForPassword -int 0
+# AirPlay Receiver listens on ports 5000 and 7000 by default.
+as_user defaults -currentHost write com.apple.controlcenter AirplayRecieverEnabled -bool false
+# Guest Provisioning skips Setup Assistant for its first login; these keep the per-user assistant away afterwards.
+V=$(sw_vers -productVersion); B=$(sw_vers -buildVersion)
+for k in DidSeeCloudSetup DidSeeSiriSetup DidSeePrivacy DidSeeScreenTime DidSeeTouchIDSetup DidSeeAppearanceSetup \
+  DidSeeAccessibility DidSeeActivationLock DidSeeApplePaySetup DidSeeAvatarSetup DidSeeIntelligence DidSeeAppleIntelligence \
+  DidSeeLockdownMode DidSeeSyncSetup DidSeeSyncSetup2 DidSeeTermsOfAddress DidSeeTrueTone DidSeeWalletSetup \
+  DidSeeiCloudLoginForStorageServices DidSeeiCloudSecuritySetup DidSeeLocationServices DidSeeFileVault DidSeeUpdateCompleted \
+  SkipFirstLoginOptimization; do
+  as_user defaults write com.apple.SetupAssistant "$k" -bool true
+done
+as_user defaults write com.apple.SetupAssistant LastSeenCloudProductVersion "$V"
+as_user defaults write com.apple.SetupAssistant LastSeenBuddyBuildVersion "$B"
+as_user defaults write com.apple.SetupAssistant GestureMovieSeen none
+# Windows open at logout are not reopened at the next login.
+as_user defaults write com.apple.loginwindow TALLogoutSavesState -bool false
+as_user defaults -currentHost delete com.apple.loginwindow TALAppsToRelaunchAtLogin 2>/dev/null || true
+# mise and uv for SSH commands too (zsh reads ~/.zshenv for every shell).
+P="/Users/$U/.zshenv"
+grep -qs 'utm-base: /usr/local/bin' "$P" || printf '%s\n' 'export PATH=/usr/local/bin:$PATH  # utm-base: /usr/local/bin' >> "$P"
+chown "$U:staff" "$P"
+echo "session: locked_after_autologin=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked) idle=$(as_user defaults -currentHost read com.apple.screensaver idleTime) sleep=$(pmset -g | awk '$1=="sleep"{print $2}')"
