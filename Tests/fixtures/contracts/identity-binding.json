@@ -1,0 +1,14 @@
+{
+  "guest" : "ubuntu",
+  "hardware" : {
+    "mac" : [
+      "02:1a:2b:3c:4d:5e"
+    ],
+    "machineIdentifier" : "",
+    "uuid" : "6B1F0E2A-7C3D-4E5F-8A9B-0C1D2E3F4A5B"
+  },
+  "instanceID" : "0f2a8f0e-3c0d-4d5e-9a67-0c1d2e3f4a5b",
+  "name" : "demo",
+  "seedDrive" : "9C8B7A69-5D4E-4F3A-8B2C-1D0E9F8A7B6C",
+  "sshPort" : 2200
+}

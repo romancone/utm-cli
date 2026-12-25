@@ -1,0 +1,49 @@
+{
+  "application" : {
+    "catalogCommit" : "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "catalogPath" : "apps/ubuntu/echo/1.0-r1",
+    "declared" : [
+      "ECHO_TEXT",
+      "ECHO_PORT",
+      "ECHO_EXTRA"
+    ],
+    "defaults" : "# Copy to .env and edit.\n\n# The text the service answers with.\nECHO_TEXT=hello\n# Port on the VM's loopback address.\nECHO_PORT=8080\n",
+    "files" : [
+      {
+        "name" : ".env.example",
+        "sha256" : "08764af4d80021b3a62018d69b35207c6e13d479a79ae4665320f8d552bd4dad"
+      },
+      {
+        "name" : "compose.yaml",
+        "sha256" : "6eefd70c40397af4c44b593302566444d832693957b664661efa035f4df21d5d"
+      }
+    ],
+    "name" : "echo",
+    "os" : "ubuntu",
+    "revision" : "1.0-r1"
+  },
+  "base" : {
+    "arch" : "arm64",
+    "archiveSHA256" : "5555555555555555555555555555555555555555555555555555555555555555",
+    "cloudInitSHA256" : "7c6923f355d1733f375c8c6266655e27288aad0685513f63cdca6df89b2fe443",
+    "os" : "ubuntu",
+    "release" : "26.04",
+    "revision" : "r1",
+    "sourceSHA256" : "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "baseTreeSHA256" : "9999999999999999999999999999999999999999999999999999999999999999",
+  "computeBackend" : "vulkan-venus",
+  "firstBoot" : {
+    "packageUpdate" : false,
+    "packageUpgrade" : false
+  },
+  "guest" : "ubuntu",
+  "name" : "demo",
+  "resources" : {
+    "cpuCores" : 2,
+    "memoryMiB" : 4096
+  },
+  "settings" : {
+    "ECHO_EXTRA" : "x"
+  }
+}

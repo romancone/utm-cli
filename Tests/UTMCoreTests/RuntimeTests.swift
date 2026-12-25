@@ -1,0 +1,391 @@
+import Foundation
+import Testing
+@testable import UTMCore
+
+// Offline tests of what Task 017 added to the core: environment files, the catalog, archive rules, local macOS
+// bases, instances with an application, settings, the benchmark and the written contracts.
+
+enum Shared {
+    static var fixtures: URL { Fixture.repository.appendingPathComponent("Tests/fixtures") }
+    static func catalog() throws -> CatalogSnapshot { try CatalogSnapshot(root: fixtures.appendingPathComponent("catalog"), commit: String(repeating: "e", count: 40)) }
+    static func kind(_ body: () throws -> Void) -> FailureKind? {
+        do { try body(); return nil } catch let e as UTMError { return e.kind } catch { return .other }
+    }
+    /// A macOS guest that answers on SSH as a copy that finished its first boot, and records what it was asked.
+    final class Guest {
+        var commands: [String] = []
+        var copied: [String] = []
+        var instance: (id: String, name: String) = ("", "")
+        var passwordlessSudo = false
+        var onShutdown: () -> Void = {}
+        var answers: [(String, ProcessResult)] = []     // a command containing the text gets the result
+        lazy var runner = ScriptedRunner { [unowned self] exe, args in
+            if exe == "/usr/bin/nc" { return ProcessResult(status: 0) }
+            if exe == "/usr/bin/scp" { self.copied.append(URL(fileURLWithPath: args[args.count - 2]).lastPathComponent + " -> " + (args.last ?? "")); return ProcessResult(status: 0) }
+            guard exe == "/usr/bin/ssh", let command = args.last else { return nil }
+            self.commands.append(command)
+            for (text, result) in self.answers where command.contains(text) { return result }
+            if command.contains("/var/db/utm-base/instance") { return ProcessResult(status: 0, stdout: "instance_id=\(self.instance.id)\nhostname=\(self.instance.name)\n") }
+            if command.contains("shutdown") { self.onShutdown(); return ProcessResult(status: 0) }
+            return ProcessResult(status: 0)
+        }
+    }
+}
+
+@Suite struct EnvironmentFiles {
+    static let example = "# Copy to .env and edit.\n\n# The model.\nMODEL_PATH=/models/model.gguf\n# Context size in tokens.\nCONTEXT_SIZE=4096\nPORT=8080\n"
+    @Test func onlyTheOverriddenLineChanges() throws {
+        let made = try EnvFile(text: Self.example).applying(["CONTEXT_SIZE": "8192"])
+        #expect(made.text == Self.example.replacingOccurrences(of: "CONTEXT_SIZE=4096", with: "CONTEXT_SIZE=8192"))
+        #expect(made.value("MODEL_PATH") == "/models/model.gguf" && made.value("PORT") == "8080")
+        #expect(try EnvFile(text: Self.example).applying([:]).text == Self.example)
+    }
+    @Test func aNewKeyIsAddedAtTheEndAndAValueWithSpacesIsQuoted() throws {
+        let made = try EnvFile(text: Self.example).applying(["EXTRA": "two words", "PORT": "9090"])
+        #expect(made.text.hasSuffix("PORT=9090\nEXTRA=\"two words\"\n") && made.keys == ["MODEL_PATH", "CONTEXT_SIZE", "PORT", "EXTRA"])
+    }
+    @Test func aBadNameOrALineBreakIsRefused() {
+        #expect(Shared.kind { _ = try EnvFile(text: "").applying(["1BAD": "x"]) } == .invalidInput)
+        #expect(Shared.kind { _ = try EnvFile(text: "").applying(["GOOD": "a\nB=c"]) } == .invalidInput)
+    }
+    @Test func composeVariablesAreReadFromInterpolation() {
+        let compose = "image: x@sha256:1\nenvironment:\n  A: ${ONE:-1}\n  B: ${TWO:?needed}\n  C: $THREE\n  D: $$NOT_A_VARIABLE ${ONE}\n"
+        #expect(ApplicationRecipe.interpolated(compose) == ["ONE", "TWO", "THREE"])
+    }
+}
+
+@Suite struct CatalogReading {
+    @Test func basesCarryTheDigestsTheCatalogHolds() throws {
+        let catalog = try Shared.catalog()
+        let ubuntu = try catalog.base("ubuntu-26.04-arm64-r1"), mac = try catalog.base("macos-27-arm64-r1")
+        #expect(ubuntu.sourceSHA256 == String(repeating: "1", count: 64) && ubuntu.archiveSHA256 == nil)
+        #expect(ubuntu.cloudInitSHA256 == (try Digest.sha256(catalog.root.appendingPathComponent("base-image/ubuntu/26.04/r1/cloud-init.yaml"))))
+        #expect(mac.restoreBuild == "26C62" && mac.restoreSHA256 == String(repeating: "2", count: 64) && mac.builderCommit == String(repeating: "3", count: 40))
+        #expect(mac.buildConfigSHA256 == (try Digest.sha256(catalog.root.appendingPathComponent("base-image/macos/27/r1/build.toml"))))
+        let inputs = try catalog.macosBuildInputs("macos-27-arm64-r1")
+        #expect(inputs.source.url.hasSuffix("_Restore.ipsw") && inputs.config.lastPathComponent == "build.toml")
+        #expect(Shared.kind { _ = try catalog.macosBuildInputs("ubuntu-26.04-arm64-r1") } == .incompatible)
+        #expect(Shared.kind { _ = try catalog.base("ubuntu-26.04-arm64-r9") } == .missingData)
+    }
+    @Test func anApplicationIsFoundByItsExactNameAndCarriesItsFilesDigests() throws {
+        let catalog = try Shared.catalog()
+        let echo = try catalog.application(os: .macos, id: "echo/1.0-r1")
+        #expect(echo.files.map(\.name) == [".env.example", "mise.toml"] && echo.catalogPath == "apps/macos/echo/1.0-r1" && echo.catalogCommit == catalog.commit)
+        #expect(echo.declared == ["ECHO_PORT", "ECHO_TEXT"])
+        #expect(try catalog.applications(os: .ubuntu).map(\.id) == ["echo/1.0-r1"])
+        #expect(Shared.kind { _ = try catalog.application(os: .macos, id: "echo") } == .missingData)        // no "latest"
+    }
+    @Test func aFolderThatIsNotARecipeIsRefused() throws {
+        let dir = try Fixture.temporary()
+        func folder(_ files: [String: String], nested: Bool = false) throws -> URL {
+            let u = dir.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+            for (n, t) in files { try t.write(to: u.appendingPathComponent(n), atomically: true, encoding: .utf8) }
+            if nested { try FileManager.default.createDirectory(at: u.appendingPathComponent("scripts"), withIntermediateDirectories: true) }
+            return u
+        }
+        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["mise.toml": ""]), os: .ubuntu) } == .incompatible)
+        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "", "a": "", "b": "", ".c": ""]), os: .ubuntu) } == .invalidInput)
+        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["compose.yaml": ""], nested: true), os: .ubuntu) } == .invalidInput)
+        // A folder outside a catalog is an application too: named after its folder, with no revision.
+        let own = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "services: {}\n"]), os: .ubuntu)
+        #expect(own.revision == nil && own.catalogPath == nil && own.declared.isEmpty)
+        #expect(try own.environment(overrides: ["ANYTHING": "1"]).text == "ANYTHING=1\n")       // nothing declared: nothing to check against
+    }
+    @Test func aSourcesLineOfAnotherFormIsRefused() throws {
+        let dir = try Fixture.temporary()
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("base-image/ubuntu"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("apps"), withIntermediateDirectories: true)
+        try "26.04-arm64-r1=20261212 https://example.invalid/x.img md5:abc\n".write(to: dir.appendingPathComponent("base-image/ubuntu/sources"), atomically: true, encoding: .utf8)
+        #expect(Shared.kind { _ = try CatalogSnapshot(root: dir).bases() } == .invalidInput)
+        #expect(Shared.kind { _ = try CatalogSnapshot(root: dir.appendingPathComponent("apps")) } == .missingData)
+    }
+}
+
+@Suite struct ArchiveRules {
+    static let tag = "ubuntu-26.04-arm64-r1"
+    /// An archive like a published base, with one defect made by `spoil` before it is packed.
+    static func archive(_ dir: URL, forwards: Int = 0, zipOptions: [String] = [], spoil: (URL) throws -> Void = { _ in }) throws -> (zip: URL, manifest: URL) {
+        let bundle = dir.appendingPathComponent("\(tag).utm")
+        try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Data"), withIntermediateDirectories: true)
+        let plist: [String: Any] = ["Backend": "QEMU", "ConfigurationVersion": 4, "Information": ["Name": tag, "UUID": "00000000-0000-4000-8000-000000000000"],
+                                    "System": ["Architecture": "aarch64", "CPUCount": 4, "MemorySize": 6144],
+                                    "Drive": [["Identifier": "D", "ImageName": "disk.qcow2", "ImageType": "Disk", "Interface": "VirtIO"]],
+                                    "Network": [["MacAddress": "52:0E:4B:62:01:A0", "Mode": "Emulated", "PortForward": (0..<forwards).map { _ in ["GuestPort": 22, "HostPort": 2222] }]]]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0).write(to: bundle.appendingPathComponent("config.plist"))
+        try Data((0..<2048).map { _ in UInt8.random(in: 0...255) }).write(to: bundle.appendingPathComponent("Data/disk.qcow2"))
+        try spoil(dir)
+        let zip = dir.appendingPathComponent("\(tag)-utm.zip")
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { !$0.hasSuffix(".zip") }.sorted()
+        let made = SystemRunner().run("/usr/bin/zip", ["-X", "-0", "-q", "-r"] + zipOptions + [zip.path] + names, input: nil, timeout: 60, environment: nil, directory: dir.path)
+        guard made.ok else { throw UTMError("zip: \(made.err)") }
+        let manifest = dir.appendingPathComponent("\(tag).manifest.json")
+        let document: [String: Any] = ["os": "ubuntu", "release": "26.04", "arch": "arm64", "revision": "r1", "built_utc": "2026-12-22T22:25:27Z", "sha256": try Digest.sha256(zip),
+                                       "recipe": ["commit": String(repeating: "6", count: 40), "source_sha256": String(repeating: "1", count: 64), "cloud_init_sha256": String(repeating: "7", count: 64)],
+                                       "builder": ["commit": String(repeating: "8", count: 40)]]
+        try JSONSerialization.data(withJSONObject: document).write(to: manifest)
+        return (zip, manifest)
+    }
+    static let pin = BasePin(os: .ubuntu, release: "26.04", revision: "r1")
+    static func verdict(forwards: Int = 0, zipOptions: [String] = [], spoil: @escaping (URL) throws -> Void = { _ in }) throws -> FailureKind? {
+        let a = try archive(try Fixture.temporary(), forwards: forwards, zipOptions: zipOptions, spoil: spoil)
+        return Shared.kind { _ = try ArtifactVerifier(runner: SystemRunner()).verifyArchive(a.zip, manifest: a.manifest, pin: pin) }
+    }
+    @Test func aBaseArchiveIsAccepted() throws { #expect(try Self.verdict() == nil) }
+    @Test func whatIsNotABaseIsRejectedBeforeExtraction() throws {
+        let bundle = "\(Self.tag).utm"
+        #expect(try Self.verdict { try Data().write(to: $0.appendingPathComponent("\(bundle)/screenshot.png")) } == .invalidInput)
+        #expect(try Self.verdict { try Data().write(to: $0.appendingPathComponent("README.txt")) } == .invalidInput)                        // outside the bundle
+        #expect(try Self.verdict { try FileManager.default.createDirectory(at: $0.appendingPathComponent("second.utm"), withIntermediateDirectories: true) } == .invalidInput)
+        #expect(try Self.verdict { try Data().write(to: $0.appendingPathComponent("\(bundle)/Data/seed.iso")) } == .invalidInput)
+        #expect(try Self.verdict { try Data().write(to: $0.appendingPathComponent("\(bundle)/Data/other.qcow2")) } == .invalidInput)       // two disks
+        #expect(try Self.verdict(zipOptions: ["-y"]) { try FileManager.default.createSymbolicLink(atPath: $0.appendingPathComponent("\(bundle)/Data/efi_vars.fd").path, withDestinationPath: "/etc/hosts") } == .invalidInput)
+        #expect(try Self.verdict { try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: $0.appendingPathComponent("\(bundle)/Data/disk.qcow2").path) } == .invalidInput)
+        #expect(try Self.verdict(forwards: 1) == .invalidInput)
+    }
+    @Test func aManifestWithOtherKeysIsNotAReleaseManifest() throws {
+        let dir = try Fixture.temporary(), a = try Self.archive(dir)
+        var document = try JSONSerialization.jsonObject(with: Data(contentsOf: a.manifest)) as! [String: Any]
+        document["extra"] = "value"
+        try JSONSerialization.data(withJSONObject: document).write(to: a.manifest)
+        #expect(Shared.kind { _ = try ArtifactVerifier(runner: SystemRunner()).verifyArchive(a.zip, manifest: a.manifest, pin: Self.pin) } == .invalidInput)
+        try FileManager.default.removeItem(at: a.manifest)
+        #expect(Shared.kind { _ = try ArtifactVerifier(runner: SystemRunner()).verifyArchive(a.zip, manifest: a.manifest, pin: Self.pin) } == .missingData)
+    }
+    @Test func aBaseForAnotherArchitectureIsIncompatible() throws {
+        let dir = try Fixture.temporary(), a = try Self.archive(dir)
+        var verifier = ArtifactVerifier(runner: SystemRunner())
+        let checked = try verifier.verifyArchive(a.zip, manifest: a.manifest, pin: Self.pin)
+        verifier.hostArchitecture = "x86_64"
+        #expect(Shared.kind { _ = try verifier.extract(a.zip, checked: checked, pin: Self.pin, into: dir.appendingPathComponent("bases")) } == .incompatible)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("bases/\(Self.tag).utm").path))
+    }
+}
+
+@Suite struct LocalMacOSBases {
+    @Test func aLocalBaseIsComparedWithEveryPinTheCallerGives() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), verifier = ArtifactVerifier(runner: SystemRunner())
+        let unpinned = try verifier.verifyLocal(bundle: base)
+        #expect(unpinned.origin == .localBuild && unpinned.pin.id == "macos-27-arm64-r1" && unpinned.compared.isEmpty && unpinned.notCompared.count == 4)
+        var pin = BasePin(os: .macos, release: "27", revision: "r1")
+        pin.restoreBuild = "26C62"; pin.restoreSHA256 = String(repeating: "0", count: 64); pin.buildConfigSHA256 = String(repeating: "0", count: 64)
+        let pinned = try verifier.verifyLocal(bundle: base, pin: pin)
+        #expect(pinned.compared == ["restore image build", "restore image SHA-256", "build.toml SHA-256"] && pinned.notCompared == ["builder commit"])
+        pin.restoreBuild = "26C91"
+        #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, pin: pin) } == .digestMismatch)
+        pin.restoreBuild = "26C62"; pin.builderCommit = String(repeating: "d", count: 40)                 // the fixture's manifest names no builder commit
+        #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, pin: pin) } == .digestMismatch)
+        #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, pin: BasePin(os: .ubuntu, release: "26.04", revision: "r1")) } == .incompatible)
+        #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, pin: BasePin(os: .macos, release: "27", revision: "r2")) } == .incompatible)
+    }
+    @Test func aChangedBundleFailsTheDeepCheckOnly() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), verifier = ArtifactVerifier(runner: SystemRunner())
+        let disk = base.appendingPathComponent("Data/D.img")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: disk.path)
+        try Data([9]).write(to: disk)
+        #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, deep: false) } == nil)
+        #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base) } == .digestMismatch)
+    }
+}
+
+@Suite struct InstancesWithAnApplication {
+    struct Setup {
+        let dir: URL, vm = FakeUTM(), guest = Shared.Guest(), m: CopyManager, base: VerifiedBase, echo: ApplicationRecipe, folder: URL
+        init() throws {
+            dir = try Fixture.temporary()
+            m = CopyManager(runner: guest.runner, vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+            m.sleep = { _ in }
+            base = try ArtifactVerifier(runner: SystemRunner()).verifyLocal(bundle: try Fixture.sealedBase(in: dir))
+            let catalog = try Shared.catalog()
+            echo = try catalog.application(os: .macos, id: "echo/1.0-r1"); folder = catalog.folder(of: echo)!
+        }
+        func create(_ name: String, settings: [String: String] = [:], cores: Int = 2) throws -> CopyRecord {
+            let plan = try Planner.plan(name: name, base: base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: echo, settings: settings,
+                                        resources: Resources(cpuCores: cores, memoryMiB: 8192), hostCores: 8, hostMemoryMiB: 16384)
+            let r = try m.create(plan: plan, base: base)
+            try m.keepApplication(name, from: folder)
+            vm.addressesByID[r.id] = ["192.168.64.9"]
+            guest.instance = (r.instanceID, name)
+            guest.onShutdown = { [vm] in vm.machines[r.id]?.status = "stopped" }
+            return r
+        }
+    }
+    @Test func theInstanceGetsItsOwnResourcesAndTheBaseKeepsIts() throws {
+        let s = try Setup(), r = try s.create("demo")
+        let made = try BundleConfig(bundle: try s.vm.registeredBundle(r.id))
+        #expect(made.cpuCores == 2 && made.memoryMiB == 8192 && r.plan?.resources == Resources(cpuCores: 2, memoryMiB: 8192))
+        #expect(try BundleConfig(bundle: s.base.bundleURL).cpuCores == 4)
+        #expect(r.kind == .macos && r.sshPort == nil && made.forwards.isEmpty)
+    }
+    @Test func theRecipeAndItsEnvironmentAreHandedToTheGuestAndNothingElse() throws {
+        let s = try Setup()
+        _ = try s.create("demo", settings: ["ECHO_PORT": "9000"])
+        let started = try s.m.start("demo", waitSeconds: 5)
+        #expect(started.firstBoot && started.application == "applied" && started.address == "192.168.64.9" && started.port == 22)
+        // The declaration and the environment file travel; the example file stays on the Mac.
+        #expect(s.guest.copied == ["mise.toml -> vmuser@192.168.64.9:.local/share/utm-cli/application/mise.toml", "application.env -> vmuser@192.168.64.9:.local/share/utm-cli/application/.env"])
+        #expect(s.guest.commands.contains { $0.contains("utm-app-select .local/share/utm-cli/application --env-file .local/share/utm-cli/application.env") })
+        let env = try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8)
+        #expect(env.contains("ECHO_PORT=9000") && env.contains("ECHO_TEXT=hello") && env.contains("# Port on the VM's loopback address."))
+        // A second start hands nothing over again: the guest starts its selection itself.
+        let before = s.guest.copied.count
+        let again = try s.m.start("demo", waitSeconds: 5)
+        #expect(again.alreadyRunning && again.application == "unchanged; the guest starts it at login" && s.guest.copied.count == before)
+    }
+    @Test func aStartCanLeaveTheApplicationForLater() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        let first = try s.m.start("demo", waitSeconds: 5, application: false)
+        #expect(first.application?.hasPrefix("not handed to the guest") == true && s.guest.copied.isEmpty)
+        #expect(try s.m.diagnose("demo").result("service")?.outcome == .failed)             // selected, not yet handed over
+        #expect(try s.m.start("demo", waitSeconds: 5).application == "applied")
+    }
+    @Test func anApplicationThatDoesNotStartIsAGuestFailureAndTheInstanceStaysUp() throws {
+        let s = try Setup(), r = try s.create("demo")
+        s.guest.answers = [("utm-app-select", ProcessResult(status: 1, stderr: "MODEL_PATH is not a file"))]
+        do { _ = try s.m.start("demo", waitSeconds: 5); Issue.record("a failed application was reported as started") }
+        catch let e as UTMError { #expect(e.message.contains("runs and answers on SSH") && e.message.contains("MODEL_PATH is not a file")) }
+        #expect(s.vm.machines[r.id]?.status == "started")
+        #expect(try s.m.load("demo").applied == nil)
+    }
+    @Test func aChangedFileOfTheKeptRecipeIsNotHandedOver() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        try "tampered".write(to: s.m.directory("demo").appendingPathComponent("application/mise.toml"), atomically: true, encoding: .utf8)
+        #expect(Shared.kind { _ = try s.m.start("demo", waitSeconds: 5) } == .digestMismatch)
+        #expect(s.guest.copied.isEmpty)
+    }
+    @Test func changingOneSettingKeepsEveryOther() throws {
+        let s = try Setup()
+        _ = try s.create("demo", settings: ["ECHO_TEXT": "bonjour"])
+        _ = try s.m.start("demo", waitSeconds: 5)
+        let changed = try s.m.configure("demo", set: ["ECHO_PORT": "9001"])
+        #expect(changed.settings == ["ECHO_TEXT": "bonjour", "ECHO_PORT": "9001"] && changed.applied == "applied")
+        var env = EnvFile(text: try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8))
+        #expect(env.value("ECHO_PORT") == "9001" && env.value("ECHO_TEXT") == "bonjour")
+        // Back to the default: the key leaves the overrides and the example's value returns.
+        #expect(try s.m.configure("demo", set: ["ECHO_TEXT": nil]).settings == ["ECHO_PORT": "9001"])
+        env = EnvFile(text: try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8))
+        #expect(env.value("ECHO_TEXT") == "hello" && env.value("ECHO_PORT") == "9001")
+        // A key the recipe does not declare changes nothing.
+        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["NOT_DECLARED": "1"]) } == .invalidInput)
+        #expect(try s.m.load("demo").plan?.settings == ["ECHO_PORT": "9001"])
+    }
+    @Test func aStoppedInstanceTakesItsSettingsAtTheNextStart() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        #expect(try s.m.configure("demo", set: ["ECHO_PORT": "9002"]).applied == "kept for the next start")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        #expect(try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8).contains("ECHO_PORT=9002"))
+    }
+    @Test func aMacOSGuestIsAskedToShutDownWithItsOwnersRights() throws {
+        let s = try Setup(), r = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        guard case .shutDownOverSSH = try s.m.stop("demo") else { Issue.record("not reported as shut down by the guest"); return }
+        let asked = try #require(s.guest.commands.last { $0.contains("shutdown") })
+        #expect(asked.contains("sudo -n /sbin/shutdown -h now") && asked.contains("sudo -S -p '' /sbin/shutdown -h now < /var/db/utm-base/credential"))
+        #expect(s.vm.stopRequests.isEmpty && s.vm.machines[r.id]?.status == "stopped")
+    }
+    @Test func aGuestThatBootedAsAnotherInstanceIsNotAccepted() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        s.guest.instance = (UUID().uuidString.lowercased(), "demo")
+        #expect(Shared.kind { _ = try s.m.start("demo", waitSeconds: 5) } == .identityConflict)
+        #expect(try s.m.load("demo").firstBoot == nil)
+    }
+}
+
+@Suite struct Benchmarks {
+    @Test func onlyNumbersAreMeasurements() {
+        let answer = Data(#"{"content":"x","timings":{"prompt_n":512,"prompt_per_second":955.8,"cached":false,"note":"text"},"other":{"a":1}}"#.utf8)
+        #expect(CopyManager.numbers(in: answer, key: "timings") == ["prompt_n": 512, "prompt_per_second": 955.8])
+        #expect(CopyManager.numbers(in: answer, key: nil).isEmpty && CopyManager.numbers(in: answer, key: "absent").isEmpty && CopyManager.numbers(in: Data("not json".utf8), key: "timings").isEmpty)
+    }
+    @Test func theMedianAndTheGPUReading() {
+        #expect(Statistics.median([3, 1, 2]) == 2 && Statistics.median([4, 1, 2, 3]) == 2.5 && Statistics.median([]) == nil)
+        #expect(GPUSampler.parse(#""PerformanceStatistics" = {"Device Utilization %"=87,"Renderer Utilization %"=80}"#) == 87)
+        #expect(GPUSampler.parse("no such key") == nil)
+    }
+    @Test func aRunIsRecordedWithItsWorkloadAndAFailedRequestIsAFailureNotAnotherWorkload() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        _ = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        var served = 0
+        s.guest.answers = [
+            ("curl", ProcessResult(status: 0, stdout: "")),     // replaced below for each request
+            ("shasum -a 256", ProcessResult(status: 0, stdout: String(repeating: "a", count: 64) + "\n")),
+            ("utm-base-app.log", ProcessResult(status: 0, stdout: "load_tensors: offloaded 25/25 layers to GPU\nother line\n")),
+        ]
+        let guest = s.guest
+        s.guest.runner.handler = { [original = s.guest.runner.handler] exe, args in
+            if exe == "/usr/sbin/ioreg" { return ProcessResult(status: 0, stdout: "\"Device Utilization %\"=90") }
+            if exe == "/usr/bin/ssh", let c = args.last, c.hasPrefix("curl -sS -m 30 ") {
+                served += 1
+                guest.commands.append(c)
+                let status = served == 4 ? 500 : 200
+                return ProcessResult(status: 0, stdout: "{\"timings\":{\"predicted_per_second\":\(60 + served),\"predicted_n\":256}}\n\(status) 1.\(served)")
+            }
+            return original(exe, args)
+        }
+        var request = BenchmarkRequest(url: "http://127.0.0.1:8080/completion", body: Data(#"{"prompt":"x"}"#.utf8))
+        request.metrics = "timings"; request.timeoutSeconds = 30; request.warmRuns = 5
+        request.evidence = ["offloaded [0-9]+/[0-9]+ layers", "never appears"]; request.artifacts = ["/Users/vmuser/models/model.gguf"]
+        let out = s.dir.appendingPathComponent("answers")
+        let report = try s.m.benchmark("demo", request: request, responses: out)
+        #expect(report.runs.map(\.phase) == ["cold", "warm", "warm", "warm", "warm", "warm"] && report.runs.map(\.httpStatus) == [200, 200, 200, 500, 200, 200])
+        // The medians are over the warm runs that were answered: 62, 63, 65, 66.
+        #expect(report.warmMedians["predicted_per_second"] == 64 && report.warmMedians["predicted_n"] == 256)
+        #expect(report.workload.requestSHA256 == Digest.sha256(request.body) && report.workload.application == "echo/1.0-r1" && report.workload.computeBackend == "metal-shim")
+        #expect(report.workload.artifacts == ["/Users/vmuser/models/model.gguf": String(repeating: "a", count: 64)])
+        #expect(report.evidence["offloaded [0-9]+/[0-9]+ layers"] == ["load_tensors: offloaded 25/25 layers to GPU"])
+        #expect(report.failures == ["warm request 3 was answered with HTTP 500", "no line of the application log matches never appears"])
+        #expect(report.gpu?.mean == 90)
+        #expect(FileManager.default.fileExists(atPath: out.appendingPathComponent("warm-5.json").path) && FileManager.default.fileExists(atPath: out.appendingPathComponent("report.json").path))
+        // The instance's status now carries the benchmark as a check of its own, failed because a request failed.
+        #expect(try s.m.diagnose("demo").result("benchmark")?.outcome == .failed)
+        #expect(Shared.kind { _ = try s.m.benchmark("nobody", request: request) } != nil)
+    }
+}
+
+@Suite struct WrittenContracts {
+    /// The examples in Tests/fixtures/contracts are what the library writes: each decodes, and writing it again
+    /// gives the same document. UTM_WRITE_CONTRACTS=1 rewrites them from the values below.
+    static func check<T: Codable & Equatable>(_ file: String, _ value: T) throws {
+        let url = Shared.fixtures.appendingPathComponent("contracts/\(file)")
+        let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let written = try e.encode(value) + Data("\n".utf8)
+        if ProcessInfo.processInfo.environment["UTM_WRITE_CONTRACTS"] == "1" { try written.write(to: url) }
+        let kept = try Data(contentsOf: url)
+        #expect(try JSONDecoder().decode(T.self, from: kept) == value, "\(file)")
+        #expect(kept == written, "\(file) is not what the library writes now")
+    }
+    @Test func theExamplesAreWhatTheLibraryWrites() throws {
+        let catalog = try Shared.catalog()
+        var pin = try catalog.base("ubuntu-26.04-arm64-r1"); pin.archiveSHA256 = String(repeating: "5", count: 64)
+        let base = VerifiedBase(pin: pin, origin: .downloadedArchive, bundle: "/data/images/ubuntu-26.04-arm64/r1-55555555/ubuntu-26.04-arm64-r1.utm", treeSHA256: String(repeating: "9", count: 64),
+                                archiveSHA256: pin.archiveSHA256, manifestSHA256: String(repeating: "4", count: 64), builderCommit: String(repeating: "8", count: 40),
+                                recipeCommit: String(repeating: "6", count: 40), compared: ["archive SHA-256 with the manifest", "source image SHA-256", "build cloud-init SHA-256", "archive entries"],
+                                notCompared: ["archive SHA-256"])
+        let plan = try Planner.plan(name: "demo", base: base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: try catalog.application(os: .ubuntu, id: "echo/1.0-r1"),
+                                    settings: ["ECHO_EXTRA": "x"], resources: Resources(cpuCores: 2, memoryMiB: 4096), hostCores: 8, hostMemoryMiB: 16384)
+        try Self.check("verified-base.json", base)
+        try Self.check("launch-plan.json", plan)
+        try Self.check("identity-binding.json", IdentityBinding(name: "demo", guest: .ubuntu, instanceID: "0f2a8f0e-3c0d-4d5e-9a67-0c1d2e3f4a5b",
+                                                               hardware: HardwareIdentity(uuid: "6B1F0E2A-7C3D-4E5F-8A9B-0C1D2E3F4A5B", mac: ["02:1a:2b:3c:4d:5e"], machineIdentifier: ""),
+                                                               machineIdentifier: nil, seedDrive: "9C8B7A69-5D4E-4F3A-8B2C-1D0E9F8A7B6C", sshPort: 2200))
+        try Self.check("observation.json", Observation(name: "demo", id: "6B1F0E2A-7C3D-4E5F-8A9B-0C1D2E3F4A5B", guest: .ubuntu, recorded: "ready", power: "started", identity: "matches",
+                                                      base: "ubuntu-26.04-arm64-r1", application: "echo/1.0-r1", address: "127.0.0.1", sshPort: 2200))
+        try Self.check("diagnostics.json", Diagnostics(name: "demo", guest: .ubuntu, taken: "2026-12-25T12:00:00Z", results: [
+            ReadinessCheck("boot", .passed, "the machine is started", values: ["power": "started"]),
+            ReadinessCheck("connectivity", .passed, "the guest's SSH port answers", values: ["address": "127.0.0.1", "port": "2200"]),
+            ReadinessCheck("ssh", .passed, "the guest accepts the instance's key"),
+            ReadinessCheck("storage", .passed, "the disk is writable", values: ["free_kib": "20465820", "size_kib": "23284224"]),
+            ReadinessCheck("service", .failed, "echo/1.0-r1 is not running: no container"),
+            ReadinessCheck("acceleration", .passed, "Vulkan reaches the Mac's GPU: Virtio-GPU Venus (Apple M4)", values: ["backend": "vulkan-venus"]),
+            ReadinessCheck("benchmark", .untested, "no benchmark was run on this instance"),
+        ]))
+        let kinds = try JSONDecoder().decode([FailureKind].self, from: Data(contentsOf: Shared.fixtures.appendingPathComponent("contracts/failure-kinds.json")))
+        #expect(kinds.count == 11 && kinds.first == .invalidInput && kinds.last == .other)
+        _ = try ReleaseManifest.load(Shared.fixtures.appendingPathComponent("contracts/release-manifest.json"))
+    }
+}

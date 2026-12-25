@@ -522,9 +522,10 @@ public final class CopyManager {
     /// Starts an instance and waits for SSH with its key. Starting one that runs already starts nothing and
     /// succeeds once it answers. The first start sets the instance up; no later start does: the identity, the
     /// disk and the first-boot image are the ones of its creation. An instance with an application has it handed
-    /// to the guest here, apart from the first boot.
+    /// to the guest here, apart from the first boot; with `application` false that step is left for a later
+    /// start, for a guest that first needs something the application reads.
     @discardableResult
-    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420) throws -> StartResult {
+    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420, application wanted: Bool = true) throws -> StartResult {
         var r = try ready(name)
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         let alreadyRunning = info.status == "started"
@@ -548,7 +549,14 @@ public final class CopyManager {
         let firstBoot = r.firstBoot == nil
         if firstBoot { try confirmFirstBoot(&r, session: session) }
         if !alreadyRunning && !show { afterStart(name) }
-        let application = try r.plan?.application == nil ? nil : applyApplication(&r, session: session)
+        var application: String?
+        if r.plan?.application != nil {
+            if !wanted { application = "not handed to the guest (asked not to); start again to do it" }
+            else {
+                do { application = try applyApplication(&r, session: session) }
+                catch let e as UTMError { throw UTMError("\(name) runs and answers on SSH, but its application did not start: \(e.message). Give the guest what the application needs, then start \(name) again", code: e.code, kind: e.kind) }
+            }
+        }
         return StartResult(address: address, port: session.port, seconds: Int(Date().timeIntervalSince(began)), hostKey: session.hostKeyFingerprint() ?? "",
                            alreadyRunning: alreadyRunning, firstBoot: firstBoot, application: application)
     }

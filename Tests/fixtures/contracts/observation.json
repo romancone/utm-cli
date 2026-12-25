@@ -1,0 +1,12 @@
+{
+  "address" : "127.0.0.1",
+  "application" : "echo/1.0-r1",
+  "base" : "ubuntu-26.04-arm64-r1",
+  "guest" : "ubuntu",
+  "id" : "6B1F0E2A-7C3D-4E5F-8A9B-0C1D2E3F4A5B",
+  "identity" : "matches",
+  "name" : "demo",
+  "power" : "started",
+  "recorded" : "ready",
+  "sshPort" : 2200
+}

@@ -186,10 +186,10 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
     let s = Session()
     switch verb {
     case "start":
-        let a = try Arguments(argv, options: [], flags: ["show", "json"])
-        let name = try one(a, "start <name> [--show] [--json]")
+        let a = try Arguments(argv, options: [], flags: ["show", "no-app", "json"])
+        let name = try one(a, "start <name> [--show] [--no-app] [--json]")
         try requireUTM()
-        let r = try s.copies.start(name, show: a.flag("show"))
+        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"))
         if a.flag("json") { try printJSON(r); return }
         say("\(name) \(r.alreadyRunning ? "was running already and answers" : "is ready") for SSH at \(r.address):\(r.port) after \(r.seconds) s; host key \(r.hostKey)\(r.firstBoot ? "; first boot confirmed" : "")")
         if let app = r.application { say("\(name): application \(app)") }

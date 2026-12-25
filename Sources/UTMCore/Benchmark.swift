@@ -80,11 +80,12 @@ public final class GPUSampler {
     public func start() {
         running = true
         DispatchQueue.global().async { [self] in
-            while true {
-                lock.lock(); let go = running; lock.unlock()
-                guard go else { break }
+            // At least one reading, however short the measured stretch was.
+            var go = true
+            while go {
                 if let v = GPUSampler.parse(runner.run("/usr/sbin/ioreg", ["-r", "-d", "1", "-w", "0", "-c", "AGXAccelerator"], timeout: 10).stdout) { lock.lock(); values.append(v); lock.unlock() }
                 Thread.sleep(forTimeInterval: 0.5)
+                lock.lock(); go = running; lock.unlock()
             }
             finished.signal()
         }

@@ -24,7 +24,8 @@ Instances
       --key <key.pub>          use this SSH key instead of a new one
       --package-update, --package-upgrade   Ubuntu first boot: refresh the package index, install upgrades (each off)
       run again with the same inputs to finish an interrupted creation
-  utm-cli start <name> [--show]                boots, waits for SSH and hands the application to the guest
+  utm-cli start <name> [--show] [--no-app]     boots, waits for SSH and hands the application to the guest;
+                                               --no-app leaves the application for a later start
   utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, benchmark
   utm-cli stop <name> [--force]                asks the guest to shut down; --force may cut its power if it does not
   utm-cli restart <name> [--force]             stops, waits for the confirmed stop, starts
