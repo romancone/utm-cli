@@ -538,29 +538,82 @@ enum Shared {
                                 guest: .ubuntu, sshPort: 2200)
         let session = GuestSSH(user: "ubuntu", host: "127.0.0.1", port: 2200, key: dir, knownHosts: dir, runner: guest.runner)
         let venus = try Self.log("ubuntu-venus").joined(separator: "\n") + "\n"
+        let v4 = CopyManager.GuestEndpoint(address: .v4, port: 8080)
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "84fa05beefb3|127.0.0.1:8080->8080/tcp|/home/ubuntu/.local/share/utm-cli/application\n")),
                          ("docker logs --since", ProcessResult(status: 0, stdout: venus))]
-        let served = m.servingProcess(record, session: session, port: 8080)
+        let served = m.servingProcess(record, session: session, endpoint: v4)
         #expect(served.application == true && served.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
         // Its own log since its current start, with both streams merged in the guest in the order written.
         #expect(guest.commands.contains { $0.contains("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' 84fa05beefb3)\" 84fa05beefb3 2>&1") })
         // A container of another project on that port, and no container at all.
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "0123456789ab|127.0.0.1:8080->8080/tcp|/home/ubuntu/other\n"))]
-        #expect(m.servingProcess(record, session: session, port: 8080).application == false)
+        #expect(m.servingProcess(record, session: session, endpoint: v4).application == false)
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "\n"))]
-        #expect(m.servingProcess(record, session: session, port: 8080).application == false)
+        #expect(m.servingProcess(record, session: session, endpoint: v4).application == false)
         guest.answers = [("docker ps --format", ProcessResult(status: 255, stderr: "Connection closed"))]
-        #expect(m.servingProcess(record, session: session, port: 8080).application == nil)
+        #expect(m.servingProcess(record, session: session, endpoint: v4).application == nil)
+    }
+    static let project = "/home/ubuntu/.local/share/utm-cli/application"
+    static func on(_ address: CopyManager.GuestEndpoint.Loopback, _ port: Int, _ listing: String) -> CopyManager.Publisher {
+        CopyManager.publisher(of: CopyManager.GuestEndpoint(address: address, port: port), in: listing)
     }
     @Test func theGuestsSideOfABindingDecidesWhichContainerServesAPort() {
         // A main service on the guest's 8080 that listens on 8000 inside, and a sidecar on the guest's 8081 that listens on 8080 inside.
-        let listing = "aaaaaaaaaaaa|127.0.0.1:8081->8080/tcp|/home/ubuntu/.local/share/utm-cli/application\nbbbbbbbbbbbb|127.0.0.1:8080->8000/tcp, 9000/tcp|/home/ubuntu/.local/share/utm-cli/application\n"
-        #expect(CopyManager.publisher(of: 8080, in: listing)?.id == "bbbbbbbbbbbb")
-        #expect(CopyManager.publisher(of: 8081, in: listing)?.id == "aaaaaaaaaaaa")
+        let listing = "aaaaaaaaaaaa|127.0.0.1:8081->8080/tcp|\(Self.project)\nbbbbbbbbbbbb|127.0.0.1:8080->8000/tcp, 9000/tcp|\(Self.project)\n"
+        #expect(Self.on(.v4, 8080, listing) == .one(id: "bbbbbbbbbbbb", project: Self.project))
+        #expect(Self.on(.v4, 8081, listing) == .one(id: "aaaaaaaaaaaa", project: Self.project))
         // The port inside a container, an exposed port without a binding, and a port that only ends alike do not match.
-        #expect(CopyManager.publisher(of: 8000, in: listing) == nil && CopyManager.publisher(of: 9000, in: listing) == nil && CopyManager.publisher(of: 80, in: listing) == nil)
-        #expect(CopyManager.publisher(of: 8080, in: "cccccccccccc|0.0.0.0:8080->80/tcp, [::]:8080->80/tcp|/x\n")?.id == "cccccccccccc")
-        #expect(CopyManager.publisher(of: 8080, in: "") == nil)
+        #expect(Self.on(.v4, 8000, listing) == .none && Self.on(.v4, 9000, listing) == .none && Self.on(.v4, 80, listing) == .none)
+        // One container bound on every address of both families is one container, whichever address is asked.
+        let everywhere = "cccccccccccc|0.0.0.0:8080->80/tcp, [::]:8080->80/tcp|/x\n"
+        for address in [CopyManager.GuestEndpoint.Loopback.v4, .v6, .either] { #expect(Self.on(address, 8080, everywhere) == .one(id: "cccccccccccc", project: "/x")) }
+        // A published range of ports.
+        #expect(Self.on(.v4, 8005, "dddddddddddd|0.0.0.0:8000-8010->8000-8010/tcp|/x\n") == .one(id: "dddddddddddd", project: "/x"))
+        #expect(Self.on(.v4, 8011, "dddddddddddd|0.0.0.0:8000-8010->8000-8010/tcp|/x\n") == .none)
+        #expect(Self.on(.v4, 8080, "") == .none)
+    }
+    @Test func aUDPBindingOnTheSamePortIsNotTheTCPEndpoint() {
+        // A UDP service and a TCP service publish the same port number: only the TCP one answers an HTTP request.
+        let listing = "udpudpudpudp|127.0.0.1:8080->8080/udp|\(Self.project)\ntcptcptcptcp|127.0.0.1:8080->8000/tcp|\(Self.project)\n"
+        #expect(Self.on(.v4, 8080, listing) == .one(id: "tcptcptcptcp", project: Self.project))
+        // Listed the other way round, the answer is the same: the order of the listing decides nothing.
+        #expect(Self.on(.v4, 8080, listing.split(separator: "\n").reversed().joined(separator: "\n")) == .one(id: "tcptcptcptcp", project: Self.project))
+        // UDP alone is no TCP endpoint at all, and one container with both protocols on the port is that container.
+        #expect(Self.on(.v4, 8080, "udpudpudpudp|127.0.0.1:8080->8080/udp|\(Self.project)\n") == .none)
+        #expect(Self.on(.v4, 8080, "bothbothboth|127.0.0.1:8080->8080/udp, 127.0.0.1:8080->8080/tcp|\(Self.project)\n") == .one(id: "bothbothboth", project: Self.project))
+    }
+    @Test func theBindingAddressDecidesWhichContainerAnAddressReaches() {
+        // The same TCP port published by three containers on three addresses of the guest.
+        let listing = "loop4loop4lo|127.0.0.1:8080->8000/tcp|\(Self.project)\nloop6loop6lo|[::1]:8080->8000/tcp|/other\nlanlanlanlan|192.0.2.10:8080->8000/tcp|/lan\n"
+        #expect(Self.on(.v4, 8080, listing) == .one(id: "loop4loop4lo", project: Self.project))
+        #expect(Self.on(.v6, 8080, listing) == .one(id: "loop6loop6lo", project: "/other"))
+        // "localhost" can mean either loopback address, and two different containers answer on them: no answer.
+        #expect(Self.on(.either, 8080, listing) == .ambiguous(["loop4loop4lo", "loop6loop6lo"]))
+        // A binding to another address of the guest is never what a loopback request reaches.
+        #expect(Self.on(.v4, 8080, "lanlanlanlan|192.0.2.10:8080->8000/tcp|/lan\n") == .none)
+        #expect(Self.on(.v6, 8080, "loop4loop4lo|127.0.0.1:8080->8000/tcp|/x\n") == .none && Self.on(.v4, 8080, "anyv6anyv6an|[::]:8080->8000/tcp|/x\n") == .none)
+        // Two containers that both count for one address are ambiguous too, however that came about.
+        #expect(Self.on(.v4, 8080, "oneoneoneone|127.0.0.1:8080->8000/tcp|/a\ntwotwotwotwo|0.0.0.0:8080->9000/tcp|/b\n") == .ambiguous(["oneoneoneone", "twotwotwotwo"]))
+    }
+    @Test func anAmbiguousEndpointIsUnverifiedAndNoLogIsRead() throws {
+        let dir = try Fixture.temporary(), vm = FakeUTM(), guest = Shared.Guest()
+        let m = CopyManager(runner: guest.runner, vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        let record = CopyRecord(state: .ready, name: "demo", id: "X", screenSharing: false, base: "/b.utm", baseDigest: "d", mac: ["02:00:00:00:00:01"], machineIdentifier: "", plannedMachineIdentifier: nil,
+                                instanceID: "i", baseIdentity: HardwareIdentity(uuid: "B", mac: ["02:00:00:00:00:02"], machineIdentifier: ""), created: "", address: nil, seedAttached: true, tunnel: nil,
+                                guest: .ubuntu, sshPort: 2200)
+        let session = GuestSSH(user: "ubuntu", host: "127.0.0.1", port: 2200, key: dir, knownHosts: dir, runner: guest.runner)
+        // The application on the IPv4 loopback address with the GPU, another project's container on the IPv6 one.
+        guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "aaaaaaaaaaaa|127.0.0.1:8080->8080/tcp|\(Self.project)\nbbbbbbbbbbbb|[::1]:8080->8080/tcp|/home/ubuntu/other\n")),
+                         ("docker logs --since", ProcessResult(status: 0, stdout: try Self.log("ubuntu-venus").joined(separator: "\n") + "\n"))]
+        let byName = m.servingProcess(record, session: session, endpoint: try #require(CopyManager.guestLocal("http://localhost:8080/completion")))
+        #expect(byName.application == nil && byName.log == nil && byName.unknown?.contains("more than one container publishes TCP port 8080") == true)
+        #expect(!guest.commands.contains { $0.contains("docker logs") })
+        let seen = ObservedBackend.classify(BackendEvidence(guest: .ubuntu, servedByApplication: byName.application, log: byName.log ?? [], gpuMean: 97, servingUnknown: byName.unknown))
+        #expect(seen.observed == "unverified" && seen.basis.last?.contains("aaaaaaaaaaaa, bbbbbbbbbbbb") == true)
+        // Asked by its exact address, the same guest gives one answer each way.
+        let v4 = m.servingProcess(record, session: session, endpoint: try #require(CopyManager.guestLocal("http://127.0.0.1:8080/completion")))
+        #expect(v4.application == true && v4.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
+        #expect(m.servingProcess(record, session: session, endpoint: try #require(CopyManager.guestLocal("http://[::1]:8080/completion"))).application == false)
     }
     @Test func onlyTheCurrentStartOfAMacOSLogCounts() throws {
         let shim = try Self.log("macos-shim")
@@ -575,8 +628,9 @@ enum Shared {
         #expect(CopyManager.currentStart(shim) == nil && CopyManager.currentStart([]) == nil)
     }
     @Test func onlyAnAddressInsideTheGuestIsTiedToAProcess() {
-        #expect(CopyManager.guestLocal("http://127.0.0.1:8080/completion") == 8080 && CopyManager.guestLocal("http://localhost/health") == 80)
-        #expect(CopyManager.guestLocal("https://127.0.0.1/x") == 443 && CopyManager.guestLocal("http://[::1]:9000/") == 9000)
+        typealias Endpoint = CopyManager.GuestEndpoint
+        #expect(CopyManager.guestLocal("http://127.0.0.1:8080/completion") == Endpoint(address: .v4, port: 8080) && CopyManager.guestLocal("http://localhost/health") == Endpoint(address: .either, port: 80))
+        #expect(CopyManager.guestLocal("https://127.0.0.1/x") == Endpoint(address: .v4, port: 443) && CopyManager.guestLocal("http://[::1]:9000/") == Endpoint(address: .v6, port: 9000))
         #expect(CopyManager.guestLocal("http://other-host:8081/") == nil && CopyManager.guestLocal("http://192.0.2.7:8080/") == nil)
         #expect(CopyManager.guestLocal("ftp://127.0.0.1/") == nil && CopyManager.guestLocal("not a url") == nil)
     }

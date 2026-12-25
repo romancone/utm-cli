@@ -183,7 +183,7 @@ public extension CopyManager {
         // Which process answered: the instance's application, or something else. Only an address inside the
         // guest can be tied to one of its processes at all.
         let local = CopyManager.guestLocal(request.url)
-        let serving = local.map { servingProcess(r, session: session, port: $0) } ?? ServingProcess()
+        let serving = local.map { servingProcess(r, session: session, endpoint: $0) } ?? ServingProcess()
         // The application's own log, for the lines the caller asked for.
         var evidence: [String: [String]] = [:]
         if !request.evidence.isEmpty {
@@ -208,7 +208,7 @@ public extension CopyManager {
                                      backend: local == nil
                                         ? ObservedBackend(observed: ObservedBackend.unverified, basis: ["not verified: \(request.url) is not an address inside the guest, so no process of the guest can be tied to it"])
                                         : ObservedBackend.classify(BackendEvidence(guest: r.kind, servedByApplication: serving.application, shimLoaded: serving.shim,
-                                                                                    log: serving.log ?? [], gpuMean: gpu?.mean)),
+                                                                                    log: serving.log ?? [], gpuMean: gpu?.mean, servingUnknown: serving.unknown)),
                                      gpu: gpu, evidence: evidence, memory: memory, failures: failures)
         try Files.writeJSON(report, to: benchmarkFile(name), mode: 0o644)
         if let responses { try Files.writeJSON(report, to: responses.appendingPathComponent("report.json"), mode: 0o644) }

@@ -22,8 +22,11 @@ public struct BackendEvidence: Equatable {
     public var log: [String]
     /// How busy the Mac's GPU was during the warm requests, in percent, if it could be read.
     public var gpuMean: Double?
-    public init(guest: GuestKind, servedByApplication: Bool?, shimLoaded: Bool? = nil, log: [String], gpuMean: Double?) {
+    /// Why the serving process could not be found out, where a reason is known.
+    public var servingUnknown: String?
+    public init(guest: GuestKind, servedByApplication: Bool?, shimLoaded: Bool? = nil, log: [String], gpuMean: Double?, servingUnknown: String? = nil) {
         self.guest = guest; self.servedByApplication = servedByApplication; self.shimLoaded = shimLoaded; self.log = log; self.gpuMean = gpuMean
+        self.servingUnknown = servingUnknown
     }
 }
 
@@ -39,7 +42,7 @@ public extension ObservedBackend {
     /// because a log holds earlier starts as well.
     static func classify(_ e: BackendEvidence) -> ObservedBackend {
         func unverified(_ why: String, _ seen: [String] = []) -> ObservedBackend { ObservedBackend(observed: ObservedBackend.unverified, basis: seen + ["not verified: \(why)"]) }
-        guard let served = e.servedByApplication else { return unverified("it could not be found out which process serves the measured address") }
+        guard let served = e.servedByApplication else { return unverified(e.servingUnknown ?? "it could not be found out which process serves the measured address") }
         guard served else { return unverified("the measured address is not served by the instance's application, so its log says nothing about this workload") }
         func last(_ pattern: String) -> (line: String, groups: [String])? {
             guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
@@ -82,31 +85,73 @@ struct ServingProcess {
     var application: Bool?      // whether it is the instance's application; nil: it could not be found out
     var shim: Bool?             // macOS: whether it was started with the capability shim
     var log: [String]?          // what that process itself wrote since it started; nil: not read
+    var unknown: String?        // why it could not be found out, where a reason is known
 }
 
 extension CopyManager {
-    /// Whether an address is one inside the guest itself, and its port. Only such an address can be tied to a
-    /// process of the guest; a workload behind any other host is not the guest's to describe.
-    static func guestLocal(_ url: String) -> Int? {
-        guard let c = URLComponents(string: url), let scheme = c.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              let host = c.host?.lowercased(), ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) else { return nil }
-        return c.port ?? (scheme == "https" ? 443 : 80)
+    /// A TCP endpoint inside the guest: which loopback address a request is sent to, and the port.
+    struct GuestEndpoint: Equatable {
+        enum Loopback: Equatable { case v4, v6, either }     // 127.0.0.1, ::1, or a name that can mean both
+        let address: Loopback
+        let port: Int
+    }
+    /// Whether an address is one inside the guest itself, and which endpoint it is. Only such an address can be
+    /// tied to a process of the guest; a workload behind any other host is not the guest's to describe.
+    static func guestLocal(_ url: String) -> GuestEndpoint? {
+        guard let c = URLComponents(string: url), let scheme = c.scheme?.lowercased(), ["http", "https"].contains(scheme), let host = c.host?.lowercased() else { return nil }
+        let address: GuestEndpoint.Loopback
+        switch host {
+        case "127.0.0.1": address = .v4
+        case "::1", "[::1]": address = .v6
+        case "localhost": address = .either
+        default: return nil
+        }
+        return GuestEndpoint(address: address, port: c.port ?? (scheme == "https" ? 443 : 80))
     }
 
-    /// The container that publishes a port on the guest's side, from lines "<id>|<ports>|<project folder>" as
-    /// `docker ps` prints them. A binding reads "127.0.0.1:8080->8000/tcp": the port before the arrow is the
-    /// guest's, the one after it the container's, and only the first is matched.
-    static func publisher(of port: Int, in listing: String) -> (id: String, project: String)? {
+    /// Which container answers on an endpoint.
+    enum Publisher: Equatable {
+        case none                                   // no container publishes it
+        case one(id: String, project: String)
+        case ambiguous([String])                    // more than one container could: their identifiers
+    }
+    /// The container that answers a TCP request to an endpoint of the guest, from lines
+    /// "<id>|<ports>|<project folder>" as `docker ps` prints them. A binding reads
+    /// "127.0.0.1:8080->8000/tcp": an address and a port, or a range of ports, on the guest's side, then the
+    /// container's side and the protocol. A binding counts when it is TCP, its guest-side port is the endpoint's
+    /// and its address is one the endpoint's address reaches: the same loopback address, or every address of
+    /// that family. The port inside the container, a UDP binding and a binding to another address never count.
+    /// More than one container that counts is no answer.
+    static func publisher(of endpoint: GuestEndpoint, in listing: String) -> Publisher {
+        func reaches(_ bound: String) -> Bool {
+            let a = bound.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let v4 = a == "0.0.0.0" || a.hasPrefix("127."), v6 = a == "::" || a == "::1"
+            switch endpoint.address {
+            case .v4: return v4
+            case .v6: return v6
+            case .either: return v4 || v6
+            }
+        }
+        var found: [(id: String, project: String)] = []
         for line in listing.split(separator: "\n") {
             let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             guard f.count == 3 else { continue }
-            let bound = f[1].split(separator: ",").contains { binding in
-                guard let arrow = binding.range(of: "->") else { return false }
-                return binding[..<arrow.lowerBound].trimmingCharacters(in: .whitespaces).hasSuffix(":\(port)")
+            let counts = f[1].split(separator: ",").contains { raw in
+                let binding = raw.trimmingCharacters(in: .whitespaces)
+                guard binding.hasSuffix("/tcp"), let arrow = binding.range(of: "->") else { return false }
+                let guestSide = String(binding[..<arrow.lowerBound])
+                guard let colon = guestSide.lastIndex(of: ":") else { return false }
+                let ports = guestSide[guestSide.index(after: colon)...].split(separator: "-").compactMap { Int($0) }
+                guard let low = ports.first, let high = ports.last, ports.count <= 2, (low...max(low, high)).contains(endpoint.port) else { return false }
+                return reaches(String(guestSide[..<colon]))
             }
-            if bound { return (f[0], f[2]) }
+            if counts, !found.contains(where: { $0.id == f[0] }) { found.append((f[0], f[2])) }
         }
-        return nil
+        switch found.count {
+        case 0: return .none
+        case 1: return .one(id: found[0].id, project: found[0].project)
+        default: return .ambiguous(found.map(\.id))
+        }
     }
 
     /// The part of a macOS guest's application log that the current start wrote. The log is one file across
@@ -121,16 +166,25 @@ extension CopyManager {
     /// Asks the guest which process serves a port, whether that is the instance's application, and for what that
     /// one process wrote since it started; in macOS also whether it was started with the capability shim.
     /// Nothing is started or changed.
-    func servingProcess(_ r: CopyRecord, session: GuestSSH, port: Int) -> ServingProcess {
+    func servingProcess(_ r: CopyRecord, session: GuestSSH, endpoint: GuestEndpoint) -> ServingProcess {
+        let port = endpoint.port
         switch r.kind {
         case .ubuntu:
             // The one container that publishes the port: the Compose project folder it belongs to, and its own
             // log since its current start. Another service of the same project says nothing about this one.
-            // Every container with its published ports: the one whose binding has this port on the guest's side
-            // is looked for here. (Docker's own `publish=` filter also matches the port inside a container.)
+            // Every container with its published ports: the one whose TCP binding has this port and a reachable
+            // address on the guest's side is looked for here. (Docker's own `publish=` filter also matches the
+            // port inside a container and any protocol.)
             let found = session.run("docker ps --format '{{.ID}}|{{.Ports}}|{{.Label \"com.docker.compose.project.working_dir\"}}'", timeout: 60)
             guard case .exited(0, let out, _) = found else { return ServingProcess() }
-            guard let container = CopyManager.publisher(of: port, in: out) else { return ServingProcess(application: false) }
+            let container: (id: String, project: String)
+            switch CopyManager.publisher(of: endpoint, in: out) {
+            case .none: return ServingProcess(application: false)
+            case .ambiguous(let ids):
+                // Two containers could answer there: which one did is not known, so neither's log is used.
+                return ServingProcess(unknown: "more than one container publishes TCP port \(port) on an address the measured one reaches (\(ids.joined(separator: ", "))), so the serving one cannot be told")
+            case .one(let id, let project): container = (id, project)
+            }
             guard container.project.hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
             // A container's log is its standard output and its standard error. They are merged in the guest, in
             // the order they were written, so the last statement of the log is the server's latest.
