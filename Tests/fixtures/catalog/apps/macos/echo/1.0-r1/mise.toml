@@ -1,0 +1,9 @@
+# A fixture application for the macOS guest.
+[env]
+_.file = ".env"
+
+[tasks.install]
+run = "true"
+
+[tasks.start]
+run = "exec nc -lk 127.0.0.1 ${ECHO_PORT:-8080}"

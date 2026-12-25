@@ -1,0 +1,329 @@
+import Foundation
+import Testing
+import UTMCore
+
+// What a host service does with UTMCore, from outside the repository's own package: only the library product,
+// its own adapter, registry and runner, and assertions on values, never on text printed for a person.
+
+@Suite struct DependencyGraph {
+    @Test func theResolvedGraphIsTheCoreAtThePinnedRevisionAndItsOneDependency() throws {
+        let manifest = try String(contentsOf: Scratch.package.appendingPathComponent("Package.swift"), encoding: .utf8)
+        let pinned = try #require(manifest.split(separator: "\n").first { $0.hasPrefix("let reviewedRevision") }?.split(separator: "\"").dropFirst().first.map(String.init))
+        let resolved = try JSONSerialization.jsonObject(with: Data(contentsOf: Scratch.package.appendingPathComponent("Package.resolved"))) as? [String: Any]
+        let pins = (resolved?["pins"] as? [[String: Any]]) ?? []
+        #expect(Set(pins.compactMap { $0["identity"] as? String }) == ["utm-cli", "tomldecoder"])
+        let core = pins.first { $0["identity"] as? String == "utm-cli" }?["state"] as? [String: Any]
+        #expect(core?["revision"] as? String == pinned)
+    }
+    @Test func onlyTheCoreIsLinked() {
+        // The nominal type descriptors of one type of each module, looked up in this test's own process.
+        let here = dlopen(nil, RTLD_NOW)
+        #expect(dlsym(here, "$s7UTMCore11CopyManagerCMn") != nil)            // UTMCore.CopyManager
+        #expect(dlsym(here, "$s8StockUTM14UTMApplicationVMn") == nil)        // StockUTM.UTMApplication
+        #expect(dlsym(here, "$s6UTMCLI9ArgumentsVMn") == nil)                // UTMCLI.Arguments
+    }
+}
+
+@Suite struct Verification {
+    @Test func aLocalArchiveIsVerifiedAgainstItsManifestAndPinsBeforeExtraction() throws {
+        let host = try Host()
+        #expect(host.base.origin == .downloadedArchive && host.base.guest == .ubuntu)
+        #expect(host.base.compared.contains("source image SHA-256") && host.base.compared.contains("archive entries"))
+        #expect(host.base.notCompared == ["archive SHA-256"])       // the caller pinned no archive digest, and that is said
+        #expect(host.base.pin.archiveSHA256 == host.base.archiveSHA256)
+        // The extracted bundle is sealed and described by a record next to it; verifying it again reads every file.
+        let again = try host.verifier.verifyLocal(bundle: host.base.bundleURL, pin: Scratch.pin)
+        #expect(again.treeSHA256 == host.base.treeSHA256)
+        #expect(FileManager.default.isWritableFile(atPath: host.base.bundleURL.appendingPathComponent("Data/disk.qcow2").path) == false)
+    }
+    @Test func aBadDigestIsRejectedAndNothingIsExtracted() throws {
+        let root = try Scratch.folder(), release = try Scratch.release(in: root)
+        let verifier = ArtifactVerifier(runner: SystemRunner())
+        // One changed byte of the archive.
+        let handle = try FileHandle(forUpdating: release.zip)
+        try handle.seek(toOffset: 200); try handle.write(contentsOf: Data([0xFF])); try handle.close()
+        #expect(kind { _ = try verifier.verifyArchive(release.zip, manifest: release.manifest, pin: Scratch.pin) } == .digestMismatch)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == ["\(Scratch.tag)-utm.zip", "\(Scratch.tag).manifest.json"])
+    }
+    @Test func aPinThatDiffersFromTheManifestIsADigestMismatch() throws {
+        let release = try Scratch.release(in: try Scratch.folder())
+        let verifier = ArtifactVerifier(runner: SystemRunner())
+        var other = Scratch.pin; other.sourceSHA256 = String(repeating: "9", count: 64)
+        #expect(kind { _ = try verifier.verifyArchive(release.zip, manifest: release.manifest, pin: other) } == .digestMismatch)
+        var pinned = Scratch.pin; pinned.archiveSHA256 = String(repeating: "0", count: 64)
+        #expect(kind { _ = try verifier.verifyArchive(release.zip, manifest: release.manifest, pin: pinned) } == .digestMismatch)
+        #expect(kind { _ = try verifier.verifyArchive(release.zip, manifest: release.manifest, pin: BasePin(os: .ubuntu, release: "26.04", revision: "r2")) } == .incompatible)
+        #expect(kind { _ = try verifier.verifyArchive(release.zip, manifest: release.manifest, pin: BasePin(os: .macos, release: "27", revision: "r1")) } == .incompatible)
+    }
+    @Test func aBundleThatChangedAfterItsVerificationIsRejected() throws {
+        let host = try Host()
+        let disk = host.base.bundleURL.appendingPathComponent("Data/disk.qcow2")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: disk.path)
+        try Data([1, 2, 3]).write(to: disk)
+        #expect(kind { _ = try host.verifier.verifyLocal(bundle: host.base.bundleURL, pin: Scratch.pin) } == .digestMismatch)
+    }
+    @Test func theFixturesAreReadAsPlainFiles() throws {
+        let catalog = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog"))
+        #expect(try catalog.bases().map(\.id) == ["ubuntu-26.04-arm64-r1", "macos-27-arm64-r1"])
+        #expect(try catalog.base("ubuntu-26.04-arm64-r1").sourceSHA256 == Scratch.sourceDigest)
+        let echo = try catalog.application(os: .ubuntu, id: "echo/1.0-r1")
+        #expect(echo.declared == ["ECHO_TEXT", "ECHO_PORT", "ECHO_EXTRA"])
+        #expect(kind { _ = try catalog.application(os: .ubuntu, id: "echo/9.9-r1") } == .missingData)
+        let manifest = try ReleaseManifest.load(Scratch.fixtures.appendingPathComponent("contracts/release-manifest.json")).manifest
+        #expect(manifest.tag == Scratch.tag)
+    }
+}
+
+@Suite struct Preparation {
+    @Test func thePlanIsDeterministicAndKeepsResourcesApartFromSettings() throws {
+        let host = try Host()
+        let echo = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog")).application(os: .ubuntu, id: "echo/1.0-r1")
+        let a = try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "x"]), b = try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "x"])
+        #expect(a == b && a.digest == b.digest)
+        #expect(a.resources == Resources(cpuCores: 2, memoryMiB: 2048) && a.settings == ["ECHO_EXTRA": "x"] && a.computeBackend == "vulkan-venus")
+        // Other settings: the same instance, another environment. Other resources: another plan.
+        let c = try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "y"])
+        #expect(c.identityDigest == a.identityDigest && c.digest != a.digest)
+        #expect(try host.plan("demo", cores: 4, application: echo, settings: ["ECHO_EXTRA": "x"]).identityDigest != a.identityDigest)
+        // Only the overridden key changes in the environment; the other default and every comment stay.
+        let environment = try #require(try c.environment())
+        #expect(environment.value("ECHO_EXTRA") == "y" && environment.value("ECHO_TEXT") == "hello" && environment.value("ECHO_PORT") == "8080")
+        #expect(environment.text.contains("# The text the service answers with."))
+    }
+    @Test func whatDoesNotGoTogetherIsRefusedBeforeAnythingIsMade() throws {
+        let host = try Host()
+        let catalog = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog"))
+        let forMac = try catalog.application(os: .macos, id: "echo/1.0-r1"), echo = try catalog.application(os: .ubuntu, id: "echo/1.0-r1")
+        #expect(kind { _ = try host.plan("demo", application: forMac) } == .incompatible)
+        #expect(kind { _ = try host.plan("demo", application: echo, settings: ["NOT_DECLARED": "1"]) } == .invalidInput)
+        #expect(kind { _ = try host.plan("demo", settings: ["ECHO_TEXT": "1"]) } == .invalidInput)       // a bare guest has no settings
+        #expect(kind { _ = try host.plan("demo", cores: 64) } == .invalidInput)
+        #expect(kind { _ = try host.plan("Not A Host Name") } == .invalidInput)
+        #expect(host.adapter.calls.isEmpty && host.registry.reservations == 0)
+    }
+    @Test func aPreparedInstanceHasItsOwnIdentityResourcesAndFirstBootImage() throws {
+        let host = try Host()
+        let before = try Digest.tree(host.base.bundleURL).digest
+        let record = try host.create("one")
+        #expect(host.adapter.count("import") == 1 && record.state == .ready && record.guest == .ubuntu)
+        let base = try BundleConfig(bundle: host.base.bundleURL), made = try BundleConfig(bundle: try host.adapter.registeredBundle(record.id))
+        #expect(made.name == "one" && made.uuid == record.id && made.uuid != base.uuid)
+        #expect(made.macAddresses == record.mac && Set(made.macAddresses).isDisjoint(with: base.macAddresses))
+        #expect(made.cpuCores == 2 && made.memoryMiB == 2048 && base.cpuCores == 4)
+        let port = try #require(record.sshPort)
+        #expect(made.forwards == [BundleConfig.Forward(hostAddress: "127.0.0.1", hostPort: port, guestPort: 22)] && base.forwards.isEmpty)
+        #expect(made.drives.count == 2 && made.drives[1].identifier == record.seedDrive && made.drives[1].readOnly)
+        // The registry holds exactly this identity, and the base is byte for byte what it was.
+        let kept = try #require(host.registry.kept["one"])
+        #expect(kept.hardware.uuid == record.id && kept.hardware.mac == record.mac && kept.instanceID == record.instanceID && kept.sshPort == port)
+        #expect(try Digest.tree(host.base.bundleURL).digest == before)
+        #expect(try host.manager.observe("one").identity == "matches")
+    }
+    @Test func twoInstancesShareNothing() throws {
+        let host = try Host()
+        let one = try host.create("one"), two = try host.create("two")
+        #expect(one.id != two.id && Set(one.mac).isDisjoint(with: two.mac) && one.instanceID != two.instanceID && one.sshPort != two.sshPort && one.seedDrive != two.seedDrive)
+        let a = try host.adapter.registeredBundle(one.id).appendingPathComponent("Data/disk.qcow2"), b = try host.adapter.registeredBundle(two.id).appendingPathComponent("Data/disk.qcow2")
+        try Data("written by one".utf8).write(to: a)                       // each has a writable disk of its own
+        #expect(try Data(contentsOf: b) != Data("written by one".utf8))
+    }
+}
+
+@Suite struct Identity {
+    @Test func aCollisionIsRejectedBeforeTheAdapterSeesTheInstance() throws {
+        let host = try Host()
+        let one = try host.create("one")
+        let taken = try #require(host.registry.kept["one"])
+        // The registry answers the next reservation with an identity that reuses a part of the first instance.
+        for (what, colliding) in [
+            ("hardware address", { (c: IdentityBinding) in IdentityBinding(name: c.name, guest: c.guest, instanceID: c.instanceID, hardware: HardwareIdentity(uuid: c.hardware.uuid, mac: taken.hardware.mac, machineIdentifier: ""), machineIdentifier: nil, seedDrive: c.seedDrive, sshPort: c.sshPort) }),
+            ("UTM identifier", { c in IdentityBinding(name: c.name, guest: c.guest, instanceID: c.instanceID, hardware: HardwareIdentity(uuid: taken.hardware.uuid, mac: c.hardware.mac, machineIdentifier: ""), machineIdentifier: nil, seedDrive: c.seedDrive, sshPort: c.sshPort) }),
+            ("first-boot instance identifier", { c in IdentityBinding(name: c.name, guest: c.guest, instanceID: taken.instanceID, hardware: c.hardware, machineIdentifier: nil, seedDrive: c.seedDrive, sshPort: c.sshPort) }),
+            ("loopback SSH port", { c in IdentityBinding(name: c.name, guest: c.guest, instanceID: c.instanceID, hardware: c.hardware, machineIdentifier: nil, seedDrive: c.seedDrive, sshPort: taken.sshPort) }),
+        ] as [(String, (IdentityBinding) -> IdentityBinding)] {
+            host.registry.answer = colliding
+            do { try host.create("two"); Issue.record("an instance with a reused \(what) was created") }
+            catch let e as UTMError { #expect(e.kind == .identityConflict, "\(what): \(e.message)") }
+            #expect(host.adapter.count("import") == 1 && host.adapter.machines.count == 1, "\(what)")
+            #expect(host.registry.kept["two"] == nil && !FileManager.default.fileExists(atPath: host.manager.directory("two").path), "\(what)")
+        }
+        // An identity inherited from the base, and one with a part missing, are refused the same way.
+        let base = try BundleConfig(bundle: host.base.bundleURL)
+        host.registry.answer = { c in IdentityBinding(name: c.name, guest: c.guest, instanceID: c.instanceID, hardware: HardwareIdentity(uuid: c.hardware.uuid, mac: base.macAddresses, machineIdentifier: ""), machineIdentifier: nil, seedDrive: c.seedDrive, sshPort: c.sshPort) }
+        #expect(kind { try host.create("two") } == .identityConflict)
+        host.registry.answer = { c in IdentityBinding(name: c.name, guest: c.guest, instanceID: "", hardware: c.hardware, machineIdentifier: nil, seedDrive: c.seedDrive, sshPort: c.sshPort) }
+        #expect(kind { try host.create("two") } == .identityConflict)
+        host.registry.answer = nil
+        #expect(try host.create("two").id != one.id)                    // and a clean identity is accepted
+    }
+    @Test func aRetryAfterAnInterruptionGetsTheSameIdentityAndNoSecondMachine() throws {
+        for step in ["planned", "staged", "imported"] {
+            let host = try Host()
+            host.manager.checkpoint = { if $0 == step { throw CopyManager.Interruption() } }
+            #expect(throws: CopyManager.Interruption.self) { try host.create("demo") }
+            let planned = try #require(host.registry.kept["demo"])
+            #expect(try host.manager.observe("demo").recorded == "creating")
+            #expect(kind { _ = try host.manager.start("demo", waitSeconds: 1) } == .other)          // an unfinished instance is not started
+            host.manager.checkpoint = { _ in }
+            let done = try host.create("demo")
+            #expect(done.state == .ready && done.id == planned.hardware.uuid && done.mac == planned.hardware.mac && done.instanceID == planned.instanceID && done.sshPort == planned.sshPort, "\(step)")
+            #expect(host.adapter.count("import") == 1 && host.adapter.machines.count == 1 && host.registry.kept.count == 1, "\(step)")
+            // The same call once more finds the finished instance and makes nothing.
+            #expect(try host.create("demo") == done && host.adapter.count("import") == 1, "\(step)")
+        }
+    }
+    @Test func aRecoveryTakesTheIdentityTheRegistryKept() throws {
+        // The host lost its local state; its registry still holds the instance's identity.
+        let host = try Host()
+        let kept = try Identities.generate(name: "demo", guest: .ubuntu, adapters: 1, takenPorts: [])
+        host.registry.kept["demo"] = kept
+        let record = try host.create("demo")
+        #expect(record.id == kept.hardware.uuid && record.mac == kept.hardware.mac && record.instanceID == kept.instanceID && record.sshPort == kept.sshPort && record.seedDrive == kept.seedDrive)
+    }
+    @Test func otherInputsUnderTheSameNameAreRefused() throws {
+        let host = try Host()
+        let record = try host.create("demo")
+        #expect(kind { _ = try host.manager.create(plan: try host.plan("demo", cores: 4), base: host.base) } == .conflictingInputs)
+        #expect(kind { _ = try host.manager.create(plan: try host.plan("demo", memory: 4096), base: host.base) } == .conflictingInputs)
+        let echo = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog")).application(os: .ubuntu, id: "echo/1.0-r1")
+        #expect(kind { _ = try host.manager.create(plan: try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "x"]), base: host.base) } == .conflictingInputs)
+        #expect(try host.manager.load("demo") == record && host.adapter.count("import") == 1)
+    }
+    @Test func aReplacementGetsANewIdentity() throws {
+        let host = try Host()
+        let first = try host.create("demo")
+        try host.manager.remove("demo")
+        #expect(host.registry.kept.isEmpty)
+        let second = try host.create("demo")
+        #expect(second.id != first.id && Set(second.mac).isDisjoint(with: first.mac) && second.instanceID != first.instanceID)
+    }
+}
+
+@Suite struct Lifecycle {
+    @Test func theLifecycleRunsThroughTheSuppliedAdapter() throws {
+        let host = try Host()
+        let record = try host.create("demo"), id = record.id
+        // Start: the adapter is asked once; the first boot is confirmed against the planned instance identifier.
+        let started = try host.manager.start("demo", waitSeconds: 5)
+        #expect(!started.alreadyRunning && started.firstBoot && started.address == "127.0.0.1" && started.port == record.sshPort && started.application == nil)
+        #expect(host.adapter.count("start") == 1 && host.runner.guestCommands.contains { $0.contains("cloud-init status --wait") })
+        // Start when running: nothing is started, and the first boot is not confirmed a second time.
+        let again = try host.manager.start("demo", waitSeconds: 5)
+        #expect(again.alreadyRunning && !again.firstBoot && host.adapter.count("start") == 1)
+        #expect(host.runner.guestCommands.filter { $0.contains("cloud-init status --wait") }.count == 1)
+        // Stop: the guest is asked and the adapter confirms. Stop when stopped succeeds and asks nothing.
+        #expect(try host.manager.stop("demo").graceful)
+        #expect(host.adapter.machines[id]?.status == "stopped" && host.adapter.count("stop") == 0)
+        #expect(try host.manager.stop("demo") == .alreadyStopped)
+        // Restart: stopped, confirmed, then started; the same identity and no second first boot.
+        _ = try host.manager.start("demo", waitSeconds: 5)
+        let around = try host.manager.restart("demo", waitSeconds: 5)
+        #expect(around.stop.graceful && !around.start.alreadyRunning && !around.start.firstBoot && host.adapter.count("start") == 3)
+        #expect(try host.manager.load("demo").instanceID == record.instanceID && try host.manager.observe("demo").identity == "matches")
+    }
+    @Test func aForcedShutdownNeedsExplicitPermission() throws {
+        let host = try Host()
+        let id = try host.create("demo").id
+        _ = try host.manager.start("demo", waitSeconds: 5)
+        host.runner.guestShutsDown = false                              // the guest ignores every request
+        #expect(kind { _ = try host.manager.stop("demo", graceSeconds: 2) } == .notPermitted)
+        #expect(host.adapter.machines[id]?.status == "started" && host.adapter.calls.filter { $0.hasPrefix("stop") } == ["stop \(id) request"])
+        // A restart does not start a machine that was not confirmed stopped.
+        #expect(kind { _ = try host.manager.restart("demo", waitSeconds: 5) } == .notPermitted)
+        #expect(host.adapter.count("start") == 1)
+        #expect(try host.manager.stop("demo", allowForce: true, graceSeconds: 2).wasForced)
+        #expect(host.adapter.machines[id]?.status == "stopped" && host.adapter.calls.last == "stop \(id) force")
+    }
+    @Test func resourcesAreReleasedOnlyAfterAConfirmedShutdown() throws {
+        let host = try Host()
+        let id = try host.create("demo").id
+        _ = try host.manager.start("demo", waitSeconds: 5)
+        let released = try host.manager.shutdownAndRelease("demo")
+        #expect(released.stop.graceful && released.observation.power == "stopped")
+        #expect(host.adapter.calls.last == "release \(id) while stopped")
+        // The instance, its storage and its identity are still there.
+        #expect(host.adapter.machines[id] != nil && host.registry.kept["demo"] != nil)
+    }
+    @Test func removalChecksTheSelectedInstanceAndLeavesEverythingElse() throws {
+        let host = try Host()
+        let one = try host.create("one"), two = try host.create("two")
+        let external = host.root.appendingPathComponent("models/model.bin")
+        try FileManager.default.createDirectory(at: external.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("external data".utf8).write(to: external)
+        let before = try Digest.tree(host.base.bundleURL).digest
+        // A running instance is not removed.
+        _ = try host.manager.start("one", waitSeconds: 5)
+        #expect(kind { try host.manager.remove("one") } == .state)
+        _ = try host.manager.stop("one")
+        // A machine under that identifier that no longer has the instance's identity is not this instance's to delete.
+        let held = try host.adapter.registeredBundle(two.id)
+        var config = try BundleConfig(bundle: held)
+        try config.apply(name: "two", uuid: two.id, mac: ["02:00:00:00:00:01"], machineIdentifier: nil)
+        try config.write(to: held)
+        #expect(kind { try host.manager.remove("two") } == .identityConflict)
+        #expect(host.adapter.machines[two.id] != nil && host.adapter.count("delete") == 0)
+        // A machine that was renamed is not this instance's either.
+        host.adapter.machines[one.id]?.name = "someone-else"
+        #expect(kind { try host.manager.remove("one") } == .other && host.adapter.count("delete") == 0)
+        host.adapter.machines[one.id]?.name = "one"
+        // The selected instance goes: its machine, its folder and its identity. Nothing else does.
+        try host.manager.remove("one")
+        #expect(host.adapter.calls.filter { $0.hasPrefix("delete") } == ["delete \(one.id)"])
+        #expect(host.adapter.machines[one.id] == nil && host.adapter.machines[two.id] != nil)
+        #expect(host.registry.kept["one"] == nil && host.registry.kept["two"] != nil)
+        #expect(!FileManager.default.fileExists(atPath: host.manager.directory("one").path) && FileManager.default.fileExists(atPath: host.manager.directory("two").path))
+        #expect(try Digest.tree(host.base.bundleURL).digest == before && try Data(contentsOf: external) == Data("external data".utf8))
+    }
+    @Test func discoveryAndReconciliationReportAndChangeNothing() throws {
+        let host = try Host()
+        let one = try host.create("one")
+        host.adapter.machines["FOREIGN"] = .init(name: "made-in-the-adapter", status: "stopped", bundle: host.root)
+        let found = try host.manager.discover()
+        #expect(found.first { $0.machine.id == one.id }?.instance == "one" && found.first { $0.machine.id == "FOREIGN" }?.instance == nil)
+        _ = try host.create("two")
+        host.adapter.machines.removeValue(forKey: one.id)                 // the adapter lost a machine
+        let r = try host.manager.reconcile(expected: ["one", "gone"])
+        #expect(r.missing == ["gone"] && r.unexpected == ["two"])
+        #expect(r.observed.map(\.name) == ["one"] && r.observed[0].power == "absent" && r.observed[0].identity == "absent")
+        #expect(host.adapter.count("delete") == 0 && host.adapter.count("import") == 2 && host.adapter.machines["FOREIGN"] != nil)
+    }
+}
+
+@Suite struct Readiness {
+    @Test func everyCheckIsReportedOnItsOwnAndUntestedIsNotFailed() throws {
+        let host = try Host()
+        _ = try host.create("demo")
+        let stopped = try host.manager.diagnose("demo")
+        #expect(stopped.results.map(\.check) == Diagnostics.checks)
+        #expect(stopped.result("boot")?.outcome == .failed)
+        for check in ["connectivity", "ssh", "storage", "service", "acceleration", "benchmark"] { #expect(stopped.result(check)?.outcome == .untested, "\(check)") }
+        _ = try host.manager.start("demo", waitSeconds: 5)
+        let running = try host.manager.diagnose("demo")
+        for check in ["boot", "connectivity", "ssh", "storage"] { #expect(running.result(check)?.outcome == .passed, "\(check)") }
+        #expect(running.result("storage")?.values["free_kib"] == "20465820")
+        #expect(running.result("service")?.outcome == .untested)           // a bare guest
+        #expect(running.result("acceleration")?.outcome == .failed)        // this stand-in guest offers a CPU renderer only
+        #expect(running.result("acceleration")?.values["deviceType"] == "PHYSICAL_DEVICE_TYPE_CPU")
+        #expect(running.result("benchmark")?.outcome == .untested)
+        // The result is data: it survives a round trip through JSON.
+        #expect(try JSONDecoder().decode(Diagnostics.self, from: try JSONEncoder().encode(running)) == running)
+    }
+}
+
+@Suite struct Invocations {
+    @Test func nothingOutsideTheCallersAdapterAndAFewSystemToolsIsInvoked() throws {
+        let host = try Host()
+        _ = try host.create("demo")
+        _ = try host.manager.start("demo", waitSeconds: 5)
+        _ = try host.manager.diagnose("demo")
+        _ = try host.manager.restart("demo", waitSeconds: 5)
+        _ = try host.manager.shutdownAndRelease("demo")
+        try host.manager.remove("demo")
+        let allowed: Set<String> = ["/usr/bin/zipinfo", "/usr/bin/unzip", "/bin/cp", "/usr/bin/hdiutil", "/usr/bin/ssh-keygen", "/usr/bin/ssh", "/usr/bin/nc"]
+        #expect(Set(host.runner.executables).isSubset(of: allowed), "\(Set(host.runner.executables).subtracting(allowed))")
+        #expect(!host.runner.executables.contains("/usr/bin/osascript") && !host.runner.executables.contains("/usr/bin/open"))
+        // Every machine operation went through the adapter the caller supplied, in this order.
+        let id = host.adapter.calls.first.map { String($0.dropFirst("import ".count)) } ?? ""
+        #expect(host.adapter.calls == ["import \(id)", "start \(id)", "start \(id)", "release \(id) while stopped", "delete \(id)"])
+    }
+}

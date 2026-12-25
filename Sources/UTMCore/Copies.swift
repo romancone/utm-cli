@@ -215,9 +215,10 @@ public final class CopyManager {
     }
     /// Thrown by `checkpoint` to stand for a creation that stops where it is: a killed process, a crash, a power
     /// cut. Nothing is cleaned up after it, exactly as nothing would be.
-    struct Interruption: Error {}
-    /// Called between the steps of a creation. Tests interrupt a creation here.
-    var checkpoint: (String) throws -> Void = { _ in }
+    public struct Interruption: Error { public init() {} }
+    /// Called between the steps of a creation: "planned", "key copied", "staged", "imported". A caller's tests
+    /// interrupt a creation here by throwing `Interruption`.
+    public var checkpoint: (String) throws -> Void = { _ in }
 
     /// A macOS copy of a sealed base with the base's own resources and no application: the plan is made here.
     @discardableResult
