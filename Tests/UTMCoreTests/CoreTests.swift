@@ -11,36 +11,54 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
     @Test func acceptsTheDocumentedDocument() throws {
         let dir = try Fixture.temporary()
         let loaded = try BuildConfig.load(try Fixture.writeConfig(Fixture.config, in: dir))
-        #expect(loaded.config.builder.metal_shim.commit.count == 40)
-        #expect(loaded.config.restore.build == "26C62")
+        #expect(loaded.pins.metal_shim.commit.count == 40 && loaded.pins.tools.uv.version == "1.0")
         #expect(Names.sha256(loaded.sha256))
     }
-    @Test func theBuildersOwnConfigurationIsValid() throws {
-        let loaded = try BuildConfig.load(Fixture.repository.appendingPathComponent("builder/macos/build.toml"))
-        #expect(loaded.config.restore.url.hasSuffix("_Restore.ipsw") && loaded.config.builder.tools.mise.url.hasPrefix("https://"))
+    @Test func theBuildersOwnConfigurationIsValidAndHoldsOnlyItsPins() throws {
+        let file = Fixture.repository.appendingPathComponent("builder/macos/build.toml")
+        let loaded = try BuildConfig.load(file)
+        #expect(loaded.pins.tools.mise.url.hasPrefix("https://") && loaded.pins.metal_shim.commit.count == 40)
+        // No restore image, Apple build, image digest or builder commit in it.
+        let text = Files.text(file) ?? ""
+        for foreign in [".ipsw", "[restore]", "26C62", "builder_commit"] { #expect(!text.contains(foreign)) }
     }
     @Test(arguments: [
-        (["builder", "metal_shim", "commit"], Optional<String>.none),          // no pin
-        (["builder", "metal_shim", "commit"], "main"),                         // a branch is not a pin
-        (["builder", "tools", "uv", "sha256"], "abc"),
-        (["builder", "tools", "mise", "archive_binary"], "../mise"),           // leaves the archive
-        (["builder", "tools", "mise", "url"], "http://example.invalid/mise"),
-        (["builder", "applications"], "llama.cpp"),                            // anything else
-        (["restore", "sha256"], "abc"),
-        (["restore", "url"], "https://example.invalid/a.img"),
-        (["restore", "build"], Optional<String>.none),
-        (["restore", "tools"], "mise"),                                        // a builder pin among the restore pins
+        (["metal_shim", "commit"], Optional<String>.none),          // a missing pin
+        (["tools", "uv"], Optional<String>.none),                   // a missing tool
+        (["tools", "mise", "sha256"], Optional<String>.none),
+        (["metal_shim", "commit"], "main"),                         // a branch is not a pin
+        (["tools", "uv", "sha256"], "abc"),
+        (["tools", "mise", "archive_binary"], "../mise"),           // leaves the archive
+        (["tools", "mise", "url"], "http://example.invalid/mise"),
+        (["applications"], "llama.cpp"),                            // anything else
         (["catalog"], "x"),
+        // The restore image and the builder's own commit are the caller's to name, not this file's.
+        (["restore", "url"], "https://example.invalid/a.ipsw"),
+        (["restore", "sha256"], String(repeating: "a", count: 64)),
+        (["build"], "26C62"),
+        (["builder", "commit"], String(repeating: "d", count: 40)),
     ])
     func refusesEverythingElse(path: [String], value: String?) throws {
         let dir = try Fixture.temporary()
         let file = try Fixture.writeConfig(Fixture.changed(path, to: value), in: dir)
         #expect(throws: UTMError.self) { try BuildConfig.load(file) }
     }
+    @Test func conflictingPinsAreRefused() throws {
+        let dir = try Fixture.temporary()
+        let valid = Files.text(try Fixture.writeConfig(Fixture.config, in: dir)) ?? ""
+        // The same pin twice with two values, and the same table twice.
+        for conflict in [valid.replacingOccurrences(of: "commit = ", with: "commit = \"\(String(repeating: "d", count: 40))\"\ncommit = "),
+                         valid + "\n[tools.uv]\nversion = \"2.0\"\n"] {
+            let file = dir.appendingPathComponent("conflict-\(UUID().uuidString).toml")
+            try conflict.write(to: file, atomically: true, encoding: .utf8)
+            #expect(throws: UTMError.self) { try BuildConfig.load(file) }
+        }
+    }
     @Test func aDocumentThatIsNotTOMLIsRefused() throws {
         let dir = try Fixture.temporary(), file = dir.appendingPathComponent("build.toml")
-        try "{\"restore\": {}}".write(to: file, atomically: true, encoding: .utf8)
+        try "{\"tools\": {}}".write(to: file, atomically: true, encoding: .utf8)
         #expect(throws: UTMError.self) { try BuildConfig.load(file) }
+        #expect(throws: UTMError.self) { try BuildConfig.load(dir.appendingPathComponent("absent.toml")) }
     }
     @Test func restoreIdentity() throws {
         #expect(throws: UTMError.self) { try RestoreSource(url: "http://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)) }
@@ -64,7 +82,8 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
 
 @Suite struct UnsafePaths {
     func request(inputs: URL, output: URL, work: URL?) throws -> BuildRequest {
-        var r = BuildRequest(configFile: inputs, revision: "r1", output: output, repository: Fixture.repository, executable: "/usr/bin/true")
+        var r = BuildRequest(restore: try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)),
+                             configFile: inputs, revision: "r1", output: output, repository: Fixture.repository, executable: "/usr/bin/true")
         r.work = work
         return r
     }
@@ -414,7 +433,8 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
     }
     @Test func aWorkspaceInsideTheOutputFolderIsRefused() throws {
         let dir = try Fixture.temporary()
-        var r = BuildRequest(configFile: try Fixture.writeConfig(Fixture.config, in: dir), revision: "r1", output: dir.appendingPathComponent("out"), repository: Fixture.repository, executable: "/usr/bin/true")
+        var r = BuildRequest(restore: try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)),
+                             configFile: try Fixture.writeConfig(Fixture.config, in: dir), revision: "r1", output: dir.appendingPathComponent("out"), repository: Fixture.repository, executable: "/usr/bin/true")
         r.work = dir.appendingPathComponent("out/logs")
         #expect(throws: UTMError.self) { try quietBuilder(dir).validate(r) }
         r.work = dir.appendingPathComponent("out/elsewhere/job")

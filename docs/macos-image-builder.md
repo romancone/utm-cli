@@ -4,7 +4,7 @@
 
 Everything stays on the Mac that built it. Apple's licence does not allow a macOS image to be passed on, so the builder writes no archive and nothing here is meant for publication: keep the restore image and every VM bundle private.
 
-`utm-cli` is a Swift program built with Swift Package Manager. It needs no catalog, no remote service, no account and asks no questions: the restore image and the pinned tools come from one file, `build.toml`, and the revision and output folder from the command line. Its one dependency is the TOML decoder that reads that file ([TOMLDecoder](https://github.com/dduan/TOMLDecoder) 0.4.5, MIT, pinned in `Package.resolved`).
+`utm-cli` is a Swift program built with Swift Package Manager. It needs no catalog, no remote service, no account and asks no questions: the restore image, the revision and the output folder are given on the command line, and what the builder adds to macOS is pinned in one file, `build.toml`. Its one dependency is the TOML decoder that reads that file ([TOMLDecoder](https://github.com/dduan/TOMLDecoder) 0.4.5, MIT, pinned in `Package.resolved`).
 
 | Part | Where | What it does |
 | --- | --- | --- |
@@ -42,48 +42,56 @@ The examples below call it as `utm-cli`; from the checkout that is `.build/relea
 ## Build
 
 ```bash
-utm-cli build macos --revision r1 --output ~/utm-data/images/macos-27-arm64/r1
+utm-cli build macos \
+  --restore-url https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw \
+  --build 26C62 \
+  --sha256 4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87 \
+  --revision r1 \
+  --output ~/utm-data/images/macos-27-arm64/r1
 ```
 
-`utm-cli --help` lists every option. The build reads `builder/macos/build.toml` of the checkout; `--config <file>` names another. The restore image is downloaded once into `~/utm-data/cache` (26 GB; an interrupted download resumes) and the workspace is in `~/utm-data/work`. `UTM_DATA` names another data folder; it moves the cache, the workspaces and the copies together. `--work` names another workspace for one build. The workspace is removed after a successful build, so `--work` must name a folder that does not exist yet or is empty, and the workspace and `--output` must be separate folders, neither inside the other; the build refuses anything else before it starts. It takes the workspace for itself before it downloads anything, and refuses one that another build holds. A restore image that is already in the cache under its file name is used after its digest is checked.
+`utm-cli --help` lists every option. The restore image is downloaded once into `~/utm-data/cache` (26 GB; an interrupted download resumes) and the workspace is in `~/utm-data/work`. `UTM_DATA` names another data folder; it moves the cache, the workspaces and the copies together. `--work` names another workspace for one build. The workspace is removed after a successful build, so `--work` must name a folder that does not exist yet or is empty, and the workspace and `--output` must be separate folders, neither inside the other; the build refuses anything else before it starts. It takes the workspace for itself before it downloads anything, and refuses one that another build holds. A restore image that is already in the cache under its file name is used after its digest is checked.
 
 ### The input contract
 
-One file, `build.toml`, holds every pin of a build. It keeps two kinds apart: `[restore]` says which macOS is installed, `[builder]` says what the builder adds to it. The command line adds only the revision (`--revision`) and where the result goes (`--output`). The file holds exactly these values, and the build refuses a document with any other key:
+A build has three kinds of input, and each comes from one place:
+
+| Input | Where it comes from |
+| --- | --- |
+| Which macOS is installed: Apple's restore image, its build and its SHA-256 | The command line: `--restore-url`, `--build`, `--sha256` |
+| What the builder adds to macOS: `mise`, `uv` and the Metal capability shim source, each pinned | One file, `build.toml` (`--config <file>`; by default `builder/macos/build.toml` of the checkout) |
+| The builder itself | The commit of the `utm-cli` checkout the caller runs. The manifest records it |
+
+The revision (`--revision`) and where the result goes (`--output`) are also on the command line. `build.toml` holds exactly these values, and the build refuses a document with any other key, a missing value or the same value twice:
 
 ```toml
-[restore]
-url = "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
-build = "26C62"
-sha256 = "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87"
-
-[builder.tools.mise]
+[tools.mise]
 version = "2026.12.14"
 url = "https://github.com/jdx/mise/releases/download/v2026.12.14/mise-v2026.12.14-macos-arm64.tar.gz"
 sha256 = "57ee48b83441b48cecab84b88037f114621befa97ec0b67eba05d10a63155548"
 archive_binary = "mise/bin/mise"
 
-[builder.tools.uv]
+[tools.uv]
 version = "0.14.0"
 url = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-apple-darwin.tar.gz"
 sha256 = "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"
 archive_binary = "uv-aarch64-apple-darwin/uv"
 
-[builder.metal_shim]
+[metal_shim]
 repository = "https://github.com/trycua/cua"
 commit = "043f13c29d1dd501f59e678696ab408d76ecd3e3"
 path = "libs/lume/metal-capability-shim"
 ```
 
-`restore.build` is checked against the installed guest and `restore.sha256` against the image before anything is installed. Each tool is one binary taken from its release archive after the archive's SHA-256 matched. The shim is pinned by its full commit. If the file comes from a Git checkout, the build records that commit and refuses uncommitted changes to the file; `--source-commit` records one explicitly.
+The file names no restore image, no macOS build and no builder commit, and the builder reads no catalog: whoever starts a build supplies those. Each tool is one binary taken from its release archive after the archive's SHA-256 matched. The shim is pinned by its full commit. If the file comes from a Git checkout, the build records that commit and refuses uncommitted changes to the file; `--source-commit` records one explicitly. The manifest records the restore image as given, the digest of `build.toml` and the builder's commit.
 
 ### What it does
 
-1. **Source.** Requires the restore image's SHA-256 to equal `restore.sha256`. Then it requires [Apple's restore catalog](https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml) to list `restore.build` at `restore.url` for virtual Macs (`VirtualMac2,1`) and the image's SHA-1 to equal the one listed for that address. Nothing is installed before both match. Apple lists only its current build, so an older image needs `--no-publisher-check`; the manifest says which check ran. `--check-source` stops here.
+1. **Source.** Requires the restore image's SHA-256 to equal `--sha256`. Then it requires [Apple's restore catalog](https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml) to list `--build` at `--restore-url` for virtual Macs (`VirtualMac2,1`) and the image's SHA-1 to equal the one listed for that address. Nothing is installed before both match. Apple lists only its current build, so an older image needs `--no-publisher-check`; the manifest says which check ran. `--check-source` stops here.
 2. **Tools.** Downloads the pinned `mise` and `uv` archives once and checks their digests.
 3. **Metal capability shim.** Fetches the pinned commit, runs the source's own `Scripts/build.sh` and `Scripts/verify.sh` on the Mac, and keeps the two libraries, the capability probe, their `SHA256SUMS`, the `LICENSE` and a `SOURCE` note. See [Metal capability shim](#metal-capability-shim).
 4. **Restore.** UTM creates an Apple virtual machine (4 cores, 6 GiB, 64 GiB disk by default) and installs macOS from the restore image.
-5. **Provisioning.** UTM's Guest Provisioning creates the console account `vmuser` with a throwaway 12-character password, automatic login and Remote Login, so Setup Assistant never appears. The build installs a throwaway SSH key and requires the guest to report `restore.build`.
+5. **Provisioning.** UTM's Guest Provisioning creates the console account `vmuser` with a throwaway 12-character password, automatic login and Remote Login, so Setup Assistant never appears. The build installs a throwaway SSH key and requires the guest to report `--build`.
 6. **Prepare.** Installs the first-boot service of the copies and its helpers, the guest firewall, `mise`, `uv` and the shim. It moves the account's secure token to a hidden, disabled helper account, so that each copy can give `vmuser` its own password. It turns off the lock after automatic login, the idle lock and sleep, and marks Setup Assistant seen.
 7. **Shim in the guest.** The library in the guest must have the digest of the one built in step 3. The capability probe runs without the shim and through the launcher; both answers go into the manifest. A failed probe is a warning, not a build failure, because it depends on [a setting of the Mac](#what-the-shim-needs-from-the-mac).
 8. **Self-test.** Runs the real first-boot service with a test seed, once without and once with Screen Sharing, logs in with the test key through the real SSH server, requires a password login to be refused, and removes what it created.
@@ -216,7 +224,7 @@ Results are in `results.tsv`, `shutdowns.txt` and `verify.log` in the report fol
 - **Private image.** The base holds macOS; keep it and its copies on the Mac that built it.
 - **Host setting.** The shim is effective only with the Mac's setting described [above](#what-the-shim-needs-from-the-mac). The builder does not change it.
 - **Private interfaces.** The shim relies on Metal implementation details that Apple may change in any release. Test each macOS version of the Mac and of the guest before relying on it.
-- **Restore catalog.** Apple lists only the current build. Later builds of the same image need `--no-publisher-check` and rely on `restore.sha256` alone.
+- **Restore catalog.** Apple lists only the current build. Later builds of the same image need `--no-publisher-check` and rely on `--sha256` alone.
 - **Compiler.** The shim's bytes depend on the Mac's compiler, so its digest differs between Macs with different Command Line Tools. The manifest records the compiler, the source digests and the result.
 - **Copies stop hard.** See `stop` above.
 - **No administrator copy.** Every copy has a standard account. A copy for development, with an administrator account and Apple's developer tools, is deferred.

@@ -8,9 +8,11 @@ Askpass.answerIfAsked()
 let usage = """
 utm-cli: a local macOS base for stock UTM on Apple Silicon, its copies and their verification
 
-  utm-cli build macos --revision <rN> --output <folder> [options]
-      --config <build.toml>  the build configuration: Apple's restore image ([restore]) and the builder's pins
-                             ([builder]: mise, uv, the Metal capability shim source)
+  utm-cli build macos --restore-url <url> --build <build> --sha256 <hex> --revision <rN> --output <folder> [options]
+      --restore-url <url>    macOS restore image (UniversalMac_*_Restore.ipsw) published by Apple
+      --build <build>        macOS build of that image, e.g. 26C62; checked against the installed guest
+      --sha256 <hex>         expected SHA-256 of the image; checked before anything is installed
+      --config <build.toml>  the builder's pins: mise, uv and the Metal capability shim source
                              (default builder/macos/build.toml of the checkout)
       --revision <rN>        image revision, e.g. r1
       --output <folder>      where the sealed bundle, the manifest and the logs are written
@@ -76,15 +78,15 @@ func requireUTM() throws {
 
 func buildCommand(_ argv: [String]) throws {
     guard argv.first == "macos" else { throw UTMError("usage: utm-cli build macos ... (utm-cli --help lists the options)", code: 2) }
-    let a = try Arguments(Array(argv.dropFirst()), options: ["config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"],
+    let a = try Arguments(Array(argv.dropFirst()), options: ["restore-url", "build", "sha256", "config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"],
                           flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source"])
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
+    let restore = try RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
     let repository = try findRepository(a.value("repository"))
     let configFile = a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
     let runner = SystemRunner(), data = DataRoot(), progress = StepLog()
     let builder = BaseBuilder(runner: runner, vm: UTMApplication(runner: runner), data: data, progress: progress)
     if a.flag("check-source") {
-        let restore = try BuildConfig.load(configFile).config.restore
         let image = try builder.verifiedRestoreImage(restore, publisherCheck: !a.flag("no-publisher-check"))
         say("restore image: \(image.check)")
         print("source ok  \(restore.sha256)  \(image.file.path)")
@@ -95,7 +97,7 @@ func buildCommand(_ argv: [String]) throws {
         guard let n = Int(v), n > 0 else { throw UTMError("--\(k) must be a number", code: 2) }
         return n
     }
-    var request = BuildRequest(configFile: configFile, revision: try a.required("revision"),
+    var request = BuildRequest(restore: restore, configFile: configFile, revision: try a.required("revision"),
                                output: URL(fileURLWithPath: try a.required("output")), repository: repository, executable: executablePath())
     request.work = a.value("work").map { URL(fileURLWithPath: $0) }
     request.keepWork = a.flag("keep-work"); request.keepFailedMachine = a.flag("keep-failed")

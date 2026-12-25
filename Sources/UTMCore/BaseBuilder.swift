@@ -2,7 +2,9 @@ import Foundation
 
 /// Everything one macOS base build is asked to do. All of it comes from the command line; there is no catalog.
 public struct BuildRequest {
-    /// build.toml: the restore image and the builder's pins.
+    /// Apple's restore image, named by the caller.
+    public var restore: RestoreSource
+    /// build.toml: the builder's pins.
     public var configFile: URL
     public var revision: String
     public var output: URL
@@ -17,8 +19,8 @@ public struct BuildRequest {
     public var repository: URL
     /// This executable, which also answers ssh's password prompt once (see Askpass).
     public var executable: String
-    public init(configFile: URL, revision: String, output: URL, repository: URL, executable: String) {
-        self.configFile = configFile; self.revision = revision; self.output = output; self.repository = repository; self.executable = executable
+    public init(restore: RestoreSource, configFile: URL, revision: String, output: URL, repository: URL, executable: String) {
+        self.restore = restore; self.configFile = configFile; self.revision = revision; self.output = output; self.repository = repository; self.executable = executable
     }
     public static let release = "27"
     public var name: String { "macos-\(BuildRequest.release)-arm64-\(revision)" }
@@ -61,7 +63,7 @@ public final class BaseBuilder {
     // MARK: Checks that need no machine
 
     /// Argument and path checks. Nothing is created, downloaded or started before these pass.
-    public func validate(_ request: BuildRequest) throws -> (config: BuildConfig, configDigest: String, work: URL, output: URL) {
+    public func validate(_ request: BuildRequest) throws -> (pins: BuilderPins, configDigest: String, work: URL, output: URL) {
         guard Names.revision(request.revision) else { throw UTMError("--revision must look like r1", code: 2) }
         guard request.diskGiB >= 32, request.memoryMiB >= 4096, request.cpuCores >= 2 else { throw UTMError("a macOS guest needs at least 32 GiB of disk, 4096 MiB of memory and 2 cores", code: 2) }
         let loaded = try BuildConfig.load(request.configFile)
@@ -72,7 +74,7 @@ public final class BaseBuilder {
             throw UTMError("\(existing.path) exists already; choose another --output", code: 2)
         }
         guard Files.isDirectory(request.guestAssets) else { throw UTMError("no guest assets at \(request.guestAssets.path); run utm-cli from its checkout or pass --repository") }
-        return (loaded.config, loaded.sha256, work, output)
+        return (loaded.pins, loaded.sha256, work, output)
     }
 
     /// The restore image in the cache: downloaded once, then equal to --sha256 and, unless told otherwise, to
@@ -86,10 +88,10 @@ public final class BaseBuilder {
             try runner.require("downloading the restore image (run again to resume)", "/usr/bin/curl", ["-fL", "--proto", "=https,file", "--retry", "3", "-C", "-", "-o", part.path, source.url], timeout: 6 * 3600)
             try FileManager.default.moveItem(at: part, to: file)
         }
-        progress.step("verifying the restore image against restore.sha256")
+        progress.step("verifying the restore image against --sha256")
         let got = try Digest.sha256(file)
-        guard got == source.sha256 else { throw UTMError("restore image digest \(got) does not match restore.sha256 \(source.sha256) (\(file.path)); nothing was installed") }
-        guard publisherCheck else { return (file, "equal to restore.sha256; Apple's restore catalog was not compared (--no-publisher-check)") }
+        guard got == source.sha256 else { throw UTMError("restore image digest \(got) does not match --sha256 \(source.sha256) (\(file.path)); nothing was installed") }
+        guard publisherCheck else { return (file, "equal to --sha256; Apple's restore catalog was not compared (--no-publisher-check)") }
         let list: Data
         if let catalog { list = catalog } else {
             let r = try runner.require("reading Apple's restore catalog (use --no-publisher-check for an image Apple no longer lists)", "/usr/bin/curl", ["-fsS", "--proto", "=https", AppleRestoreCatalog.address], timeout: 120)
@@ -99,7 +101,7 @@ public final class BaseBuilder {
             throw UTMError("Apple's restore catalog does not list build \(source.build) at this address for virtual Macs (use --no-publisher-check for an image Apple no longer lists)")
         }
         guard try Digest.sha1(file) == listed else { throw UTMError("the restore image does not have the SHA-1 Apple's catalog lists for build \(source.build)") }
-        return (file, "equal to restore.sha256; build, address and SHA-1 equal to Apple's restore catalog for \(AppleRestoreCatalog.virtualMac) at \(AppleRestoreCatalog.address), fetched at build time")
+        return (file, "equal to --sha256; build, address and SHA-1 equal to Apple's restore catalog for \(AppleRestoreCatalog.virtualMac) at \(AppleRestoreCatalog.address), fetched at build time")
     }
 
     func cachedTool(_ name: String, _ tool: BuilderPins.Tool) throws -> URL {
@@ -117,7 +119,7 @@ public final class BaseBuilder {
 
     public func build(_ request: BuildRequest) throws -> BuildResult {
         let checked = try validate(request)
-        let inputs = checked.config.builder, restore = checked.config.restore, output = checked.output
+        let inputs = checked.pins, restore = request.restore, output = checked.output
         guard runner.run("/usr/bin/sw_vers", ["-productVersion"]).out.split(separator: ".").first.flatMap({ Int($0) }) ?? 0 >= 27 else {
             throw UTMError("macOS guests with Guest Provisioning need macOS 27 or later on this Mac")
         }
@@ -219,7 +221,7 @@ public final class BaseBuilder {
         let guestVersion = try ssh.require("reading the guest version", "sw_vers -productVersion")
         let guestBuild = try ssh.require("reading the guest build", "sw_vers -buildVersion")
         let guestModel = try ssh.require("reading the guest model", "sysctl -n hw.model")
-        guard guestBuild == restore.build else { throw UTMError("the installed guest reports build '\(guestBuild)', not restore.build \(restore.build)") }
+        guard guestBuild == restore.build else { throw UTMError("the installed guest reports build '\(guestBuild)', not --build \(restore.build)") }
         guard guestVersion.split(separator: ".").first.map(String.init) == BuildRequest.release else { throw UTMError("the installed guest reports macOS \(guestVersion), not release \(BuildRequest.release)") }
         progress.step("guest: macOS \(guestVersion) (\(guestBuild)), \(guestModel), at \(ip)")
 

@@ -84,11 +84,8 @@ enum Fixture {
                   "uv": ["version": "1.0", "url": "https://example.invalid/uv.tar.gz", "sha256": String(repeating: "b", count: 64), "archive_binary": "uv/uv"]],
         "metal_shim": ["repository": "https://example.invalid/shim", "commit": String(repeating: "c", count: 40), "path": "libs/shim"],
     ]
-    /// build.toml as a tree: [restore] and [builder].
-    static let config: [String: Any] = [
-        "restore": ["url": "https://example.invalid/a.ipsw", "build": "26C62", "sha256": String(repeating: "a", count: 64)],
-        "builder": pins,
-    ]
+    /// build.toml as a tree.
+    static let config: [String: Any] = pins
     /// Writes a tree of tables and strings as TOML.
     static func writeConfig(_ object: [String: Any], in folder: URL) throws -> URL {
         var out = ""
