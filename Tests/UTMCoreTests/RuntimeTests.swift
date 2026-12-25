@@ -504,7 +504,8 @@ enum Shared {
             if exe == "/usr/sbin/ioreg" { return ProcessResult(status: 0, stdout: "\"Device Utilization %\"=93") }
             if exe == "/usr/bin/ssh", let c = args.last {
                 if c.hasPrefix("curl -sS -m 30 ") { return ProcessResult(status: 0, stdout: "{\"timings\":{\"predicted_per_second\":60}}\n200 1.0") }
-                if c.contains("lsof -nP -iTCP:8081") { return ProcessResult(status: 0, stdout: serving + "\n") }
+                if c.contains("lsof -nP -iTCP:8081") { return ProcessResult(status: 0, stdout: serving.isEmpty ? "" : "p772\nf3\ntIPv4\nn127.0.0.1:8081\n") }
+                if c.hasPrefix("l=772;") { return ProcessResult(status: 0, stdout: serving + "\n") }
                 if c.contains("utm-base-app.log") { return ProcessResult(status: 0, stdout: shimLog) }
             }
             return original(exe, args)
@@ -619,6 +620,69 @@ enum Shared {
         let v4 = m.servingProcess(record, session: session, endpoint: try #require(CopyManager.guestLocal("http://127.0.0.1:8080/completion")))
         #expect(v4.application == true && v4.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
         #expect(m.servingProcess(record, session: session, endpoint: try #require(CopyManager.guestLocal("http://[::1]:8080/completion"))).application == false)
+    }
+    static func listening(_ address: CopyManager.GuestEndpoint.Loopback, _ port: Int, _ listing: String) -> CopyManager.Listener {
+        CopyManager.listener(of: CopyManager.GuestEndpoint(address: address, port: port), in: listing)
+    }
+    @Test func aMacOSListenerIsMatchedByItsAddressAndPort() {
+        // What a real guest prints for the application's server.
+        let real = "p772\nf3\ntIPv4\nn127.0.0.1:8080\n"
+        #expect(Self.listening(.v4, 8080, real) == .one(772) && Self.listening(.either, 8080, real) == .one(772))
+        #expect(Self.listening(.v6, 8080, real) == .none && Self.listening(.v4, 8081, real) == .none && Self.listening(.v4, 8080, "") == .none)
+        // Two processes on the same port and different addresses: each address reaches its own process, and
+        // the first one listed is not simply taken.
+        let two = "p900\nf4\ntIPv4\nn127.0.0.2:8080\np772\nf3\ntIPv4\nn127.0.0.1:8080\np650\nf7\ntIPv6\nn[::1]:8080\n"
+        #expect(Self.listening(.v4, 8080, two) == .one(772))
+        #expect(Self.listening(.v6, 8080, two) == .one(650))
+        // "localhost" can mean either loopback address, and two different processes answer on them: no answer.
+        #expect(Self.listening(.either, 8080, two) == .ambiguous([772, 650]))
+        // Another loopback address or another address of the guest is another endpoint.
+        #expect(Self.listening(.v4, 8080, "p900\nf4\ntIPv4\nn127.0.0.2:8080\n") == .none)
+        #expect(Self.listening(.v4, 8080, "p901\nf4\ntIPv4\nn192.0.2.10:8080\n") == .none)
+        // Every address of the family reaches the loopback address of that family, and of that family only.
+        #expect(Self.listening(.v4, 8080, "p10\nf4\ntIPv4\nn*:8080\n") == .one(10) && Self.listening(.v6, 8080, "p10\nf4\ntIPv4\nn*:8080\n") == .none)
+        #expect(Self.listening(.v6, 8080, "p11\nf5\ntIPv6\nn*:8080\n") == .one(11) && Self.listening(.v4, 8080, "p11\nf5\ntIPv6\nn*:8080\n") == .none)
+        // One process with a socket for each family is one process; a port that only ends alike does not match.
+        #expect(Self.listening(.either, 8080, "p12\nf4\ntIPv4\nn*:8080\nf5\ntIPv6\nn*:8080\n") == .one(12))
+        #expect(Self.listening(.v4, 80, real) == .none && Self.listening(.v4, 18080, real) == .none)
+        // Two processes that both count for one address are ambiguous, for example workers sharing a socket.
+        #expect(Self.listening(.v4, 8080, "p20\nf3\ntIPv4\nn127.0.0.1:8080\np21\nf3\ntIPv4\nn127.0.0.1:8080\n") == .ambiguous([20, 21]))
+        #expect(Self.listening(.v4, 8080, "p30\nf3\ntIPv4\nn127.0.0.1:8080\np31\nf4\ntIPv4\nn*:8080\n") == .ambiguous([30, 31]))
+    }
+    @Test func aMacOSWorkloadIsReadFromTheProcessThatListensOnTheMeasuredAddress() throws {
+        let dir = try Fixture.temporary(), vm = FakeUTM(), guest = Shared.Guest()
+        let m = CopyManager(runner: guest.runner, vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        let record = CopyRecord(state: .ready, name: "demo", id: "X", screenSharing: false, base: "/b.utm", baseDigest: "d", mac: ["02:00:00:00:00:01"], machineIdentifier: "m", plannedMachineIdentifier: nil,
+                                instanceID: "i", baseIdentity: HardwareIdentity(uuid: "B", mac: ["02:00:00:00:00:02"], machineIdentifier: "n"), created: "", address: "192.0.2.9", seedAttached: true, tunnel: nil,
+                                guest: .macos)
+        let session = GuestSSH(user: "vmuser", host: "192.0.2.9", key: dir, knownHosts: dir, runner: guest.runner)
+        let shimLog = "[start] $ run\n" + (try Self.log("macos-shim").joined(separator: "\n")) + "\n"
+        // The application's server on 127.0.0.1 and a server started by hand on ::1, listed first.
+        let listing = "p650\nf7\ntIPv6\nn[::1]:8080\np772\nf3\ntIPv4\nn127.0.0.1:8080\n"
+        guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 0, stdout: listing)),
+                         ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes\n")),
+                         ("l=650;", ProcessResult(status: 0, stdout: "application=no shim=no\n")),
+                         ("utm-base-app.log", ProcessResult(status: 0, stdout: shimLog))]
+        func endpoint(_ url: String) throws -> CopyManager.GuestEndpoint { try #require(CopyManager.guestLocal(url)) }
+        // By its exact address the application's process is found, though another process is listed first.
+        let v4 = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/completion"))
+        #expect(v4.application == true && v4.shim == true && v4.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
+        #expect(guest.commands.contains { $0.hasPrefix("l=772;") } && !guest.commands.contains { $0.hasPrefix("l=650;") })
+        // The other address reaches the other process, which is not the application.
+        let v6 = m.servingProcess(record, session: session, endpoint: try endpoint("http://[::1]:8080/completion"))
+        #expect(v6.application == false && v6.log == nil)
+        // By name either could answer: unverified with the reason, and neither process nor the log is asked.
+        let asked = guest.commands.count
+        let byName = m.servingProcess(record, session: session, endpoint: try endpoint("http://localhost:8080/completion"))
+        #expect(byName.application == nil && byName.log == nil && byName.unknown?.contains("more than one process listens on TCP port 8080") == true)
+        #expect(guest.commands.count == asked + 1)                  // the listing, and nothing after it
+        let seen = ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: byName.application, shimLoaded: byName.shim, log: byName.log ?? [], gpuMean: 95, servingUnknown: byName.unknown))
+        #expect(seen.observed == "unverified" && seen.basis.last?.contains("process 650, 772") == true)
+        // Nothing listens, and the guest cannot be asked.
+        guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 0, stdout: ""))]
+        #expect(m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/")).application == false)
+        guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 255, stderr: "Connection closed"))]
+        #expect(m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/")).application == nil)
     }
     @Test func onlyTheCurrentStartOfAMacOSLogCounts() throws {
         let shim = try Self.log("macos-shim")

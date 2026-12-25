@@ -156,6 +156,49 @@ extension CopyManager {
         }
     }
 
+    /// Which process answers on an endpoint.
+    enum Listener: Equatable {
+        case none                       // no process the guest's owner can see listens there
+        case one(Int)
+        case ambiguous([Int])           // more than one process could: their identifiers
+    }
+    /// The process that answers a TCP request to an endpoint of a macOS guest, from the field output of
+    /// `lsof -nP -iTCP:<port> -sTCP:LISTEN -F pnt`: a line "p<pid>" for each process, then for each of its
+    /// listening sockets "t<IPv4 or IPv6>" and "n<address>:<port>". A socket counts when its port is the
+    /// endpoint's and its address is one the endpoint's address reaches: the same loopback address, or every
+    /// address of that family ("*"). A socket on another address, another loopback address included, and a
+    /// socket of the other family never count: an IPv6 socket on every address is not taken to answer an IPv4
+    /// request, so a listener that could only be reached that way is reported as none. More than one process
+    /// that counts is no answer, also when several processes share one socket.
+    static func listener(of endpoint: GuestEndpoint, in listing: String) -> Listener {
+        var pid: Int?, family = "", found: [Int] = []
+        for line in listing.split(separator: "\n") {
+            let value = String(line.dropFirst())
+            switch line.first {
+            case "p": pid = Int(value); family = ""
+            case "t": family = value
+            case "n":
+                guard let pid, let colon = value.lastIndex(of: ":"), Int(value[value.index(after: colon)...]) == endpoint.port else { continue }
+                let address = String(value[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                let v4 = family == "IPv4" && (address == "127.0.0.1" || address == "*")
+                let v6 = family == "IPv6" && (address == "::1" || address == "*")
+                let counts: Bool
+                switch endpoint.address {
+                case .v4: counts = v4
+                case .v6: counts = v6
+                case .either: counts = v4 || v6
+                }
+                if counts, !found.contains(pid) { found.append(pid) }
+            default: continue
+            }
+        }
+        switch found.count {
+        case 0: return .none
+        case 1: return .one(found[0])
+        default: return .ambiguous(found)
+        }
+    }
+
     /// The part of a macOS guest's application log that the current start wrote. The log is one file across
     /// every start, and the base starts an application with `mise run start`, which announces each run with a
     /// line "[start] $ …": what follows the last such line is the current start. A log without that line does
@@ -194,11 +237,22 @@ extension CopyManager {
                   case .exited(0, let log, _) = session.run("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' \(container.id))\" \(container.id) 2>&1", timeout: 120) else { return ServingProcess(application: true) }
             return ServingProcess(application: true, log: log.split(separator: "\n").map(String.init))
         case .macos:
-            // The listener, whether the application's launchd job is among its ancestors, and whether it was
+            // Every TCP listener on the port, with the address each listens on. No listener is not an error.
+            let listed = session.run("lsof -nP -iTCP:\(port) -sTCP:LISTEN -F pnt 2>/dev/null; true", timeout: 60)
+            guard case .exited(0, let listing, _) = listed else { return ServingProcess() }
+            let pid: Int
+            switch CopyManager.listener(of: endpoint, in: listing) {
+            case .none: return ServingProcess(application: false)
+            case .ambiguous(let pids):
+                // Two processes could answer there: which one did is not known, so no log is used.
+                return ServingProcess(unknown: "more than one process listens on TCP port \(port) on an address the measured one reaches (process \(pids.map(String.init).joined(separator: ", "))), so the serving one cannot be told")
+            case .one(let found): pid = found
+            }
+            // That one process: whether the application's launchd job is among its ancestors, and whether it was
             // started with the shim library inserted. The application's log is one process's log there.
-            let command = "l=$(lsof -nP -iTCP:\(port) -sTCP:LISTEN -t 2>/dev/null | head -1); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
+            let command = "l=\(pid); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
                 + "a=no; p=$l; for i in 1 2 3 4 5 6; do [ -n \"$p\" ] || break; [ \"$p\" = \"$j\" ] && a=yes; p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d ' '); done; "
-                + "[ -n \"$l\" ] || a=none; s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; echo application=$a shim=$s"
+                + "s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; echo application=$a shim=$s"
             guard case .exited(0, let out, _) = session.run(command, timeout: 60) else { return ServingProcess() }
             let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
             if fields.contains("application=yes") {
@@ -207,7 +261,7 @@ extension CopyManager {
                 if case .exited(0, let text, _) = log { lines = CopyManager.currentStart(text.split(separator: "\n").map(String.init)) }
                 return ServingProcess(application: true, shim: fields.contains("shim=yes"), log: lines)
             }
-            return fields.contains("application=no") || fields.contains("application=none") ? ServingProcess(application: false) : ServingProcess()
+            return fields.contains("application=no") ? ServingProcess(application: false) : ServingProcess()
         }
     }
 }
