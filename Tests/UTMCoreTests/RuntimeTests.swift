@@ -350,6 +350,18 @@ enum Shared {
         s.guest.answers = [("mktemp", ProcessResult(status: 1, stderr: "Read-only file system"))]
         #expect(try s.m.diagnose("demo").result("storage")?.outcome == .failed)
     }
+    @Test func aServiceThatStillRunsOldSettingsDoesNotPass() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        s.guest.answers = [("launchctl print", ProcessResult(status: 0, stdout: "running\n"))]
+        #expect(try s.m.diagnose("demo").result("service")?.outcome == .passed)
+        // The settings change while the hand-over fails: the old service keeps running, and that is not a pass.
+        s.guest.answers.append(("utm-app-select", ProcessResult(status: 1, stderr: "install failed")))
+        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["ECHO_PORT": "9009"]) } != nil)
+        let stale = try #require(try s.m.diagnose("demo").result("service"))
+        #expect(stale.outcome == .failed && (stale.detail.contains("has not been handed") || stale.detail.contains("not taken them yet")))
+    }
     @Test func aStoppedInstanceTakesItsSettingsAtTheNextStart() throws {
         let s = try Setup()
         _ = try s.create("demo")
@@ -468,6 +480,9 @@ enum Shared {
         #expect(try Self.seen(.macos, "macos-shim", shim: true, gpu: nil).observed == "unverified")
         #expect(try Self.seen(.ubuntu, "ubuntu-venus", gpu: nil).observed == "unverified")
         #expect(try Self.seen(.ubuntu, "ubuntu-venus", gpu: 3).observed == "unverified")
+        // Stock Metal needs the same GPU observation as the other GPU paths.
+        #expect(try Self.seen(.macos, "macos-stock", shim: false, gpu: nil).observed == "unverified")
+        #expect(try Self.seen(.macos, "macos-stock", shim: false, gpu: 0).observed == "unverified")
         // A log of the other guest's device, and a log that says nothing about placement.
         #expect(try Self.seen(.ubuntu, "macos-shim", gpu: 94).observed == "unverified")
         #expect(try Self.seen(.macos, "ubuntu-venus", shim: true, gpu: 94).observed == "unverified")
@@ -508,6 +523,17 @@ enum Shared {
         // Nobody could be asked.
         serving = ""
         #expect(try s.m.benchmark("demo", request: request).backend.observed == "unverified")
+        // An address on another host is not the guest's to describe, whatever runs locally on that port.
+        serving = "application=yes shim=yes"
+        request.url = "http://other-host:8081/completion"
+        let elsewhere = try s.m.benchmark("demo", request: request)
+        #expect(elsewhere.backend.observed == "unverified" && elsewhere.backend.basis.last?.contains("not an address inside the guest") == true)
+    }
+    @Test func onlyAnAddressInsideTheGuestIsTiedToAProcess() {
+        #expect(CopyManager.guestLocal("http://127.0.0.1:8080/completion") == 8080 && CopyManager.guestLocal("http://localhost/health") == 80)
+        #expect(CopyManager.guestLocal("https://127.0.0.1/x") == 443 && CopyManager.guestLocal("http://[::1]:9000/") == 9000)
+        #expect(CopyManager.guestLocal("http://other-host:8081/") == nil && CopyManager.guestLocal("http://192.0.2.7:8080/") == nil)
+        #expect(CopyManager.guestLocal("ftp://127.0.0.1/") == nil && CopyManager.guestLocal("not a url") == nil)
     }
 }
 
@@ -617,6 +643,10 @@ enum Shared {
             }
         }
         #expect(Shared.kind { _ = try Shared.catalog().pinnedBuild("ubuntu-26.04-arm64-r1") } == .incompatible)
+        // Every value is one shell argument: a catalog folder or an output folder with a space stays whole.
+        let spaced = CatalogSnapshot.PinnedBuild(base: build.base, revision: build.revision, source: build.source, config: URL(fileURLWithPath: "/tmp/my catalog/build.toml"))
+        let line = spaced.commands(output: "/Volumes/My Disk/out")[1]
+        #expect(line.contains("--config '/tmp/my catalog/build.toml'") && line.contains("--output '/Volumes/My Disk/out'") && line.contains("--build 26C62 "))
     }
 }
 

@@ -214,8 +214,10 @@ public struct CatalogSnapshot {
         /// The commands that build this base with the pinned builder, which takes its inputs as explicit values.
         public func commands(output: String?) -> [String] {
             let short = String(source.builder_commit.prefix(7))
-            return ["  git clone \(source.builder) utm-cli-\(short) && cd utm-cli-\(short) && git checkout \(source.builder_commit) && swift build -c release",
-                    "  .build/release/utm-cli build macos --restore-url \(source.url) --build \(source.build) --sha256 \(source.sha256) --config \(config.path) --revision \(revision) --output \(output ?? "<folder>")"]
+            // Every value is one argument for the shell that runs the line, whatever it contains.
+            func q(_ v: String) -> String { v.range(of: "^[A-Za-z0-9_@%+=:,./-]+\\z", options: .regularExpression) != nil ? v : ShellQuote.quote(v) }
+            return ["  git clone \(q(source.builder)) utm-cli-\(short) && cd utm-cli-\(short) && git checkout \(q(source.builder_commit)) && swift build -c release",
+                    "  .build/release/utm-cli build macos --restore-url \(q(source.url)) --build \(q(source.build)) --sha256 \(q(source.sha256)) --config \(q(config.path)) --revision \(q(revision)) --output \(output.map(q) ?? "<folder>")"]
         }
     }
     public func pinnedBuild(_ id: String) throws -> PinnedBuild {

@@ -28,8 +28,10 @@ public struct BackendEvidence: Equatable {
 }
 
 public extension ObservedBackend {
-    /// A GPU path counts as used only when the Mac's GPU was seen working meanwhile.
-    static let busyPercent = 30.0
+    /// A GPU path, with the shim, without it or through Venus, counts as used only when the Mac's GPU was seen
+    /// working meanwhile. Measured on the tested Mac: about 1% to 12% during a CPU-only run, 26% to 27% on stock
+    /// Metal, 84% and more on the two accelerated paths.
+    static let busyPercent = 20.0
 
     /// Names the backend from what was seen, and says "unverified" whenever one of the needed observations is
     /// missing or they do not agree. The log is read for what a server says about itself when it loads a model:
@@ -67,35 +69,61 @@ public extension ObservedBackend {
         case .macos:
             guard device.line.contains("MTL") else { return unverified("the device is not a Metal device", basis) }
             guard let shim = e.shimLoaded else { return unverified("it could not be found out whether the serving process has the capability shim loaded", basis) }
-            guard shim else { return ObservedBackend(observed: metal, basis: basis + ["the serving process does not have the capability shim loaded"]) }
-            basis.append("the serving process has the capability shim loaded")
+            basis.append(shim ? "the serving process has the capability shim loaded" : "the serving process does not have the capability shim loaded")
             guard let g = e.gpuMean else { return unverified("the load of the Mac's GPU could not be read", basis) }
             guard g >= busyPercent else { return unverified("the Mac's GPU was only \(Int(g.rounded()))% busy", basis) }
-            return ObservedBackend(observed: metalShim, basis: basis)
+            return ObservedBackend(observed: shim ? metalShim : metal, basis: basis)
         }
     }
 }
 
+/// The process that answers on a measured address, as far as the guest could say.
+struct ServingProcess {
+    var application: Bool?      // whether it is the instance's application; nil: it could not be found out
+    var shim: Bool?             // macOS: whether it was started with the capability shim
+    var log: [String]?          // what that process itself wrote since it started; nil: not read
+}
+
 extension CopyManager {
-    /// Asks the guest which process serves a port and whether that is the instance's application; in macOS also
-    /// whether that process was started with the capability shim. Nothing is started or changed.
-    func servingProcess(_ r: CopyRecord, session: GuestSSH, port: Int) -> (application: Bool?, shim: Bool?) {
-        let command: String
+    /// Whether an address is one inside the guest itself, and its port. Only such an address can be tied to a
+    /// process of the guest; a workload behind any other host is not the guest's to describe.
+    static func guestLocal(_ url: String) -> Int? {
+        guard let c = URLComponents(string: url), let scheme = c.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = c.host?.lowercased(), ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) else { return nil }
+        return c.port ?? (scheme == "https" ? 443 : 80)
+    }
+
+    /// Asks the guest which process serves a port, whether that is the instance's application, and for what that
+    /// one process wrote since it started; in macOS also whether it was started with the capability shim.
+    /// Nothing is started or changed.
+    func servingProcess(_ r: CopyRecord, session: GuestSSH, port: Int) -> ServingProcess {
         switch r.kind {
         case .ubuntu:
-            // The container that publishes the port, and the Compose project folder it belongs to.
-            command = "d=$(docker ps --filter publish=\(port) --format '{{.Label \"com.docker.compose.project.working_dir\"}}' | head -1); case \"$d\" in */.local/share/utm-cli/application) echo application=yes;; *) echo application=no;; esac"
+            // The one container that publishes the port: the Compose project folder it belongs to, and its own
+            // log since its current start. Another service of the same project says nothing about this one.
+            let found = session.run("docker ps --filter publish=\(port) --format '{{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}' | head -1", timeout: 60)
+            guard case .exited(0, let out, _) = found else { return ServingProcess() }
+            let fields = out.split(separator: " ").map(String.init)
+            guard fields.count == 2, fields[1].hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
+            guard fields[0].range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
+                  case .exited(0, let log, let errors) = session.run("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' \(fields[0]))\" \(fields[0])", timeout: 120) else { return ServingProcess(application: true) }
+            // A container's log is its standard output and its standard error; both are the server's own words.
+            return ServingProcess(application: true, log: (log + errors).split(separator: "\n").map(String.init))
         case .macos:
             // The listener, whether the application's launchd job is among its ancestors, and whether it was
-            // started with the shim library inserted.
-            command = "l=$(lsof -nP -iTCP:\(port) -sTCP:LISTEN -t 2>/dev/null | head -1); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
+            // started with the shim library inserted. The application's log is one process's log there.
+            let command = "l=$(lsof -nP -iTCP:\(port) -sTCP:LISTEN -t 2>/dev/null | head -1); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
                 + "a=no; p=$l; for i in 1 2 3 4 5 6; do [ -n \"$p\" ] || break; [ \"$p\" = \"$j\" ] && a=yes; p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d ' '); done; "
                 + "[ -n \"$l\" ] || a=none; s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; echo application=$a shim=$s"
+            guard case .exited(0, let out, _) = session.run(command, timeout: 60) else { return ServingProcess() }
+            let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+            if fields.contains("application=yes") {
+                let log = session.run("cat Library/Logs/utm-base-app.log", timeout: 120)
+                var lines: [String]?
+                if case .exited(0, let text, _) = log { lines = text.split(separator: "\n").map(String.init) }
+                return ServingProcess(application: true, shim: fields.contains("shim=yes"), log: lines)
+            }
+            return fields.contains("application=no") || fields.contains("application=none") ? ServingProcess(application: false) : ServingProcess()
         }
-        guard case .exited(0, let out, _) = session.run(command, timeout: 60) else { return (nil, nil) }
-        let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
-        let application: Bool? = fields.contains("application=yes") ? true : (fields.contains("application=no") ? false : (fields.contains("application=none") ? false : nil))
-        let shim: Bool? = r.kind == .macos && application != nil && !fields.contains("application=none") ? fields.contains("shim=yes") : nil
-        return (application, shim)
     }
 }

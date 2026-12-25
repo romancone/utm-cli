@@ -83,7 +83,7 @@ git checkout 52786ea08f57c7ccd033ceca11d1064a44101781 && swift build -c release
 
 If Apple no longer lists the pinned restore image, add `--no-publisher-check`. The base must lie below `images/macos-27-arm64/` of your data folder, where `create` looks for it.
 
-`utm-cli build macos --base macos-27-arm64-r1 --output <folder>` reads the same pins from the catalog. It builds only from a checkout at the pinned commit; from any other, this one included, it starts nothing and prints the commands above with the catalog's values. Add `--check-inputs` to check the arguments and the builder commit without downloading or installing anything.
+`utm-cli build macos --base macos-27-arm64-r1 --output <folder>` reads the same pins from the catalog. It builds only from a checkout at the pinned commit; from any other, this one included, it starts nothing and prints the commands above with the catalog's values. Add `--check-inputs` to check the arguments and the builder commit without downloading a restore image or installing anything; only the small catalog is fetched, if it is not in your cache yet.
 
 Then:
 
