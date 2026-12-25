@@ -20,7 +20,14 @@ public struct BundleConfig {
     public var name: String { dict("Information")["Name"] as? String ?? "" }
     public var uuid: String { dict("Information")["UUID"] as? String ?? "" }
     public var macAddresses: [String] { (plist["Network"] as? [[String: Any]] ?? []).compactMap { $0["MacAddress"] as? String } }
+    /// One entry for every network adapter, in order: its hardware address, or nil where the adapter has none.
+    public var adapterAddresses: [String?] { (plist["Network"] as? [[String: Any]] ?? []).map { $0["MacAddress"] as? String } }
     public var driveCount: Int { (plist["Drive"] as? [[String: Any]] ?? []).count }
+    public struct Drive: Equatable { public let identifier: String, image: String, readOnly: Bool }
+    /// The drives in the order the machine has them.
+    public var drives: [Drive] {
+        (plist["Drive"] as? [[String: Any]] ?? []).map { Drive(identifier: $0["Identifier"] as? String ?? "", image: $0["ImageName"] as? String ?? "", readOnly: $0["ReadOnly"] as? Bool ?? false) }
+    }
     public var machineIdentifier: Data? { (dict("System")["MacPlatform"] as? [String: Any])?["MachineIdentifier"] as? Data }
 
     public mutating func setName(_ name: String) { var i = dict("Information"); i["Name"] = name; plist["Information"] = i }
@@ -50,8 +57,8 @@ public struct BundleConfig {
         sys["MacPlatform"] = platform; plist["System"] = sys
     }
     /// Adds one read-only drive for the first-boot seed. Returns the file name to give the image in Data/.
-    public mutating func attachSeed() -> String {
-        let id = UUID().uuidString, file = "\(id).iso"
+    public mutating func attachSeed(identifier id: String = UUID().uuidString) -> String {
+        let file = "\(id).iso"
         var drives = plist["Drive"] as? [[String: Any]] ?? []
         drives.append(["Identifier": id, "ImageName": file, "ReadOnly": true, "Nvme": false])
         plist["Drive"] = drives
@@ -67,7 +74,16 @@ public struct HardwareIdentity: Codable, Equatable {
     public init(uuid: String, mac: [String], machineIdentifier: String) { self.uuid = uuid; self.mac = mac; self.machineIdentifier = machineIdentifier }
     public init(config: BundleConfig) throws {
         guard let id = config.machineIdentifier, !id.isEmpty else { throw UTMError("the bundle has no Apple machine identifier") }
-        self.init(uuid: config.uuid, mac: config.macAddresses, machineIdentifier: Digest.sha256(id))
+        // Every adapter counts. One without an address would be left out of the comparison and get an address
+        // from the system at boot that nothing here ever saw.
+        var mac: [String] = []
+        for (n, address) in config.adapterAddresses.enumerated() {
+            guard let address, address.range(of: "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\\z", options: .regularExpression) != nil else {
+                throw UTMError("network adapter \(n + 1) of the bundle has no valid hardware address")
+            }
+            mac.append(address)
+        }
+        self.init(uuid: config.uuid, mac: mac, machineIdentifier: Digest.sha256(id))
     }
     /// The same machine: every part equal, whatever the case of its letters.
     public func same(as other: HardwareIdentity) -> Bool {

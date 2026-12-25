@@ -83,16 +83,17 @@ func buildCommand(_ argv: [String]) throws {
                           flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source"])
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
     let restore = try RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
-    let repository = try findRepository(a.value("repository"))
-    let configFile = a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
     let runner = SystemRunner(), data = DataRoot(), progress = StepLog()
     let builder = BaseBuilder(runner: runner, vm: UTMApplication(runner: runner), data: data, progress: progress)
+    // The source check reads only the restore image named on the command line: it needs no checkout.
     if a.flag("check-source") {
         let image = try builder.verifiedRestoreImage(restore, publisherCheck: !a.flag("no-publisher-check"))
         say("restore image: \(image.check)")
         print("source ok  \(restore.sha256)  \(image.file.path)")
         return
     }
+    let repository = try findRepository(a.value("repository"))
+    let configFile = a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
     func number(_ k: String, _ d: Int) throws -> Int {
         guard let v = a.value(k) else { return d }
         guard let n = Int(v), n > 0 else { throw UTMError("--\(k) must be a number", code: 2) }
@@ -148,22 +149,39 @@ func copyCommand(_ argv: [String]) throws {
     case "screen":
         let a = try Arguments(rest, options: [], flags: ["off"])
         let name = try one(a)
-        if a.flag("off") { say("\(name): \(try copies.setScreenSharing(name, on: false))"); break }
-        say("\(name): \(try copies.setScreenSharing(name, on: true))")
+        if a.flag("off") {
+            let off = try copies.setScreenSharing(name, on: false)
+            say("\(name): \(off.line)")
+            say("\(name): Screen Sharing is off in the copy; \(off.forward.description)")
+            break
+        }
+        // Four things, reported apart: the service listens in the guest; macOS's own permission for it is there;
+        // it answers through the forward; the viewer was started. What the viewer then shows is the viewer's to say.
+        let on = try copies.setScreenSharing(name, on: true)
+        say("\(name): \(on.line)")
+        if !on.consented {
+            say("\(name): Screen Sharing listens, but its macOS permission is not granted in this copy (permission=\(on.permission)): a viewer connects and shows no desktop until a person allows it once at the copy's window (docs/macos-image-builder.md, Screen Sharing)")
+        }
         let port = try copies.openScreenTunnel(name)
-        say("\(name): Screen Sharing on 127.0.0.1:\(port) (user \(CopyManager.login); password: utm-cli copy credential \(name))")
-        runner.run("/usr/bin/open", ["vnc://\(CopyManager.login)@127.0.0.1:\(port)"])
+        let greeting = copies.screenGreeting(port: port)
+        guard greeting == "RFB" else { throw UTMError("the forward on 127.0.0.1:\(port) is open, but Screen Sharing in \(name) does not answer through it (got \"\(greeting)\")") }
+        say("\(name): Screen Sharing answers on 127.0.0.1:\(port) through SSH (user \(CopyManager.login); password: utm-cli copy credential \(name))")
+        let address = "vnc://\(CopyManager.login)@127.0.0.1:\(port)"
+        let viewer = runner.run("/usr/bin/open", [address])
+        guard viewer.ok else { throw UTMError("the viewer could not be started (\(viewer.err)); the forward stays open: open \(address) yourself") }
+        say("\(name): viewer started for \(address)")
     case "stop":
         let name = try one(try Arguments(rest, options: [], flags: []))
         say("\(name): \(try copies.stop(name).description)")
     case "drop-seed":
         let name = try one(try Arguments(rest, options: [], flags: []))
-        try copies.dropSeed(name); say("\(name) has its system disk only")
+        try copies.dropSeed(name); say("\(name): the seed disk is detached; its other drives are as they were")
     case "remove":
         let name = try one(try Arguments(rest, options: [], flags: []))
         try copies.remove(name); say("\(name) removed")
     case "list":
         for r in copies.all() { print("\(r.name)\t\(r.state == .ready ? "ready" : "creation interrupted")\tscreen-sharing=\(r.screenSharing ? "on" : "off")\t\(r.id)\t\(r.address ?? "-")") }
+        _ = try copies.entries()       // a folder that cannot be listed is an error, not an empty list
         for name in copies.unreadable() { say("\(copies.directory(name).path): its identity record cannot be read; no copy is created or started until it is repaired or removed") }
     default: throw UTMError("unknown copy command: \(verb)", code: 2)
     }

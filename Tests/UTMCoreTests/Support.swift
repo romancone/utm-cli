@@ -29,8 +29,10 @@ final class FakeUTM: VMController {
 
     func version() throws -> String { "5.0.9" }
     private(set) var listCalls = 0
+    var onList: () -> Void = {}
     func list() throws -> [VMInfo] {
         listCalls += 1
+        onList()
         if statusSeconds > 0 { Thread.sleep(forTimeInterval: statusSeconds) }
         if let listError { throw listError }
         return machines.map { VMInfo(id: $0.key, name: $0.value.name, status: $0.value.status) }
@@ -41,7 +43,11 @@ final class FakeUTM: VMController {
     }
     func start(_ id: String) throws { machines[id]?.status = "started" }
     func stop(_ id: String, by method: StopMethod) throws { stopRequests.append(method); if stopsHonoured.contains(method) { machines[id]?.status = "stopped" } }
-    func delete(_ id: String) throws { guard machines.removeValue(forKey: id) != nil else { throw UTMError("no such machine") }; deleted.append(id) }
+    func delete(_ id: String) throws {
+        if let deleteError { throw deleteError }
+        if deleteDoesNothing { return }
+        guard machines.removeValue(forKey: id) != nil else { throw UTMError("no such machine") }; deleted.append(id)
+    }
     /// Like UTM, it keeps its own copy of what it imports: that copy is what the machine would boot with.
     let registry = FileManager.default.temporaryDirectory.appendingPathComponent("utm-cli-fake-utm-\(UUID().uuidString)")
     private(set) var imports = 0
@@ -62,7 +68,20 @@ final class FakeUTM: VMController {
     func installProgress(_ id: String) throws -> (installing: Bool, fraction: Double) { (false, 1) }
     func startProvisioning(_ id: String, account: ProvisioningAccount) throws {}
     func addresses(_ id: String) throws -> [String] { addressesByID[id] ?? [] }
-    func keepFirstDriveOnly(_ id: String) throws -> Int { 1 }
+    var deleteError: UTMError?
+    var deleteDoesNothing = false
+    private(set) var removedDrives: [String] = []
+    /// Like UTM, it changes the configuration it keeps: the named drive goes, the others stay.
+    func removeDrive(_ id: String, drive: String) throws -> [String] {
+        guard let bundle = machines[id]?.bundle else { throw UTMError("no such machine") }
+        var config = try BundleConfig(bundle: bundle)
+        var drives = config.plist["Drive"] as? [[String: Any]] ?? []
+        drives.removeAll { ($0["Identifier"] as? String) == drive }
+        config.plist["Drive"] = drives
+        try config.write(to: bundle)
+        removedDrives.append(drive)
+        return config.drives.map(\.identifier)
+    }
     func minimizeWindow(named name: String) throws -> Bool { true }
 }
 

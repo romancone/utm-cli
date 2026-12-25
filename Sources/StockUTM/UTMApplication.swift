@@ -73,10 +73,16 @@ public struct UTMApplication: VMController {
         let out = try tell(["set AppleScript's text item delimiters to linefeed", "return (query ip virtual machine id (item 1 of argv)) as text"], [id], timeout: 30)
         return out.split(separator: "\n").map(String.init)
     }
-    public func keepFirstDriveOnly(_ id: String) throws -> Int {
-        let out = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set drives of cfg to {item 1 of (drives of cfg)}",
-                            "update configuration of vm with cfg", "return count of (drives of (configuration of vm))"], [id])
-        return Int(out) ?? -1
+    public func removeDrive(_ id: String, drive: String) throws -> [String] {
+        // The drive is named by its identifier, never by its place: every other drive is handed back as it was.
+        let out = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set kept to {}", "set found to 0",
+                            "repeat with d in (drives of cfg)",
+                            "if (id of d) is (item 2 of argv) then", "set found to found + 1", "else", "set end of kept to (contents of d)", "end if",
+                            "end repeat",
+                            "if found is not 1 then error \"the machine has \" & found & \" drives with that identifier\"",
+                            "set drives of cfg to kept", "update configuration of vm with cfg",
+                            "set o to \"\"", "repeat with d in (drives of (configuration of vm))", "set o to o & (id of d) & linefeed", "end repeat", "return o"], [id, drive])
+        return out.split(separator: "\n").map(String.init)
     }
     public func registeredBundle(_ id: String) throws -> URL {
         let path = try tell(["return POSIX path of ((file of virtual machine id (item 1 of argv)) as alias)"], [id], timeout: 30)

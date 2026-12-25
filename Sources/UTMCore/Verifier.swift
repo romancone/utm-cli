@@ -43,18 +43,27 @@ public final class Verifier {
         try Files.makeDirectory(report, mode: 0o755)
         let baseConfig = try BundleConfig(bundle: base)
         progress.step("base \(base.path)")
-        check("base", "bundle digest equals the manifest, before the copies", expected: manifest.bundle.tree_sha256, observed: try Digest.tree(base).digest)
-        check("base", "no file of the base is writable", expected: "0", observed: String(try Verifier.writableEntries(base)))
-
         var earlier: [Earlier] = []
         var stops: [String] = []
         var created: Set<String> = []      // UTM identifiers of the copies this run made: the only ones it answers for
+        var retained: Set<String> = []     // names of copies left in UTM for inspection
         // The results and the shutdown record are written however the run ends, so a run that stops on an error
         // still leaves the checks it completed.
         func writeReports() throws {
             try Files.write(results.map(\.line).joined(separator: "\n") + "\n", to: report.appendingPathComponent("results.tsv"), mode: 0o644)
             try Files.write(stops.joined(separator: "\n") + "\n", to: report.appendingPathComponent("shutdowns.txt"), mode: 0o644)
         }
+        // The copies are made without comparing the base again, so the comparison here is the one that counts:
+        // a base that is not what its manifest describes is never cloned or booted.
+        let intact = check("base", "bundle digest equals the manifest, before the copies", expected: manifest.bundle.tree_sha256, observed: try Digest.tree(base).digest)
+        let sealed = check("base", "no file of the base is writable", expected: "0", observed: String(try Verifier.writableEntries(base)))
+        guard intact && sealed else {
+            try writeReports()
+            progress.step("FAIL: the base is not what its manifest describes; no copy was created. \(results.count) checks, \(failures) failed; results in \(report.appendingPathComponent("results.tsv").path)")
+            return false
+        }
+        // A base whose own build did not pass the probe is not qualified for GPU work, whatever its copies answer.
+        check("base", "GPU qualification: the capability probe passed at the build", expected: "passed", observed: manifest.metal_shim.verification.probe == "passed" ? "passed" : "unqualified: the manifest records \(manifest.metal_shim.verification.probe)")
         let run = UUID().uuidString.prefix(6).lowercased()
         let first = "verify-\(run)-a", second = "verify-\(run)-b"
         let plan: [(name: String, screenSharing: Bool, what: String)] = [
@@ -65,6 +74,11 @@ public final class Verifier {
                 let name = step.name
                 let failuresBefore = failures
                 progress.step("\(step.what): \(name)")
+                // A copy kept for inspection keeps its name and its machine: nothing is created over it.
+                if retained.contains(name) {
+                    check(name, "\(step.what) was exercised", expected: "yes", observed: "no: the failed copy of this name was kept for inspection (--keep-failed)")
+                    continue
+                }
                 var options = CopyManager.CreateOptions(); options.skipBaseCheck = true
                 // Until create has returned, nothing with this name is this run's to clean up.
                 let record: CopyRecord
@@ -75,7 +89,7 @@ public final class Verifier {
                 func finish(error: Bool) {
                     guard owned else { return }
                     owned = false
-                    if keepFailed && (error || failures != failuresBefore) { progress.note("left in UTM for inspection: \(name)"); return }
+                    if keepFailed && (error || failures != failuresBefore) { progress.note("left in UTM for inspection: \(name)"); retained.insert(name); return }
                     if let how = try? copies.stop(name), how != .alreadyStopped { stops.append("\(name): \(how.description)") }
                     try? copies.remove(name)
                 }
@@ -101,6 +115,13 @@ public final class Verifier {
         try writeReports()
         progress.step("\(failures == 0 ? "PASS" : "FAIL"): \(results.count) checks, \(failures) failed, \(progress.seconds) s; results in \(report.appendingPathComponent("results.tsv").path)")
         return failures == 0
+    }
+
+    /// What a probe in a copy says about GPU work. It passes only when the probe passed now and at the build.
+    /// A probe that failed at the build and fails again is not "as at the build": it is an unqualified base.
+    static func gpu(atBuild: String, now: ProbeOutcome) -> String {
+        guard atBuild == "passed" else { return "unqualified: the base's own build recorded \(atBuild)" }
+        return now == .passed ? "passed" : "not passed: \(now.label)"
     }
 
     static func writableEntries(_ root: URL) throws -> Int {
@@ -201,7 +222,7 @@ public final class Verifier {
               observed: remote("cd \(ShimBuild.guestDirectory) && shasum -a 256 -c SHA256SUMS >/dev/null && codesign --verify --strict \(ShimBuild.library) && test -s LICENSE && test -s SOURCE && echo ok"))
         check(name, "no compiler in the copy", expected: "none", observed: remote("xcode-select -p >/dev/null 2>&1 && echo present || echo none"))
         let first = probe(); save("probe", first.1)
-        check(name, "capability probe through the launcher, as at the build", expected: probeAtBuild, observed: first.0.label)
+        check(name, "GPU: the capability probe through the launcher passes, as it did at the build", expected: "passed", observed: Verifier.gpu(atBuild: probeAtBuild, now: first.0))
         let stock = ssh.run("\(ShimBuild.guestDirectory)/metal-capabilities 1009"); save("probe-stock", stock.output)
         check(name, "without the shim the device does not answer for Apple GPU family 1009", expected: "supports_family=false",
               observed: stock.output.split(separator: "\n").first { $0.hasPrefix("supports_family") }.map(String.init) ?? "")
@@ -215,33 +236,40 @@ public final class Verifier {
         check(name, "firewall: installed ruleset equals the manifest", expected: manifest.firewall.ruleset_sha256, observed: remote("shasum -a 256 \(BaseBuilder.guestLib)/guard.pf.conf | cut -d ' ' -f 1"))
         check(name, "firewall: the boot job reports it loaded and SSH opened for this boot", expected: "yes",
               observed: remote("grep \"boot $(sysctl -n kern.bootsessionuuid) rules=\" /var/log/utm-base.log | grep -q 'services=ssh' && echo yes || echo no"))
-        // A listener in the guest takes one connection: the Mac tries first, then the guest itself.
-        var loopback = ""
+        // A listener in the guest takes one connection. It is seen listening first, without connecting to it; then
+        // the Mac tries, then the guest itself, which ends it.
         let group = DispatchGroup()
-        DispatchQueue.global().async(group: group) { loopback = ssh.run("nc -l 18080 >/dev/null 2>&1 & sleep 6; nc -z -G 2 127.0.0.1 18080 >/dev/null 2>&1 && echo open || echo closed", timeout: 60).stdout }
-        sleep(3)
-        check(name, "firewall: a guest port other than SSH is not reachable from the Mac", expected: "closed", observed: Network.portOpen(address, 18080, runner: runner) ? "open" : "closed")
+        DispatchQueue.global().async(group: group) { _ = ssh.run("nc -l 18080 >/dev/null 2>&1", timeout: 90) }
+        var listener = "not listening"
+        for _ in 0..<30 where listener != "listening" {
+            listener = remote("netstat -an -p tcp | grep -q '[.]18080 .*LISTEN' && echo listening || echo 'not listening'")
+            if listener != "listening" { sleep(1) }
+        }
+        check(name, "firewall: a listener is up in the guest on a port other than SSH", expected: "listening", observed: listener)
+        check(name, "firewall: that port is not reachable from the Mac", expected: "closed", observed: Network.portOpen(address, 18080, runner: runner) ? "open" : "closed")
+        check(name, "firewall: that port answers on the guest's loopback", expected: "open", observed: remote("nc -z -G 2 127.0.0.1 18080 >/dev/null 2>&1 && echo open || echo closed"))
         group.wait()
-        check(name, "firewall: that port answers on the guest's loopback", expected: "open", observed: loopback)
         check(name, "firewall: SSH is reachable from the Mac", expected: "open", observed: Network.portOpen(address, 22, runner: runner) ? "open" : "closed")
         check(name, "firewall: name service and public HTTPS work", expected: "200", observed: remote("curl -sS -m 20 -o /dev/null -w '%{http_code}' https://www.apple.com/library/test/success.html"))
         // Screen Sharing: off in a new copy; an instance setting switched over SSH, reached through the forward only.
-        func listening(_ run: (String) -> String) -> String {
+        /// In the guest, and from the Mac at the address the guest has now: it can change across a restart.
+        func listening(_ run: (String) -> String, at address: String) -> String {
             "\(run("nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1 && echo open || echo closed")) \(Network.portOpen(address, 5900, runner: runner) ? "open" : "closed")"
         }
+        var forwardPort = 0
         func greeting() throws -> String {
-            let port = try copies.openScreenTunnel(copy)
-            return String(runner.run("/usr/bin/nc", ["-w", "5", "127.0.0.1", String(port)], input: Data(), timeout: 15).stdout.prefix(3))
+            forwardPort = try copies.openScreenTunnel(copy)
+            return copies.screenGreeting(port: forwardPort)
         }
-        check(name, "Screen Sharing is off in a new copy: nothing answers in the guest or from the Mac", expected: "closed closed", observed: listening(remote))
+        check(name, "Screen Sharing is off in a new copy: nothing answers in the guest or from the Mac", expected: "closed closed", observed: listening(remote, at: address))
         if screenSharing {
-            let on = (try? copies.setScreenSharing(copy, on: true)) ?? "failed"
+            let on = (try? copies.setScreenSharing(copy, on: true))?.line ?? "failed"
             save("screen-sharing-on", on)
             check(name, "Screen Sharing switched on over SSH", expected: "screen_sharing=enabled service=loaded", observed: on.split(separator: " ").prefix(2).joined(separator: " "))
             if !manifest.manual_actions.isEmpty {
                 check(name, "Screen Sharing permission from the build is in the copy", expected: "permission=granted", observed: on.split(separator: " ").first { $0.hasPrefix("permission=") }.map(String.init) ?? "")
             }
-            check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: listening(remote))
+            check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: listening(remote, at: address))
             check(name, "Screen Sharing answers through the SSH forward with its protocol greeting", expected: "RFB", observed: (try? greeting()) ?? "no forward")
         }
 
@@ -262,15 +290,20 @@ public final class Verifier {
         check(name, "after restart: the marker is still on its disk", expected: file, observed: remote2("cat ~/\(marker)"))
         if screenSharing {
             // The setting is the copy's: it holds across the restart, behind the firewall, and goes when switched off.
-            check(name, "after restart: Screen Sharing is still on, in the guest and not from the Mac", expected: "open closed", observed: listening(remote2))
+            check(name, "after restart: Screen Sharing is still on, in the guest and not from the Mac at its present address", expected: "open closed", observed: listening(remote2, at: ssh2.host))
             check(name, "after restart: Screen Sharing answers through the SSH forward", expected: "RFB", observed: (try? greeting()) ?? "no forward")
-            let off = (try? copies.setScreenSharing(copy, on: false)) ?? "failed"
-            check(name, "Screen Sharing switched off over SSH", expected: "screen_sharing=disabled service=not-loaded", observed: off.split(separator: " ").prefix(2).joined(separator: " "))
-            check(name, "Screen Sharing is off again: nothing answers in the guest or from the Mac", expected: "closed closed", observed: listening(remote2))
-            check(name, "the forward is closed with it", expected: "none", observed: (try? copies.load(copy).tunnel) == nil ? "none" : "still recorded")
+            let port = forwardPort
+            check(name, "the forward's port on the Mac listens while Screen Sharing is on", expected: "open", observed: port > 0 && Network.portOpen("127.0.0.1", port, runner: runner) ? "open" : "closed")
+            let off = try? copies.setScreenSharing(copy, on: false)
+            check(name, "Screen Sharing switched off over SSH", expected: "screen_sharing=disabled service=not-loaded", observed: (off?.line ?? "failed").split(separator: " ").prefix(2).joined(separator: " "))
+            check(name, "Screen Sharing is off again: nothing answers in the guest or from the Mac", expected: "closed closed", observed: listening(remote2, at: ssh2.host))
+            // The forward is closed when its process was seen to end and its port no longer listens; a record
+            // that is merely empty proves neither.
+            check(name, "the forward's process ended with it", expected: "ended", observed: off?.forward == .closed(port: port) ? "ended" : (off?.forward.description ?? "not switched off"))
+            check(name, "the forward's port on the Mac no longer listens", expected: "closed", observed: port > 0 && !Network.portOpen("127.0.0.1", port, runner: runner) ? "closed" : "open")
         }
         let second = ssh2.run("\(ShimBuild.launcher) probe"); save("probe-restart", second.output)
-        check(name, "after restart: capability probe through the launcher, as at the build", expected: probeAtBuild, observed: ProbeOutcome.from(second).label)
+        check(name, "after restart: GPU: the capability probe through the launcher passes, as it did at the build", expected: "passed", observed: Verifier.gpu(atBuild: probeAtBuild, now: ProbeOutcome.from(second)))
 
         // The copy's key stays in the report folder only to try it against the later copies.
         let keptKey = report.appendingPathComponent("key-\(file)")

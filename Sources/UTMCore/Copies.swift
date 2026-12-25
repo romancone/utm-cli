@@ -21,6 +21,39 @@ public struct CopyRecord: Codable, Equatable {
     public var address: String?
     public var seedAttached: Bool
     public var tunnel: Tunnel?
+    public var seedDrive: String? = nil    // identifier of the first-boot seed drive: the only drive drop-seed detaches
+    public var suppliedKey: String? = nil  // the public key file given at creation; nil when the copy made its own key
+}
+
+/// What Screen Sharing in a copy is, as the guest's helper reported it, and what became of the forward.
+public struct ScreenSharingStatus: Equatable {
+    public enum Forward: Equatable {
+        case none                       // no forward was recorded
+        case closed(port: Int)          // its process was running and has ended
+        case notRunning(port: Int)      // a forward was recorded, but its process had ended before
+        public var description: String {
+            switch self {
+            case .none: return "no forward was recorded"
+            case .closed(let p): return "the forward on 127.0.0.1:\(p) is closed: its process has ended"
+            case .notRunning(let p): return "the forward recorded on 127.0.0.1:\(p) was not running any more"
+            }
+        }
+    }
+    public let line: String             // the helper's status line
+    public let enabled: Bool            // the copy's switch
+    public let serviceLoaded: Bool      // the service runs in the guest: something listens there
+    public let permission: String       // granted, missing(n/2) or unreadable: macOS's own consent for the service
+    public var forward: Forward = .none
+    /// Whether a viewer can show and control the desktop. A listener without the permission accepts a connection
+    /// and shows nothing.
+    public var consented: Bool { permission == "granted" }
+    public init(line: String) {
+        self.line = line
+        let fields = line.split(separator: " ").map(String.init)
+        enabled = fields.contains("screen_sharing=enabled")
+        serviceLoaded = fields.contains("service=loaded")
+        permission = fields.first { $0.hasPrefix("permission=") }.map { String($0.dropFirst("permission=".count)) } ?? ""
+    }
 }
 
 public extension CopyRecord {
@@ -60,17 +93,38 @@ public final class CopyManager {
     public func keyFile(_ name: String) -> URL { directory(name).appendingPathComponent("key") }
     func knownHosts(_ name: String) -> URL { directory(name).appendingPathComponent("known_hosts") }
 
+    /// The record in the folder of that name. A record that names another copy is not this copy's: it is refused,
+    /// so nothing is started, stopped or removed on the word of a record that was moved or copied.
     public func load(_ name: String) throws -> CopyRecord {
         guard Names.valid(name), let r = try? Files.readJSON(CopyRecord.self, from: recordFile(name)) else { throw UTMError("no copy named \(name)") }
+        guard r.name == name else { throw UTMError("the record in \(directory(name).path) is of a copy named \(r.name), not \(name); nothing is done on its word") }
         return r
     }
     func save(_ r: CopyRecord) throws { try Files.writeJSON(r, to: recordFile(r.name)) }
     /// The copies whose records can be read. For listing only: decisions about identity use `records`.
-    public func all() -> [CopyRecord] { entries().compactMap { try? load($0) } }
+    public func all() -> [CopyRecord] { ((try? entries()) ?? []).compactMap { try? load($0) } }
     /// The folders in the instances folder whose record cannot be read.
-    public func unreadable() -> [String] { entries().filter { (try? load($0)) == nil } }
-    func entries() -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: data.instances.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted()
+    public func unreadable() -> [String] { ((try? entries()) ?? []).filter { (try? load($0)) == nil } }
+    /// The folders of the instances folder. A folder that does not exist yet holds no copy; one that cannot be
+    /// listed is an error, because copies whose records were not seen may hold any identity.
+    public func entries() throws -> [String] {
+        var info = stat()
+        if lstat(data.instances.path, &info) != 0 && errno == ENOENT { return [] }
+        do { return try FileManager.default.contentsOfDirectory(atPath: data.instances.path).filter { !$0.hasPrefix(".") }.sorted() }
+        catch { throw UTMError("the copies in \(data.instances.path) cannot be listed (\(error.localizedDescription)), so a reused identity cannot be ruled out; nothing is created or started until then") }
+    }
+    /// One process at a time creates, finishes or removes the copy of a name. The lock is a file outside the
+    /// copy's folder, so it is the same file before the folder exists and after it is gone, and the system drops
+    /// it when its holder ends, however it ends. The caller closes the descriptor.
+    func lockName(_ name: String) throws -> Int32 {
+        let locks = data.instances.appendingPathComponent(".locks")
+        try Files.makeDirectory(locks)
+        let fd = open(locks.appendingPathComponent("\(name).lock").path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if fd >= 0 { close(fd) }
+            throw UTMError("\(name) is being created or removed by another process")
+        }
+        return fd
     }
     /// Every other copy's record, for the identity comparison. A folder whose record cannot be read may hold any
     /// identity, so it is an error, never "no copy": nothing is created or started past it.
@@ -119,21 +173,21 @@ public final class CopyManager {
 
         try Files.makeDirectory(data.instances)
         let folder = directory(name)
+        // The name's lock is held from before the name is reserved to the end, so a removal or a second creation
+        // of the same name cannot run beside this one.
+        let lock = try lockName(name)
+        defer { close(lock) }
         // The name is reserved by creating its folder, which only one caller can do. A folder that is there
         // already is another copy, unless its record says its creation was never finished.
-        let reservedNow = mkdir(folder.path, 0o700) == 0
+        var reservedNow = mkdir(folder.path, 0o700) == 0
         if !reservedNow {
-            guard errno == EEXIST, let earlier = try? load(name), earlier.state == .creating else {
-                throw UTMError("a copy named \(name) exists already: \(folder.path)")
+            guard errno == EEXIST else { throw UTMError("cannot create \(folder.path): \(String(cString: strerror(errno)))") }
+            // An empty folder is a reservation that ended before its record was written: nothing was planned yet.
+            if Files.isDirectory(folder), (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.isEmpty == true { reservedNow = true }
+            else {
+                guard let earlier = try? load(name), earlier.state == .creating else { throw UTMError("a copy named \(name) exists already: \(folder.path)") }
             }
         }
-        // One process at a time works on a creation. The system drops the lock when its holder ends, however it ends.
-        let lock = open(folder.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
-        guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else {
-            if lock >= 0 { close(lock) }
-            throw UTMError("\(name) is being created by another process")
-        }
-        defer { close(lock) }
 
         var record: CopyRecord
         if reservedNow {
@@ -142,38 +196,44 @@ public final class CopyManager {
             record = CopyRecord(state: .creating, name: name, id: UUID().uuidString, screenSharing: false, base: base.path,
                                 baseDigest: manifest.bundle.tree_sha256, mac: (0..<baseConfig.adapterCount).map { _ in BundleConfig.randomMAC() },
                                 machineIdentifier: Digest.sha256(identifier), plannedMachineIdentifier: identifier, instanceID: UUID().uuidString.lowercased(),
-                                baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil)
+                                baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil,
+                                seedDrive: UUID().uuidString, suppliedKey: options.publicKey?.standardizedFileURL.path)
             do { try save(record) } catch { OwnedDirectory(url: folder).remove(); throw error }
         } else {
             record = try load(name)
             guard record.base == base.path, record.baseDigest == manifest.bundle.tree_sha256, record.baseIdentity == baseIdentity else {
                 throw UTMError("the creation of \(name) was interrupted and was for another base (\(record.base)). Run it again with that one, or remove it with: utm-cli copy remove \(name)")
             }
+            if let given = options.publicKey?.standardizedFileURL.path, given != record.suppliedKey {
+                throw UTMError("the creation of \(name) was started with \(record.suppliedKey.map { "the key \($0)" } ?? "a key of its own"); it is finished with that one")
+            }
             log("finishing the interrupted creation of \(name) with its recorded identity")
         }
         let identity = record.identity
 
-        // From here a failure removes what this copy consists of: its machine, if UTM holds it under this copy's
-        // identifier and name, and its folder. An interruption removes nothing.
-        var done = false, interrupted = false
-        defer {
-            if !done && !interrupted {
-                if (try? ownedMachine(record)) != nil { try? vm.delete(record.id) }
-                OwnedDirectory(url: folder).remove()
-            }
-        }
+        // A failure of a creation this call started removes what it made: its machine, if UTM holds it under this
+        // copy's identifier and name, and then its folder. A failure while an earlier creation is being finished
+        // removes nothing, and neither does an interruption: the record and whatever UTM holds stay as they are,
+        // to be finished by the same command or removed with copy remove.
         do {
             try checkpoint("planned")
             let key = keyFile(name), publicKey = key.appendingPathExtension("pub")
-            if !Files.exists(publicKey) {
-                if let given = options.publicKey {
-                    try FileManager.default.copyItem(at: given, to: publicKey)
-                    let privateKey = given.deletingPathExtension()
-                    if given.pathExtension == "pub", Files.exists(privateKey) { try FileManager.default.createSymbolicLink(at: key, withDestinationURL: privateKey.standardizedFileURL) }
-                } else {
-                    try? FileManager.default.removeItem(at: key)
-                    try runner.require("making the copy's SSH key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key.path])
+            if let given = record.suppliedKey.map({ URL(fileURLWithPath: $0) }) {
+                // Two steps, each done only if it is missing, so a creation interrupted between them is completed.
+                if !Files.exists(publicKey) {
+                    guard let text = try? Data(contentsOf: given) else { throw UTMError("cannot read the key \(given.path)") }
+                    try Files.write(text, to: publicKey, mode: 0o644)
                 }
+                try checkpoint("key copied")
+                // A key given without its private half is used through the SSH agent: nothing is linked then.
+                let privateKey = given.deletingPathExtension().standardizedFileURL
+                if given.pathExtension == "pub", Files.exists(privateKey), (try? FileManager.default.destinationOfSymbolicLink(atPath: key.path)) != privateKey.path {
+                    try? FileManager.default.removeItem(at: key)
+                    try FileManager.default.createSymbolicLink(at: key, withDestinationURL: privateKey)
+                }
+            } else if !Files.exists(publicKey) {
+                try? FileManager.default.removeItem(at: key)
+                try runner.require("making the copy's SSH key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key.path])
             }
             let seed = try Seed(hostname: name, publicKey: Files.text(publicKey) ?? "", instanceID: record.instanceID)
             // The gate, before UTM sees the copy and so before any boot: nothing inherited from the base, nothing
@@ -204,7 +264,8 @@ public final class CopyManager {
                 guard try CopyManager.readOnlyEntries(stage).isEmpty else { throw UTMError("the clone still has read-only files; it is not imported") }
                 var config = try BundleConfig(bundle: stage)
                 try config.apply(name: name, uuid: record.id, mac: record.mac, machineIdentifier: identifier)
-                let seedFile = config.attachSeed()
+                guard let seedDrive = record.seedDrive else { throw UTMError("the record of \(name) names no seed drive") }
+                let seedFile = config.attachSeed(identifier: seedDrive)
                 try seed.writeImage(to: stage.appendingPathComponent("Data").appendingPathComponent(seedFile), scratch: staging, runner: runner)
                 try config.write(to: stage)
                 // What is written to the bundle is read back and compared, not assumed.
@@ -212,7 +273,8 @@ public final class CopyManager {
                 try checkpoint("staged")
                 let got = try vm.importBundle(stage)
                 guard got == record.id else {
-                    try? vm.delete(got)
+                    // What was imported a moment ago is this call's to remove; if that fails, the machine is named.
+                    do { try vm.delete(got) } catch { throw UTMError("UTM registered the copy under an unexpected identifier, \(got), and that machine could not be removed (\(error)); remove it in UTM") }
                     throw UTMError("UTM registered the copy under an unexpected identifier: \(got)")
                 }
                 try checkpoint("imported")
@@ -222,9 +284,30 @@ public final class CopyManager {
             OwnedDirectory(url: folder.appendingPathComponent("staging")).remove()
             record.state = .ready; record.plannedMachineIdentifier = nil
             try save(record)
-            done = true
             return record
-        } catch is Interruption { interrupted = true; throw Interruption() }
+        } catch is Interruption { throw Interruption() } catch {
+            let code = (error as? UTMError)?.code ?? 1
+            guard reservedNow else {
+                throw UTMError("\(error). The creation of \(name) is not finished; its record and what UTM holds for it are kept. Run the same command again, or remove it with: utm-cli copy remove \(name)", code: code)
+            }
+            do { try discard(record) } catch let cleanup {
+                throw UTMError("\(error). What the creation made could not be removed (\(cleanup)); the record of \(name) is kept in \(folder.path), so it can be removed with: utm-cli copy remove \(name)", code: code)
+            }
+            throw error
+        }
+    }
+
+    /// Removes what a copy consists of: its machine, if UTM holds it under this copy's identifier and name, and
+    /// only then its folder. Any doubt is an error and leaves the folder: a listing that fails, a machine of
+    /// another name, a deletion UTM refuses or does not carry out, a folder that cannot be removed. The record
+    /// then still names the machine, so the removal can be tried again.
+    func discard(_ r: CopyRecord) throws {
+        if let info = try ownedMachine(r) {
+            guard info.status == "stopped" else { throw UTMError("stop \(r.name) first") }
+            try vm.delete(r.id)
+            guard try ownedMachine(r) == nil else { throw UTMError("UTM still lists the machine \(r.id) of \(r.name) after deleting it") }
+        }
+        try OwnedDirectory(url: directory(r.name)).removeOrThrow()
     }
 
     /// The hardware identity of the machine as UTM holds it, read from the bundle UTM registered, must be the one
@@ -310,7 +393,7 @@ public final class CopyManager {
     @discardableResult
     public func stop(_ name: String) throws -> StopOutcome {
         var r = try ready(name)
-        closeTunnel(&r); try save(r)
+        try closeTunnel(&r); try save(r)
         guard let info = try ownedMachine(r) else { throw UTMError("UTM no longer lists \(name)") }
         guard info.status != "stopped" else { return .alreadyStopped }
         let began = Date()
@@ -328,28 +411,39 @@ public final class CopyManager {
         return .forced(seconds: elapsed())
     }
 
+    /// Detaches the first-boot seed drive of a stopped copy, and only that drive: the one whose identifier the
+    /// copy's record names, found in the configuration UTM holds. Any other drive stays attached. It is refused
+    /// until the copy has finished its first start, because the seed is what sets the copy up, and whenever the
+    /// seed cannot be told apart for certain.
     public func dropSeed(_ name: String) throws {
         var r = try ready(name)
+        guard r.seedAttached else { throw UTMError("the seed disk of \(name) is detached already") }
+        guard r.address != nil else { throw UTMError("\(name) has not finished its first start, which needs the seed disk; start it once first") }
         guard let info = try ownedMachine(r), info.status == "stopped" else { throw UTMError("stop \(name) first") }
-        guard try vm.keepFirstDriveOnly(r.id) == 1 else { throw UTMError("the seed disk is still attached") }
+        guard let seed = r.seedDrive else { throw UTMError("the record of \(name) does not name its seed disk, so it cannot be told from other drives; nothing is detached") }
+        let drives = try BundleConfig(bundle: try vm.registeredBundle(r.id)).drives
+        let matches = drives.indices.filter { drives[$0].identifier.caseInsensitiveCompare(seed) == .orderedSame }
+        guard matches.count == 1, let at = matches.first, at > 0, drives[at].readOnly, drives[at].image.hasSuffix(".iso") else {
+            throw UTMError("the seed disk of \(name) cannot be told apart for certain among its \(drives.count) drives; nothing is detached")
+        }
+        let wanted = drives.map(\.identifier).filter { $0.caseInsensitiveCompare(seed) != .orderedSame }
+        let left = try vm.removeDrive(r.id, drive: drives[at].identifier)
+        guard left.map({ $0.lowercased() }) == wanted.map({ $0.lowercased() }) else {
+            throw UTMError("after detaching the seed disk \(name) has the drives \(left.joined(separator: ", ")), not \(wanted.joined(separator: ", ")); check the machine in UTM")
+        }
         r.seedAttached = false; try save(r)
     }
 
-    /// Removes a stopped copy: its machine in UTM, if it is still this copy's, and then its state folder.
+    /// Removes a stopped copy: its machine in UTM, if it is still this copy's, and then its state folder. The
+    /// name's lock is held throughout, so a creation of the same name cannot be finished beside the removal, and
+    /// the record is read only once the lock is held.
     public func remove(_ name: String) throws {
+        guard Names.valid(name), Files.exists(recordFile(name)) else { throw UTMError("no copy named \(name)") }
+        let lock = try lockName(name)
+        defer { close(lock) }
         var r = try load(name)
-        if r.state == .creating {
-            // Not while another process is still creating it.
-            let lock = open(directory(name).appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
-            guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { if lock >= 0 { close(lock) }; throw UTMError("\(name) is being created by another process") }
-            close(lock)
-        }
-        closeTunnel(&r)
-        if let info = try ownedMachine(r) {
-            guard info.status == "stopped" else { throw UTMError("stop \(name) first") }
-            try vm.delete(r.id)
-        }
-        OwnedDirectory(url: directory(name)).remove()
+        try closeTunnel(&r); try save(r)
+        try discard(r)
     }
 
     public func credential(_ name: String) throws -> String {
@@ -364,28 +458,46 @@ public final class CopyManager {
     /// status line. Switching on fails unless the service is then running: the helper starts it only behind the
     /// guest firewall.
     @discardableResult
-    public func setScreenSharing(_ name: String, on: Bool) throws -> String {
+    public func setScreenSharing(_ name: String, on: Bool) throws -> ScreenSharingStatus {
         var r = try ready(name)
         let session = try ssh(r)
-        if !on { closeTunnel(&r) }
-        let status = try session.require("switching Screen Sharing \(on ? "on" : "off") in \(name)", "sudo -n \(CopyManager.screenHelper) \(on ? "enable" : "disable")")
-        let fields = Set(status.split(separator: "\n").last?.split(separator: " ").map(String.init) ?? [])
-        let wanted: Set<String> = on ? ["screen_sharing=enabled", "service=loaded"] : ["screen_sharing=disabled", "service=not-loaded"]
-        guard wanted.isSubset(of: fields) else { throw UTMError("Screen Sharing was not switched \(on ? "on" : "off") in \(name): \(status)") }
+        let output = try session.require("switching Screen Sharing \(on ? "on" : "off") in \(name)", "sudo -n \(CopyManager.screenHelper) \(on ? "enable" : "disable")")
+        var status = ScreenSharingStatus(line: output.split(separator: "\n").last.map(String.init) ?? output)
+        guard status.enabled == on, status.serviceLoaded == on, output.contains(on ? "screen_sharing=enabled" : "screen_sharing=disabled"), output.contains(on ? "service=loaded" : "service=not-loaded") else {
+            throw UTMError("Screen Sharing was not switched \(on ? "on" : "off") in \(name): \(output)")
+        }
         r.screenSharing = on; try save(r)
-        return status.split(separator: "\n").last.map(String.init) ?? status
+        // Off: the service is gone first, then the forward, and the forward counts as closed only once its
+        // process has ended.
+        if !on { status.forward = try closeTunnel(&r); try save(r) }
+        return status
     }
 
-    func closeTunnel(_ r: inout CopyRecord) {
-        if let t = r.tunnel { t.process.stop(runner: runner) }
+    /// Ends the forward the record names and clears it from the record. The record is cleared only when the
+    /// process is seen to have ended; one that does not end is an error and stays recorded.
+    @discardableResult
+    func closeTunnel(_ r: inout CopyRecord) throws -> ScreenSharingStatus.Forward {
+        guard let t = r.tunnel else { return .none }
+        let running = t.process.stop(runner: runner)
+        if running {
+            var ended = false
+            for _ in 0..<20 where !ended { ended = !t.process.isAlive(runner: runner); if !ended { sleep(0.25) } }
+            guard ended else { throw UTMError("the forward of \(r.name) on 127.0.0.1:\(t.port) (process \(t.process.pid)) did not end; it is still recorded") }
+        }
         r.tunnel = nil
+        return running ? .closed(port: t.port) : .notRunning(port: t.port)
+    }
+    /// The first bytes Screen Sharing sends through the forward: "RFB" when the guest's service answers. An open
+    /// local port alone says only that ssh listens on the Mac.
+    public func screenGreeting(port: Int) -> String {
+        String(runner.run("/usr/bin/nc", ["-w", "5", "127.0.0.1", String(port)], input: Data(), timeout: 15).stdout.prefix(3))
     }
     /// Forwards a loopback port of the Mac to the guest's Screen Sharing. The forward is an ssh process this
     /// program starts and records; it is the only way in, because the guest firewall lets only SSH through.
     public func openScreenTunnel(_ name: String, spawn: (String, [String]) throws -> Int32 = CopyManager.spawnDetached) throws -> Int {
         var r = try ready(name)
         let session = try ssh(r)
-        closeTunnel(&r)
+        try closeTunnel(&r)
         guard let port = Network.freeLoopbackPort(in: 5901...5999) else { throw UTMError("no free local port between 5901 and 5999") }
         var options = session.options
         if let i = options.firstIndex(of: "StrictHostKeyChecking=accept-new") { options[i] = "StrictHostKeyChecking=yes" }
@@ -394,7 +506,7 @@ public final class CopyManager {
         for _ in 0..<20 { if Network.portOpen("127.0.0.1", port, timeout: 1, runner: runner) { open = true; break }; sleep(0.5) }
         guard open, let process = OwnedProcess.record(pid: pid, runner: runner) else {
             _ = kill(pid, SIGTERM)
-            throw UTMError("the forward to \(name) did not come up; switch Screen Sharing on in the copy first")
+            throw UTMError("the SSH forward to \(name) did not come up")
         }
         // Until the record names the forward, nothing else could close it: a failed save ends it here.
         r.tunnel = .init(process: process, port: port)

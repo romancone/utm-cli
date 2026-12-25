@@ -607,7 +607,7 @@ import Testing
         #expect(!r.screenSharing)                                                        // off in a new copy
         #expect(throws: UTMError.self) { try m.setScreenSharing("demo", on: true) }      // not started: no address yet
         r.address = "192.0.2.1"; try Files.writeJSON(r, to: m.directory("demo").appendingPathComponent("copy.json"))
-        #expect(try m.setScreenSharing("demo", on: true).hasPrefix("screen_sharing=enabled"))
+        #expect(try m.setScreenSharing("demo", on: true).line.hasPrefix("screen_sharing=enabled"))
         #expect(commands.last == "sudo -n /usr/local/libexec/utm-base/utm-base-desktop enable")
         #expect(try m.load("demo").screenSharing)
         // The helper recorded the switch but did not start the service (no firewall): that is not "on".
@@ -659,7 +659,7 @@ import Testing
             try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: m.directory("demo").path)
             return started
         }
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: m.directory("demo").path); _ = kill(started, SIGKILL) }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: m.directory("demo").path); if started > 0 { _ = kill(started, SIGKILL) } }
         #expect(throws: UTMError.self) { try m.openScreenTunnel("demo", spawn: spawn) }
         #expect(started > 0)
         var gone = false
@@ -696,5 +696,333 @@ import Testing
         #expect(lines.contains { $0.hasPrefix("PASS\tbase\tbundle digest equals the manifest, before the copies") })
         #expect(lines.contains { $0.hasPrefix("FAIL\t") && $0.contains("the copy could be created") })
         #expect(Files.exists(report.appendingPathComponent("shutdowns.txt")))
+    }
+}
+
+/// The second review of the Swift builder: one test for each finding that code could settle.
+@Suite struct SecondReview {
+    func manager(_ dir: URL, _ vm: FakeUTM, runner: CommandRunner = SystemRunner()) -> CopyManager {
+        let m = CopyManager(runner: runner, vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        m.sleep = { _ in }
+        return m
+    }
+    func rewrite(_ bundle: URL, _ change: (inout [String: Any]) -> Void) throws {
+        var c = try BundleConfig(bundle: bundle); change(&c.plist); try c.write(to: bundle)
+    }
+
+    // Identity
+
+    @Test func aCopiesFolderThatCannotBeListedStopsCreationAndStart() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let one = try m.create(base: base, name: "one")
+        let instances = dir.appendingPathComponent("data/instances").path
+        // Known paths in it can still be read and written, but its entries cannot be listed.
+        try FileManager.default.setAttributes([.posixPermissions: 0o300], ofItemAtPath: instances)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: instances) }
+        #expect((try? m.load("one")) != nil)
+        #expect(throws: UTMError.self) { try m.entries() }
+        #expect(throws: UTMError.self) { try m.start("one", waitSeconds: 1) }
+        #expect(vm.machines[one.id]?.status == "stopped")
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "two") }
+        #expect(vm.machines.count == 1 && vm.imports == 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: instances)
+        #expect(!Files.exists(m.directory("two")))
+        #expect((try? m.create(base: base, name: "two")) != nil)
+    }
+    @Test func aRecordThatNamesAnotherCopyIsNotActedOn() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let one = try m.create(base: base, name: "one"), two = try m.create(base: base, name: "two")
+        // The record of "one" now sits in the folder of "two".
+        try Files.writeJSON(one, to: m.directory("two").appendingPathComponent("copy.json"))
+        #expect(throws: UTMError.self) { try m.load("two") }
+        #expect(throws: UTMError.self) { try m.start("two", waitSeconds: 1) }
+        #expect(throws: UTMError.self) { try m.stop("two") }
+        #expect(throws: UTMError.self) { try m.remove("two") }
+        #expect(vm.deleted.isEmpty && vm.machines[one.id]?.status == "stopped" && vm.machines[two.id]?.status == "stopped")
+    }
+    @Test(arguments: [nil, "", "not-an-address"] as [String?])
+    func anAdapterWithoutAValidHardwareAddressPreventsBoot(_ address: String?) throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let r = try m.create(base: base, name: "demo")
+        // UTM's own configuration of the machine gains a second adapter with no usable address.
+        try rewrite(try vm.registeredBundle(r.id)) {
+            var nets = $0["Network"] as? [[String: Any]] ?? []
+            var extra: [String: Any] = ["Mode": "Shared"]; if let address { extra["MacAddress"] = address }
+            nets.append(extra); $0["Network"] = nets
+        }
+        #expect(throws: UTMError.self) { try HardwareIdentity(config: try BundleConfig(bundle: try vm.registeredBundle(r.id))) }
+        #expect(throws: UTMError.self) { try m.start("demo", waitSeconds: 1) }
+        #expect(vm.machines[r.id]?.status == "stopped")
+    }
+
+    // Recovery and cleanup
+
+    @Test func aFailureWhileFinishingACreationKeepsTheImportedMachine() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        m.checkpoint = { if $0 == "imported" { throw CopyManager.Interruption() } }
+        #expect(throws: CopyManager.Interruption.self) { try m.create(base: base, name: "demo") }
+        let planned = try m.load("demo")
+        m.checkpoint = { _ in }
+        // The retry fails for an ordinary reason: UTM cannot be asked.
+        vm.listError = UTMError("UTM: no answer")
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo") }
+        vm.listError = nil
+        #expect(vm.deleted.isEmpty && vm.machines[planned.id] != nil)
+        #expect(try m.load("demo") == planned)
+        // And for another: what UTM holds is not what was planned.
+        try rewrite(try vm.registeredBundle(planned.id)) { var n = $0["Network"] as! [[String: Any]]; n[0]["MacAddress"] = "02:00:00:00:00:01"; $0["Network"] = n }
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo") }
+        #expect(vm.deleted.isEmpty && vm.machines[planned.id] != nil)
+        #expect(try m.load("demo") == planned)
+        try rewrite(try vm.registeredBundle(planned.id)) { var n = $0["Network"] as! [[String: Any]]; n[0]["MacAddress"] = planned.mac[0]; $0["Network"] = n }
+        // Finished at last: the same machine, never imported a second time.
+        let done = try m.create(base: base, name: "demo")
+        #expect(done.state == .ready && done.id == planned.id && done.identity == planned.identity && vm.imports == 1 && vm.machines.count == 1)
+    }
+    @Test func aCleanupThatFailsKeepsTheRecordThatNamesTheMachine() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        // UTM registers the machine, reports a failure, and then refuses to delete it.
+        vm.importError = UTMError("UTM: the import failed"); vm.deleteError = UTMError("UTM: busy")
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo") }
+        let left = try m.load("demo")
+        #expect(left.state == .creating && vm.machines[left.id] != nil)
+        // The removal is refused the same way, and says so instead of returning.
+        #expect(throws: UTMError.self) { try m.remove("demo") }
+        #expect(Files.exists(m.directory("demo")))
+        // UTM answers the deletion but still lists the machine: not removed either.
+        vm.deleteError = nil; vm.deleteDoesNothing = true
+        #expect(throws: UTMError.self) { try m.remove("demo") }
+        #expect(Files.exists(m.directory("demo")))
+        #expect(try m.load("demo").id == left.id)
+        vm.deleteDoesNothing = false; vm.importError = nil
+        try m.remove("demo")
+        #expect(vm.deleted == [left.id] && !Files.exists(m.directory("demo")))
+    }
+    @Test func aStateFolderThatCannotBeRemovedIsAnError() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let r = try m.create(base: base, name: "demo")
+        let instances = dir.appendingPathComponent("data/instances").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: instances)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: instances) }
+        #expect(throws: UTMError.self) { try m.remove("demo") }
+        #expect(vm.deleted == [r.id] && Files.exists(m.directory("demo")))
+    }
+    @Test func aSuppliedKeyInterruptedBeforeItsLinkIsCompletedOnTheRetry() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        let given = dir.appendingPathComponent("mine")
+        #expect(SystemRunner().run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", given.path]).ok)
+        var options = CopyManager.CreateOptions(); options.publicKey = given.appendingPathExtension("pub")
+        m.checkpoint = { if $0 == "key copied" { throw CopyManager.Interruption() } }
+        #expect(throws: CopyManager.Interruption.self) { try m.create(base: base, name: "demo", options: options) }
+        let planned = try m.load("demo"), key = m.keyFile("demo")
+        #expect(Files.exists(key.appendingPathExtension("pub")) && (try? FileManager.default.destinationOfSymbolicLink(atPath: key.path)) == nil)
+        m.checkpoint = { _ in }
+        // Another key is not taken in its place.
+        var other = CopyManager.CreateOptions(); other.publicKey = dir.appendingPathComponent("other.pub")
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo", options: other) }
+        // The retry needs no option: the record names the key. The missing link is made; nothing else changes.
+        let done = try m.create(base: base, name: "demo")
+        #expect(done.state == .ready && done.identity == planned.identity && done.instanceID == planned.instanceID && vm.imports == 1)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: key.path) == given.standardizedFileURL.path)
+        #expect(Files.text(key.appendingPathExtension("pub")) == Files.text(given.appendingPathExtension("pub")))
+        // A public key alone, for use through the SSH agent, stays supported: nothing is linked.
+        let alone = dir.appendingPathComponent("agent.pub")
+        try FileManager.default.copyItem(at: given.appendingPathExtension("pub"), to: alone)
+        var agent = CopyManager.CreateOptions(); agent.publicKey = alone
+        _ = try m.create(base: base, name: "agent", options: agent)
+        #expect(Files.exists(m.keyFile("agent").appendingPathExtension("pub")) && !Files.exists(m.keyFile("agent")))
+    }
+
+    // Exclusive ownership
+
+    @Test func bothWaysIntoAWorkspaceCompeteForOneClaim() throws {
+        let url = try Fixture.temporary().appendingPathComponent("work")
+        // Build A has created the folder and is paused before its claim. Build B adopts the folder.
+        #expect(mkdir(url.path, 0o700) == 0)
+        let b = try Workspace.acquire(url)
+        let claim = url.appendingPathComponent(Workspace.claim), bClaim = Files.text(claim)
+        // A goes on: it does not get the workspace, B's claim is not replaced and the folder is not removed.
+        #expect(throws: UTMError.self) { try Workspace.claimed(url, created: true) }
+        #expect(Files.isDirectory(url) && Files.text(claim) == bClaim && bClaim == "\(getpid())\n")
+        try "b".write(to: url.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        #expect(throws: UTMError.self) { try Workspace.acquire(url) }
+        #expect(Files.text(url.appendingPathComponent("b.txt")) == "b")
+        b.directory.remove()
+    }
+    @Test func removalAndCreationOfANameExcludeEachOther() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        m.checkpoint = { if $0 == "imported" { throw CopyManager.Interruption() } }
+        #expect(throws: CopyManager.Interruption.self) { try m.create(base: base, name: "demo") }
+        m.checkpoint = { _ in }
+        let planned = try m.load("demo")
+        // Another process holds the name, as a creation or a removal does from its first step to its last.
+        let held = try m.lockName("demo")
+        #expect(throws: UTMError.self) { try m.remove("demo") }
+        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo") }
+        #expect(vm.deleted.isEmpty)
+        #expect(try m.load("demo") == planned)
+        close(held)
+        // The lock is the same file once the copy's folder is gone, and free again.
+        try m.remove("demo")
+        #expect(!Files.exists(m.directory("demo")) && vm.deleted == [planned.id])
+        let again = try m.lockName("demo"); close(again)
+        #expect(try m.create(base: base, name: "demo").id != planned.id)
+    }
+
+    // The seed drive
+
+    @Test func onlyTheSeedDriveIsDetachedAndOnlyAfterTheFirstStart() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        var r = try m.create(base: base, name: "demo")
+        let seed = try #require(r.seedDrive), bundle = try vm.registeredBundle(r.id)
+        // The person attached two drives of their own; one looks like a seed.
+        try rewrite(bundle) {
+            var d = $0["Drive"] as! [[String: Any]]
+            d.append(["Identifier": "EXTRA-1", "ImageName": "EXTRA-1.img", "ReadOnly": false]); d.append(["Identifier": "EXTRA-2", "ImageName": "EXTRA-2.iso", "ReadOnly": true])
+            $0["Drive"] = d
+        }
+        #expect(try BundleConfig(bundle: bundle).drives.map(\.identifier) == ["D", seed, "EXTRA-1", "EXTRA-2"])
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }                 // never started: the seed is still needed
+        r.address = "192.0.2.1"; try Files.writeJSON(r, to: m.directory("demo").appendingPathComponent("copy.json"))
+        vm.machines[r.id]?.status = "started"
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }                 // running
+        vm.machines[r.id]?.status = "stopped"
+        #expect(vm.removedDrives.isEmpty)
+        try m.dropSeed("demo")
+        #expect(vm.removedDrives == [seed])
+        #expect(try BundleConfig(bundle: bundle).drives.map(\.identifier) == ["D", "EXTRA-1", "EXTRA-2"])
+        #expect(!(try m.load("demo").seedAttached))
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }                 // detached already
+        #expect(vm.removedDrives == [seed])
+    }
+    @Test func aSeedThatCannotBeToldApartIsNotDetached() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
+        var r = try m.create(base: base, name: "demo")
+        r.address = "192.0.2.1"
+        let bundle = try vm.registeredBundle(r.id), seed = try #require(r.seedDrive), file = m.directory("demo").appendingPathComponent("copy.json")
+        // The record does not name it.
+        var unnamed = r; unnamed.seedDrive = nil; try Files.writeJSON(unnamed, to: file)
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }
+        // Two drives carry its identifier.
+        try Files.writeJSON(r, to: file)
+        try rewrite(bundle) { var d = $0["Drive"] as! [[String: Any]]; d.append(["Identifier": seed, "ImageName": "x.iso", "ReadOnly": true]); $0["Drive"] = d }
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }
+        // The drive with its identifier is the first one, or writable: not a seed this program attached.
+        try rewrite(bundle) { $0["Drive"] = [["Identifier": seed, "ImageName": "\(seed).iso", "ReadOnly": true], ["Identifier": "D", "ImageName": "D.img", "ReadOnly": false]] }
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }
+        try rewrite(bundle) { $0["Drive"] = [["Identifier": "D", "ImageName": "D.img", "ReadOnly": false], ["Identifier": seed, "ImageName": "\(seed).iso", "ReadOnly": false]] }
+        #expect(throws: UTMError.self) { try m.dropSeed("demo") }
+        #expect(vm.removedDrives.isEmpty)
+        #expect(try m.load("demo").seedAttached)
+    }
+
+    // Verification
+
+    @Test func aBaseThatIsNotItsManifestIsNeverCloned() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), report = dir.appendingPathComponent("report")
+        Files.setWritable(base, true); try Data([0]).write(to: base.appendingPathComponent("Data/D.img")); Files.setWritable(base, false)
+        let log = StepLog(); log.quiet = true
+        let verifier = Verifier(runner: SystemRunner(), vm: vm, copies: manager(dir, vm), progress: log)
+        #expect(try verifier.verify(base: base, report: report) == false)
+        #expect(vm.imports == 0 && vm.machines.isEmpty && !Files.exists(dir.appendingPathComponent("data/instances")))
+        let lines = (Files.text(report.appendingPathComponent("results.tsv")) ?? "").split(separator: "\n")
+        #expect(lines.count == 2 && lines[0].hasPrefix("FAIL\tbase\tbundle digest equals the manifest"))
+        // A writable base is the same case.
+        let other = try Fixture.temporary(), loose = try Fixture.sealedBase(in: other)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: loose.appendingPathComponent("config.plist").path)
+        #expect(try verifier.verify(base: loose, report: other.appendingPathComponent("report")) == false)
+        #expect(vm.imports == 0)
+    }
+    @Test func twoFailedProbesAreNotAGPUPass() {
+        #expect(Verifier.gpu(atBuild: "passed", now: .passed) == "passed")
+        #expect(Verifier.gpu(atBuild: "passed", now: .failed) == "not passed: failed")
+        #expect(Verifier.gpu(atBuild: "passed", now: .missing) == "not passed: missing")
+        // The same label at the build and now, and still not a pass: the base is unqualified.
+        #expect(Verifier.gpu(atBuild: "failed", now: .failed).hasPrefix("unqualified"))
+        #expect(Verifier.gpu(atBuild: "missing", now: .passed).hasPrefix("unqualified"))
+        #expect(Verifier.gpu(atBuild: "", now: .passed).hasPrefix("unqualified"))
+    }
+
+    // Screen Sharing
+
+    @Test func aListenerWithoutThePermissionIsReportedAsThat() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        var answer = ProcessResult(status: 0, stdout: "screen_sharing=enabled service=loaded permission=missing(0/2) allowed=vmuser\n")
+        let m = manager(dir, vm, runner: ScriptedRunner { exe, _ in exe == "/usr/bin/ssh" ? answer : nil })
+        var r = try m.create(base: base, name: "demo")
+        r.address = "192.0.2.1"; try Files.writeJSON(r, to: m.directory("demo").appendingPathComponent("copy.json"))
+        // The service listens, so the switch is on; the missing permission is a fact of its own, not a failure:
+        // a person can still grant it at the copy's window.
+        let listening = try m.setScreenSharing("demo", on: true)
+        #expect(listening.enabled && listening.serviceLoaded && !listening.consented && listening.permission == "missing(0/2)")
+        answer = ProcessResult(status: 0, stdout: "screen_sharing=enabled service=loaded permission=granted allowed=vmuser\n")
+        #expect(try m.setScreenSharing("demo", on: true).consented)
+    }
+    @Test func aForwardCountsAsClosedOnlyWhenItsProcessEnded() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        let off = ProcessResult(status: 0, stdout: "screen_sharing=disabled service=not-loaded permission=granted\n")
+        let m = manager(dir, vm, runner: ScriptedRunner { exe, _ in exe == "/usr/bin/ssh" ? off : nil })
+        m.sleep = { Thread.sleep(forTimeInterval: $0) }
+        var r = try m.create(base: base, name: "demo")
+        let file = m.directory("demo").appendingPathComponent("copy.json")
+        r.address = "192.0.2.1"; try Files.writeJSON(r, to: file)
+        // No forward was ever opened.
+        #expect(try m.setScreenSharing("demo", on: false).forward == .none)
+        // A running one is ended, and seen to have ended.
+        let pid = try CopyManager.spawnDetached("/bin/sleep", ["60"])
+        defer { if pid > 0 { _ = kill(pid, SIGKILL) } }
+        let process = try #require(OwnedProcess.record(pid: pid, runner: SystemRunner()))
+        r.tunnel = .init(process: process, port: 5999); try Files.writeJSON(r, to: file)
+        #expect(try m.setScreenSharing("demo", on: false).forward == .closed(port: 5999))
+        #expect(!process.isAlive(runner: SystemRunner()))
+        #expect(try m.load("demo").tunnel == nil)
+        // A record of one that ended earlier is cleared, and reported as not running, not as closed now.
+        r.tunnel = .init(process: process, port: 5999); try Files.writeJSON(r, to: file)
+        #expect(try m.setScreenSharing("demo", on: false).forward == .notRunning(port: 5999))
+    }
+
+    // Shared downloads, the wait budget
+
+    @Test func twoBuildsThatNeedTheSameDownloadDoNotDisturbEachOther() throws {
+        let dir = try Fixture.temporary(), content = Data("tool".utf8)
+        let tool = try JSONDecoder().decode(BuilderPins.Tool.self, from: JSONSerialization.data(withJSONObject:
+            ["version": "1.0", "url": "https://example.invalid/tool.tar.gz", "sha256": Digest.sha256(content), "archive_binary": "tool"]))
+        let counter = NSLock(); var downloads = 0
+        func builder() -> BaseBuilder {
+            let log = StepLog(); log.quiet = true
+            return BaseBuilder(runner: ScriptedRunner { exe, args in
+                guard exe == "/usr/bin/curl", let o = args.firstIndex(of: "-o") else { return nil }
+                counter.lock(); downloads += 1; counter.unlock()
+                Thread.sleep(forTimeInterval: 0.4)                     // both builds would be downloading at once
+                try? content.write(to: URL(fileURLWithPath: args[o + 1]))
+                return ProcessResult(status: 0)
+            }, vm: FakeUTM(), data: DataRoot(dir), progress: log)
+        }
+        let results = NSLock(); var files: [URL] = [], errors: [Error] = []
+        let group = DispatchGroup()
+        for b in [builder(), builder()] {
+            DispatchQueue.global().async(group: group) {
+                do { let f = try b.cachedTool("tool", tool); results.lock(); files.append(f); results.unlock() }
+                catch { results.lock(); errors.append(error); results.unlock() }
+            }
+        }
+        group.wait()
+        #expect(errors.isEmpty && files.count == 2 && downloads == 1)
+        #expect(try Data(contentsOf: dir.appendingPathComponent("cache/tool-1.0.tar.gz")) == content)
+        #expect(!Files.exists(dir.appendingPathComponent("cache/tool-1.0.tar.gz.part")))
+    }
+    @Test func theWaitBudgetIsReadFromAClockThatOnlyRunsForwardBeforeEveryPoll() {
+        let vm = FakeUTM()
+        vm.machines["a"] = .init(name: "a", status: "started", readOnlyEntries: 0, machineIdentifier: "m")
+        // Every pause really takes five seconds, not the one it was asked for.
+        var clock: TimeInterval = 1000
+        #expect(!vm.wait("a", status: "stopped", seconds: 10, sleep: { _ in clock += 5 }, now: { clock }))
+        #expect(vm.listCalls == 2)                              // at 0 s and at 5 s; at 10 s the budget is spent before a third poll
+        // A request that takes the whole budget leaves no further poll.
+        let slow = FakeUTM(); slow.machines["a"] = vm.machines["a"]
+        var t: TimeInterval = 0
+        slow.onList = { t += 12 }
+        #expect(!slow.wait("a", status: "stopped", seconds: 10, sleep: { _ in t += 1 }, now: { t }))
+        #expect(slow.listCalls == 1)
     }
 }

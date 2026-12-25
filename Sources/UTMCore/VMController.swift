@@ -27,8 +27,9 @@ public protocol VMController {
     /// First start after installation, with Apple's Guest Provisioning.
     func startProvisioning(_ id: String, account: ProvisioningAccount) throws
     func addresses(_ id: String) throws -> [String]
-    /// Keeps the first drive only. Returns the number of drives left.
-    func keepFirstDriveOnly(_ id: String) throws -> Int
+    /// Detaches the one drive with that identifier and leaves every other drive. Returns the identifiers of the
+    /// drives the machine has afterwards, in order.
+    func removeDrive(_ id: String, drive: String) throws -> [String]
     func minimizeWindow(named name: String) throws -> Bool
     /// Where the front end keeps the bundle of a registered machine. Its configuration there is what the machine
     /// boots with, so that is where a machine's effective hardware identity is read. Read only.
@@ -42,18 +43,23 @@ public extension VMController {
     }
     /// Whether UTM lists the machine. A listing that fails is an error, never "absent".
     func exists(_ id: String) throws -> Bool { try list().contains { $0.id == id } }
-    /// Polls until the machine has the status, or the time is up. The budget is time, not polls: what each
-    /// request to UTM took counts against it, as does each pause. (Pauses count at their nominal length, so a
-    /// test that replaces `sleep` does not wait.)
-    func wait(_ id: String, status wanted: String, seconds: Int, sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) -> Bool {
-        var spent: TimeInterval = 0
-        while true {
-            let asked = Date()
+    /// Polls until the machine has the status, or the time is up. The budget is time on a clock that only runs
+    /// forward (time since boot), not a number of polls and not the wall clock: whatever a request to UTM or a
+    /// pause really took counts, and the deadline is looked at before every poll. A pause counts for at least its
+    /// nominal second, so a test that replaces `sleep` does not wait.
+    func wait(_ id: String, status wanted: String, seconds: Int, sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+              now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> Bool {
+        let began = now()
+        var unslept: TimeInterval = 0      // nominal pause time that did not really pass
+        func spent() -> TimeInterval { now() - began + unslept }
+        while spent() < TimeInterval(seconds) {
             if (try? status(id)) == wanted { return true }
-            spent += Date().timeIntervalSince(asked)
-            guard spent + 1 <= TimeInterval(seconds) else { return false }
-            sleep(1); spent += 1
+            guard spent() + 1 <= TimeInterval(seconds) else { return false }
+            let paused = now()
+            sleep(1)
+            unslept += max(0, 1 - (now() - paused))
         }
+        return false
     }
     func ipv4(_ id: String) -> String? {
         ((try? addresses(id)) ?? []).first { $0.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$", options: .regularExpression) != nil }

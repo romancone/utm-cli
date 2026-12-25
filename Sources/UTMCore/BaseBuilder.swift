@@ -82,14 +82,16 @@ public final class BaseBuilder {
     public func verifiedRestoreImage(_ source: RestoreSource, publisherCheck: Bool, catalog: Data? = nil) throws -> (file: URL, check: String) {
         try Files.makeDirectory(data.cache)
         let file = data.cache.appendingPathComponent(source.fileName)
-        if !Files.exists(file) {
-            progress.step("downloading \(source.url)")
-            let part = file.appendingPathExtension("part")
-            try runner.require("downloading the restore image (run again to resume)", "/usr/bin/curl", ["-fL", "--proto", "=https,file", "--retry", "3", "-C", "-", "-o", part.path, source.url], timeout: 6 * 3600)
-            try FileManager.default.moveItem(at: part, to: file)
+        let got: String = try cacheEntry(file) {
+            if !Files.exists(file) {
+                progress.step("downloading \(source.url)")
+                let part = file.appendingPathExtension("part")
+                try runner.require("downloading the restore image (run again to resume)", "/usr/bin/curl", ["-fL", "--proto", "=https,file", "--retry", "3", "-C", "-", "-o", part.path, source.url], timeout: 6 * 3600)
+                try FileManager.default.moveItem(at: part, to: file)
+            }
+            progress.step("verifying the restore image against --sha256")
+            return try Digest.sha256(file)
         }
-        progress.step("verifying the restore image against --sha256")
-        let got = try Digest.sha256(file)
         guard got == source.sha256 else { throw UTMError("restore image digest \(got) does not match --sha256 \(source.sha256) (\(file.path)); nothing was installed") }
         guard publisherCheck else { return (file, "equal to --sha256; Apple's restore catalog was not compared (--no-publisher-check)") }
         let list: Data
@@ -104,14 +106,31 @@ public final class BaseBuilder {
         return (file, "equal to --sha256; build, address and SHA-1 equal to Apple's restore catalog for \(AppleRestoreCatalog.virtualMac) at \(AppleRestoreCatalog.address), fetched at build time")
     }
 
-    func cachedTool(_ name: String, _ tool: BuilderPins.Tool) throws -> URL {
-        let file = data.cache.appendingPathComponent("\(name)-\(tool.version).tar.gz")
-        if !Files.exists(file) {
-            let part = file.appendingPathExtension("part")
-            try runner.require("downloading \(name)", "/usr/bin/curl", ["-fsSL", "--proto", "=https", "--retry", "3", "-o", part.path, tool.url], timeout: 900)
-            try FileManager.default.moveItem(at: part, to: file)
+    /// One build at a time looks at, downloads, moves and reads a file of the cache. Builds with different
+    /// workspaces share the cache and so the partial file of a download; the lock is a file beside the entry, held
+    /// until the entry was read, and a second build waits for it and then finds the finished file.
+    func cacheEntry<T>(_ file: URL, _ body: () throws -> T) throws -> T {
+        let fd = open(file.path + ".lock", O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { throw UTMError("cannot lock \(file.path): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            progress.step("waiting for another build that is using \(file.lastPathComponent)")
+            guard flock(fd, LOCK_EX) == 0 else { throw UTMError("cannot lock \(file.path): \(String(cString: strerror(errno)))") }
         }
-        guard try Digest.sha256(file) == tool.sha256 else { throw UTMError("\(file.path) does not match the pinned SHA-256 of \(name)") }
+        return try body()
+    }
+
+    func cachedTool(_ name: String, _ tool: BuilderPins.Tool) throws -> URL {
+        try Files.makeDirectory(data.cache)
+        let file = data.cache.appendingPathComponent("\(name)-\(tool.version).tar.gz")
+        try cacheEntry(file) {
+            if !Files.exists(file) {
+                let part = file.appendingPathExtension("part")
+                try runner.require("downloading \(name)", "/usr/bin/curl", ["-fsSL", "--proto", "=https", "--retry", "3", "-o", part.path, tool.url], timeout: 900)
+                try FileManager.default.moveItem(at: part, to: file)
+            }
+            guard try Digest.sha256(file) == tool.sha256 else { throw UTMError("\(file.path) does not match the pinned SHA-256 of \(name)") }
+        }
         return file
     }
 

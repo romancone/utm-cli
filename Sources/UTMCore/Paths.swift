@@ -79,11 +79,20 @@ public struct OwnedDirectory {
         Files.setWritable(url, true)
         try? FileManager.default.removeItem(at: url)
     }
+    /// The same, where a folder that is still there afterwards is an error.
+    public func removeOrThrow() throws {
+        Files.setWritable(url, true)
+        do { try FileManager.default.removeItem(at: url) } catch {
+            var info = stat()
+            if lstat(url.path, &info) == 0 { throw UTMError("cannot remove \(url.path): \(error.localizedDescription)") }
+        }
+    }
 }
 
-/// The workspace of one build, held by this process alone. A folder that does not exist is created exclusively.
-/// A folder that exists is adopted only while it is empty, and by one process: the claim is a file that only one
-/// caller can create, and the folder is looked at again once the claim is in it.
+/// The workspace of one build, held by this process alone. A folder that does not exist is created; one that
+/// exists is adopted only while it is empty. Either way it is held through the claim, a file only one caller can
+/// create, and the folder is looked at again once the claim is in it. A caller that created the folder and then
+/// finds another's claim in it has lost: it leaves the folder alone.
 public struct Workspace {
     public static let claim = ".utm-cli-workspace"
     public let directory: OwnedDirectory
@@ -91,25 +100,28 @@ public struct Workspace {
     public var url: URL { directory.url }
 
     public static func acquire(_ url: URL) throws -> Workspace {
-        if mkdir(url.path, 0o700) == 0 {
-            try Files.write("\(getpid())\n", to: url.appendingPathComponent(claim))
-            return Workspace(directory: OwnedDirectory(url: url), created: true)
-        }
+        if mkdir(url.path, 0o700) == 0 { return try claimed(url, created: true) }
         guard errno == EEXIST else { throw UTMError("cannot create the workspace \(url.path): \(String(cString: strerror(errno)))") }
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw UTMError("the workspace \(url.path) is not a folder", code: 2) }
+        return try claimed(url, created: false)
+    }
+    /// Takes the claim of a folder that is there. Both ways into a workspace end here, so they compete for the
+    /// one file; an existing claim is never replaced, and a failure removes nothing but this caller's own claim.
+    static func claimed(_ url: URL, created: Bool) throws -> Workspace {
         let fd = open(url.appendingPathComponent(claim).path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else {
             if errno == EEXIST { throw UTMError("the workspace \(url.path) belongs to another build", code: 2) }
             throw UTMError("cannot claim the workspace \(url.path): \(String(cString: strerror(errno)))")
         }
+        _ = "\(getpid())\n".withCString { write(fd, $0, strlen($0)) }
         close(fd)
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? ["?"]
         guard entries == [claim] else {
             unlink(url.appendingPathComponent(claim).path)
             throw UTMError("the workspace \(url.path) exists and is not empty; it is removed after the build, so name a new folder", code: 2)
         }
-        return Workspace(directory: OwnedDirectory(url: url), created: false)
+        return Workspace(directory: OwnedDirectory(url: url), created: created)
     }
     /// Gives up a workspace nothing was written to: a folder this build created goes, an adopted one stays, empty.
     public func release() {
