@@ -103,7 +103,7 @@ extension CopyManager {
             // log since its current start. Another service of the same project says nothing about this one.
             let found = session.run("docker ps --filter publish=\(port) --format '{{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}' | head -1", timeout: 60)
             guard case .exited(0, let out, _) = found else { return ServingProcess() }
-            let fields = out.split(separator: " ").map(String.init)
+            let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
             guard fields.count == 2, fields[1].hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
             guard fields[0].range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
                   case .exited(0, let log, let errors) = session.run("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' \(fields[0]))\" \(fields[0])", timeout: 120) else { return ServingProcess(application: true) }

@@ -529,6 +529,28 @@ enum Shared {
         let elsewhere = try s.m.benchmark("demo", request: request)
         #expect(elsewhere.backend.observed == "unverified" && elsewhere.backend.basis.last?.contains("not an address inside the guest") == true)
     }
+    @Test func anUbuntuWorkloadIsReadFromTheContainerThatPublishesThePort() throws {
+        // What the guest's commands print, line breaks included, as a real guest does.
+        let dir = try Fixture.temporary(), vm = FakeUTM(), guest = Shared.Guest()
+        let m = CopyManager(runner: guest.runner, vm: vm, data: DataRoot(dir.appendingPathComponent("data")))
+        let record = CopyRecord(state: .ready, name: "demo", id: "X", screenSharing: false, base: "/b.utm", baseDigest: "d", mac: ["02:00:00:00:00:01"], machineIdentifier: "", plannedMachineIdentifier: nil,
+                                instanceID: "i", baseIdentity: HardwareIdentity(uuid: "B", mac: ["02:00:00:00:00:02"], machineIdentifier: ""), created: "", address: nil, seedAttached: true, tunnel: nil,
+                                guest: .ubuntu, sshPort: 2200)
+        let session = GuestSSH(user: "ubuntu", host: "127.0.0.1", port: 2200, key: dir, knownHosts: dir, runner: guest.runner)
+        let venus = try Self.log("ubuntu-venus").joined(separator: "\n") + "\n"
+        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 0, stdout: "84fa05beefb3 /home/ubuntu/.local/share/utm-cli/application\n")),
+                         ("docker logs --since", ProcessResult(status: 0, stdout: "", stderr: venus))]
+        let served = m.servingProcess(record, session: session, port: 8080)
+        #expect(served.application == true && served.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
+        #expect(guest.commands.contains { $0.contains("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' 84fa05beefb3)\" 84fa05beefb3") })
+        // A container of another project on that port, and no container at all.
+        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 0, stdout: "0123456789ab /home/ubuntu/other\n"))]
+        #expect(m.servingProcess(record, session: session, port: 8080).application == false)
+        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 0, stdout: "\n"))]
+        #expect(m.servingProcess(record, session: session, port: 8080).application == false)
+        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 255, stderr: "Connection closed"))]
+        #expect(m.servingProcess(record, session: session, port: 8080).application == nil)
+    }
     @Test func onlyAnAddressInsideTheGuestIsTiedToAProcess() {
         #expect(CopyManager.guestLocal("http://127.0.0.1:8080/completion") == 8080 && CopyManager.guestLocal("http://localhost/health") == 80)
         #expect(CopyManager.guestLocal("https://127.0.0.1/x") == 443 && CopyManager.guestLocal("http://[::1]:9000/") == 9000)
