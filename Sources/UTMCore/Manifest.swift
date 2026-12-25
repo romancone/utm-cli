@@ -3,7 +3,7 @@ import Foundation
 /// The local record of one sealed base, written next to the bundle. It holds no host path and no secret.
 public struct BaseManifest: Codable {
     public struct Source: Codable { public let url, build, version, sha256: String; public let bytes: Int; public let checksum_check: String }
-    public struct Inputs: Codable { public let file, sha256: String; public let source_repository_commit: String?; public let tools: BuildInputs.Tools }
+    public struct Config: Codable { public let file, sha256: String; public let source_repository_commit: String?; public let tools: BuilderPins.Tools }
     public struct Builder: Codable {
         public let commit: String?; public let uncommitted_files: Int?
         public let guest_assets_sha256: String            // one digest over every guest asset, as for a bundle
@@ -37,13 +37,13 @@ public struct BaseManifest: Codable {
     public let name, os, release, arch, revision, built_utc: String
     public let build_seconds: Int
     public let source: Source
-    public let inputs: Inputs
+    public let config: Config
     public let builder: Builder
     public let host: Host
     public let guest: Guest
     public let metal_shim: Shim
     public let firewall: Firewall
-    public let profiles: [String: String]
+    public let copies: [String: String]              // what every copy is: its account, desktop and the one option
     public let manual_actions: [ManualAction]
     public let hardware: Hardware
     public let bundle: Bundle

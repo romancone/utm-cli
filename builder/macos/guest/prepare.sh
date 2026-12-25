@@ -17,7 +17,7 @@ LIB=/usr/local/libexec/utm-base
 U=vmuser
 H=imagesetup
 [ "$(id -u)" = 0 ] || { echo 'run as root' >&2; exit 1; }
-[ -f "$S/inputs.json" ] || { echo "no inputs.json in $S" >&2; exit 1; }
+[ -f "$S/pins.json" ] || { echo "no pins.json in $S" >&2; exit 1; }
 id "$U" >/dev/null 2>&1 || { echo "no account $U: provision the build VM with it" >&2; exit 1; }
 
 install -d -o root -g wheel -m 0755 "$LIB" /usr/local/bin
@@ -67,9 +67,9 @@ echo "secure_token: $U=$(st "$U") $H=$(st "$H")"
 # 2. The two tools, each from its pinned archive, verified here again before only the named member is installed.
 for tool in mise uv; do
   archive="$S/$tool.tar.gz"
-  [ "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" = "$(jq -er ".tools.$tool.sha256" "$S/inputs.json")" ] \
+  [ "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" = "$(jq -er ".tools.$tool.sha256" "$S/pins.json")" ] \
     || { echo "$tool archive digest mismatch" >&2; exit 1; }
-  member=$(jq -er ".tools.$tool.archive_binary" "$S/inputs.json")
+  member=$(jq -er ".tools.$tool.archive_binary" "$S/pins.json")
   t=$(mktemp -d)
   tar -xzf "$archive" -C "$t" "$member"
   install -o root -g wheel -m 0755 "$t/$member" "/usr/local/bin/$tool"

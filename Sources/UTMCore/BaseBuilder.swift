@@ -2,8 +2,8 @@ import Foundation
 
 /// Everything one macOS base build is asked to do. All of it comes from the command line; there is no catalog.
 public struct BuildRequest {
-    public var restore: RestoreSource
-    public var inputsFile: URL
+    /// build.toml: the restore image and the builder's pins.
+    public var configFile: URL
     public var revision: String
     public var output: URL
     public var work: URL?
@@ -17,8 +17,8 @@ public struct BuildRequest {
     public var repository: URL
     /// This executable, which also answers ssh's password prompt once (see Askpass).
     public var executable: String
-    public init(restore: RestoreSource, inputsFile: URL, revision: String, output: URL, repository: URL, executable: String) {
-        self.restore = restore; self.inputsFile = inputsFile; self.revision = revision; self.output = output; self.repository = repository; self.executable = executable
+    public init(configFile: URL, revision: String, output: URL, repository: URL, executable: String) {
+        self.configFile = configFile; self.revision = revision; self.output = output; self.repository = repository; self.executable = executable
     }
     public static let release = "27"
     public var name: String { "macos-\(BuildRequest.release)-arm64-\(revision)" }
@@ -61,10 +61,10 @@ public final class BaseBuilder {
     // MARK: Checks that need no machine
 
     /// Argument and path checks. Nothing is created, downloaded or started before these pass.
-    public func validate(_ request: BuildRequest) throws -> (inputs: BuildInputs, inputsDigest: String, work: URL, output: URL) {
+    public func validate(_ request: BuildRequest) throws -> (config: BuildConfig, configDigest: String, work: URL, output: URL) {
         guard Names.revision(request.revision) else { throw UTMError("--revision must look like r1", code: 2) }
         guard request.diskGiB >= 32, request.memoryMiB >= 4096, request.cpuCores >= 2 else { throw UTMError("a macOS guest needs at least 32 GiB of disk, 4096 MiB of memory and 2 cores", code: 2) }
-        let loaded = try BuildInputs.load(request.inputsFile)
+        let loaded = try BuildConfig.load(request.configFile)
         let output = PathSafety.resolved(request.output.path)
         let work = PathSafety.resolved(request.work?.path ?? data.work.appendingPathComponent("\(request.name)-\(Stamp.compact())").path)
         try PathSafety.checkWorkspace(work: work, output: output)
@@ -72,7 +72,7 @@ public final class BaseBuilder {
             throw UTMError("\(existing.path) exists already; choose another --output", code: 2)
         }
         guard Files.isDirectory(request.guestAssets) else { throw UTMError("no guest assets at \(request.guestAssets.path); run utm-cli from its checkout or pass --repository") }
-        return (loaded.inputs, loaded.sha256, work, output)
+        return (loaded.config, loaded.sha256, work, output)
     }
 
     /// The restore image in the cache: downloaded once, then equal to --sha256 and, unless told otherwise, to
@@ -86,10 +86,10 @@ public final class BaseBuilder {
             try runner.require("downloading the restore image (run again to resume)", "/usr/bin/curl", ["-fL", "--proto", "=https,file", "--retry", "3", "-C", "-", "-o", part.path, source.url], timeout: 6 * 3600)
             try FileManager.default.moveItem(at: part, to: file)
         }
-        progress.step("verifying the restore image against --sha256")
+        progress.step("verifying the restore image against restore.sha256")
         let got = try Digest.sha256(file)
-        guard got == source.sha256 else { throw UTMError("restore image digest \(got) does not match --sha256 \(source.sha256) (\(file.path)); nothing was installed") }
-        guard publisherCheck else { return (file, "equal to --sha256; Apple's restore catalog was not compared (--no-publisher-check)") }
+        guard got == source.sha256 else { throw UTMError("restore image digest \(got) does not match restore.sha256 \(source.sha256) (\(file.path)); nothing was installed") }
+        guard publisherCheck else { return (file, "equal to restore.sha256; Apple's restore catalog was not compared (--no-publisher-check)") }
         let list: Data
         if let catalog { list = catalog } else {
             let r = try runner.require("reading Apple's restore catalog (use --no-publisher-check for an image Apple no longer lists)", "/usr/bin/curl", ["-fsS", "--proto", "=https", AppleRestoreCatalog.address], timeout: 120)
@@ -99,10 +99,10 @@ public final class BaseBuilder {
             throw UTMError("Apple's restore catalog does not list build \(source.build) at this address for virtual Macs (use --no-publisher-check for an image Apple no longer lists)")
         }
         guard try Digest.sha1(file) == listed else { throw UTMError("the restore image does not have the SHA-1 Apple's catalog lists for build \(source.build)") }
-        return (file, "equal to --sha256; build, address and SHA-1 equal to Apple's restore catalog for \(AppleRestoreCatalog.virtualMac) at \(AppleRestoreCatalog.address), fetched at build time")
+        return (file, "equal to restore.sha256; build, address and SHA-1 equal to Apple's restore catalog for \(AppleRestoreCatalog.virtualMac) at \(AppleRestoreCatalog.address), fetched at build time")
     }
 
-    func cachedTool(_ name: String, _ tool: BuildInputs.Tool) throws -> URL {
+    func cachedTool(_ name: String, _ tool: BuilderPins.Tool) throws -> URL {
         let file = data.cache.appendingPathComponent("\(name)-\(tool.version).tar.gz")
         if !Files.exists(file) {
             let part = file.appendingPathExtension("part")
@@ -117,7 +117,7 @@ public final class BaseBuilder {
 
     public func build(_ request: BuildRequest) throws -> BuildResult {
         let checked = try validate(request)
-        let inputs = checked.inputs, output = checked.output
+        let inputs = checked.config.builder, restore = checked.config.restore, output = checked.output
         guard runner.run("/usr/bin/sw_vers", ["-productVersion"]).out.split(separator: ".").first.flatMap({ Int($0) }) ?? 0 >= 27 else {
             throw UTMError("macOS guests with Guest Provisioning need macOS 27 or later on this Mac")
         }
@@ -129,7 +129,7 @@ public final class BaseBuilder {
         let workspace = try Workspace.acquire(checked.work)
         let work = workspace.directory
         let image: (file: URL, check: String)
-        do { image = try verifiedRestoreImage(request.restore, publisherCheck: request.publisherCheck) }
+        do { image = try verifiedRestoreImage(restore, publisherCheck: request.publisherCheck) }
         catch { workspace.release(); throw error }
         progress.step("restore image: \(image.check)")
         let logs = work.url.appendingPathComponent("logs"); try Files.makeDirectory(logs)
@@ -139,17 +139,17 @@ public final class BaseBuilder {
         progress.step("builder \(revision.commit ?? "(no Git checkout)"), image \(request.name), workspace \(work.url.path)")
         var sourceCommit = request.sourceCommit
         if sourceCommit == nil {
-            let dir = request.inputsFile.deletingLastPathComponent().path
+            let dir = request.configFile.deletingLastPathComponent().path
             if runner.run("/usr/bin/git", ["-C", dir, "rev-parse", "--is-inside-work-tree"]).ok {
-                guard runner.run("/usr/bin/git", ["--no-optional-locks", "-C", dir, "status", "--porcelain", "--", request.inputsFile.lastPathComponent]).out.isEmpty else {
-                    throw UTMError("the inputs document has uncommitted changes in its repository; commit them or pass --source-commit")
+                guard runner.run("/usr/bin/git", ["--no-optional-locks", "-C", dir, "status", "--porcelain", "--", request.configFile.lastPathComponent]).out.isEmpty else {
+                    throw UTMError("the build configuration has uncommitted changes in its repository; commit them or pass --source-commit")
                 }
                 sourceCommit = runner.run("/usr/bin/git", ["-C", dir, "rev-parse", "HEAD"]).out
             }
         }
 
         let miseArchive = try cachedTool("mise", inputs.tools.mise), uvArchive = try cachedTool("uv", inputs.tools.uv)
-        progress.step("guest tools: mise \(inputs.tools.mise.version), uv \(inputs.tools.uv.version), digests equal to the inputs")
+        progress.step("guest tools: mise \(inputs.tools.mise.version), uv \(inputs.tools.uv.version), digests equal to the configuration")
 
         // What goes to the guest: the guest assets, the inputs, the two archives and the shim built here.
         let staged = work.url.appendingPathComponent("utm-build"); try Files.makeDirectory(staged, mode: 0o755)
@@ -157,7 +157,8 @@ public final class BaseBuilder {
         let shim = try ShimBuilder(runner: runner).build(inputs.metal_shim, source: work.url.appendingPathComponent("shim-source"), output: staged.appendingPathComponent("metal-shim"), logs: logs)
         progress.step("Metal capability shim: built with \(shim.compiler), SDK \(shim.sdk); library sha256 \(shim.libraryDigest); artifact verification passed")
         try fm.copyItem(at: request.guestAssets, to: staged.appendingPathComponent("macos"))
-        try fm.copyItem(at: request.inputsFile, to: staged.appendingPathComponent("inputs.json"))
+        // The guest reads the builder's pins as JSON, which macOS can read without added tools.
+        try Files.writeJSON(inputs, to: staged.appendingPathComponent("pins.json"), mode: 0o644)
         try fm.copyItem(at: miseArchive, to: staged.appendingPathComponent("mise.tar.gz"))
         try fm.copyItem(at: uvArchive, to: staged.appendingPathComponent("uv.tar.gz"))
         let assets = try Digest.tree(request.guestAssets)
@@ -218,7 +219,7 @@ public final class BaseBuilder {
         let guestVersion = try ssh.require("reading the guest version", "sw_vers -productVersion")
         let guestBuild = try ssh.require("reading the guest build", "sw_vers -buildVersion")
         let guestModel = try ssh.require("reading the guest model", "sysctl -n hw.model")
-        guard guestBuild == request.restore.build else { throw UTMError("the installed guest reports build '\(guestBuild)', not --build \(request.restore.build)") }
+        guard guestBuild == restore.build else { throw UTMError("the installed guest reports build '\(guestBuild)', not restore.build \(restore.build)") }
         guard guestVersion.split(separator: ".").first.map(String.init) == BuildRequest.release else { throw UTMError("the installed guest reports macOS \(guestVersion), not release \(BuildRequest.release)") }
         progress.step("guest: macOS \(guestVersion) (\(guestBuild)), \(guestModel), at \(ip)")
 
@@ -266,23 +267,24 @@ public final class BaseBuilder {
         default: throw UTMError("the capability probe could not be run in the guest: \(probe.label)")
         }
 
-        // Self-test: the real first-boot service with a test seed per profile, a key login and a refused password login.
-        for profile in Profile.allCases {
+        // Self-test: the real first-boot service with a test seed, without and with Screen Sharing, a key login and a
+        // refused password login.
+        for screenSharing in [false, true] {
             let folder = work.url.appendingPathComponent("utm-selftest")
             try? fm.removeItem(at: folder); try Files.makeDirectory(folder, mode: 0o755)
             let testKey = folder.appendingPathComponent("key")
             try runner.require("making the self-test key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "selftest", "-f", testKey.path])
-            let seed = try Seed(hostname: "selftest", profile: profile, publicKey: Files.text(testKey.appendingPathExtension("pub")) ?? "")
+            let seed = try Seed(hostname: "selftest", screenSharing: screenSharing, publicKey: Files.text(testKey.appendingPathExtension("pub")) ?? "")
             try seed.writeImage(to: folder.appendingPathComponent("seed.iso"), scratch: work.url, runner: runner)
             try fm.copyItem(at: request.guestAssets.appendingPathComponent("selftest.sh"), to: folder.appendingPathComponent("selftest.sh"))
             try ssh.require("clearing the self-test folder", "rm -rf /private/tmp/utm-selftest")
             try ssh.copy(folder, to: "/private/tmp/utm-selftest", recursive: true)
             let r = ssh.sudo(["/bin/bash", "/private/tmp/utm-selftest/selftest.sh", "/private/tmp/utm-selftest"], password: password)
-            try? Files.write(r.output, to: logs.appendingPathComponent("selftest-\(profile.rawValue).txt"), mode: 0o644)
-            guard r.succeeded, r.output.contains("selftest=passed") else { throw UTMError("the first-boot self-test failed for profile \(profile.rawValue): \(r.output)") }
+            try? Files.write(r.output, to: logs.appendingPathComponent("selftest-screen-sharing-\(screenSharing ? "on" : "off").txt"), mode: 0o644)
+            guard r.succeeded, r.output.contains("selftest=passed") else { throw UTMError("the first-boot self-test failed with Screen Sharing \(screenSharing ? "on" : "off"): \(r.output)") }
             try? fm.removeItem(at: folder)
         }
-        progress.step("first-boot self-test passed for base, developer and desktop")
+        progress.step("first-boot self-test passed without and with Screen Sharing")
 
         // The one step for a person: macOS grants Screen Sharing its permissions only to someone at the machine.
         var manual: [BaseManifest.ManualAction] = []
@@ -366,9 +368,9 @@ public final class BaseBuilder {
         let manifest = BaseManifest(
             name: request.name, os: "macos", release: BuildRequest.release, arch: "arm64", revision: request.revision,
             built_utc: Stamp.iso(), build_seconds: progress.seconds,
-            source: .init(url: request.restore.url, build: request.restore.build, version: guestVersion, sha256: request.restore.sha256,
+            source: .init(url: restore.url, build: restore.build, version: guestVersion, sha256: restore.sha256,
                           bytes: (try fm.attributesOfItem(atPath: image.file.path)[.size] as? Int) ?? 0, checksum_check: image.check),
-            inputs: .init(file: request.inputsFile.lastPathComponent, sha256: checked.inputsDigest, source_repository_commit: sourceCommit, tools: inputs.tools),
+            config: .init(file: request.configFile.lastPathComponent, sha256: checked.configDigest, source_repository_commit: sourceCommit, tools: inputs.tools),
             builder: .init(commit: revision.commit, uncommitted_files: revision.uncommitted, guest_assets_sha256: assets.digest,
                            guest_assets: Dictionary(uniqueKeysWithValues: assets.files.map { ($0.path, $0.sha256) })),
             host: .init(macos: "\(runner.run("/usr/bin/sw_vers", ["-productVersion"]).out) (\(runner.run("/usr/bin/sw_vers", ["-buildVersion"]).out))",
@@ -383,7 +385,8 @@ public final class BaseBuilder {
                                                   probe_with_shim: probeRun.output.split(separator: "\n").map(String.init), probe: probe.label,
                                                   host_ForceUnrestrictedDeviceFeatureLevel: override.ok ? override.out : "not set")),
             firewall: .init(ruleset_sha256: rulesetDigest, loaded_rules: rules.count, verified: "the installed ruleset has this digest and pf held its rules in the build machine"),
-            profiles: ["base": "standard account", "developer": "administrator, sudo without a password", "desktop": "administrator, sudo without a password, Screen Sharing on"],
+            copies: ["account": "standard account, no sudo", "desktop": "automatic login to an unlocked native desktop", "screen_sharing": "off unless the copy is created with it; reached through SSH only",
+                     "metal_shim": "installed in every copy; utm-metal-shim refuses to start a program without it or when its probe fails"],
             manual_actions: manual,
             hardware: .init(architecture: "aarch64", cpu_cores: request.cpuCores, memory_mib: request.memoryMiB, disk_gib: request.diskGiB, backend: "Apple", network: "shared"),
             bundle: .init(name: "\(request.name).utm", tree_sha256: tree.digest, bytes: bytes,

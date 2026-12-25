@@ -1,6 +1,6 @@
 import Foundation
 import UTMCore
-import UTMStock
+import StockUTM
 
 // ssh asks this executable for the build password once; see Askpass.
 Askpass.answerIfAsked()
@@ -8,38 +8,38 @@ Askpass.answerIfAsked()
 let usage = """
 utm-cli: a local macOS base for stock UTM on Apple Silicon, its copies and their verification
 
-  utm-cli build macos --restore-url <url> --build <build> --sha256 <hex> --inputs <file>
-                      --revision <rN> --output <folder> [options]
-      --restore-url <url>    macOS restore image (UniversalMac_*_Restore.ipsw) published by Apple
-      --build <build>        macOS build of that image, e.g. 26C62; checked against the installed guest
-      --sha256 <hex>         expected SHA-256 of the image; checked before anything is installed
-      --inputs <file>        JSON document with the pinned guest tools (mise, uv) and the Metal capability shim source
+  utm-cli build macos --revision <rN> --output <folder> [options]
+      --config <build.toml>  the build configuration: Apple's restore image ([restore]) and the builder's pins
+                             ([builder]: mise, uv, the Metal capability shim source)
+                             (default builder/macos/build.toml of the checkout)
       --revision <rN>        image revision, e.g. r1
       --output <folder>      where the sealed bundle, the manifest and the logs are written
-      --work <folder>        build workspace, removed afterwards: a new or empty folder, not holding the output
+      --work <folder>        build workspace, removed afterwards: a new or empty folder, apart from the output
                              (default <data>/work/<name>-<time>)
       --keep-work            keep the workspace after a successful build
       --keep-failed          leave the build machine in UTM when the build fails
       --disk-gib <n>         virtual disk size (default 64)
       --memory-mib <n>       memory of the image (default 6144)
       --cpu-cores <n>        CPU cores of the image (default 4)
-      --source-commit <sha>  commit of the repository the inputs document comes from (default: detected)
+      --source-commit <sha>  commit of the repository the build configuration comes from (default: detected)
       --no-publisher-check   do not require Apple's restore catalog to list the same image for virtual Macs
       --no-screen-sharing    skip the one step a person does at the build machine
       --check-source         download and verify the restore image, then stop
       --repository <folder>  the utm-cli checkout with the guest assets (default: found from this executable)
 
-  utm-cli copy create <base.utm> <name> base|developer|desktop [--key <key.pub>] [--skip-base-check]
+  utm-cli copy create <base.utm> <name> [--screen-sharing] [--key <key.pub>] [--skip-base-check]
+                                          a standard account on a native desktop; run again to finish an
+                                          interrupted creation
   utm-cli copy start <name> [--show]
   utm-cli copy ssh <name> [command...]
   utm-cli copy credential <name>          the copy's own password, for its console or Screen Sharing
-  utm-cli copy screen <name>              Screen Sharing through an SSH forward (desktop profile)
+  utm-cli copy screen <name>              Screen Sharing through an SSH forward (copies created with it)
   utm-cli copy stop <name>
   utm-cli copy drop-seed <name>           detach the first-boot seed disk of a stopped copy
   utm-cli copy remove <name>
   utm-cli copy list
 
-  utm-cli verify macos --base <base.utm> [--profiles base,developer,desktop] [--report <folder>] [--keep-failed]
+  utm-cli verify macos --base <base.utm> [--report <folder>] [--keep-failed]
 
   utm-cli version
 
@@ -68,7 +68,7 @@ func findRepository(_ explicit: String?) throws -> URL {
     throw UTMError("cannot find the utm-cli checkout with builder/macos/guest; pass --repository <folder>")
 }
 func requireUTM() throws {
-    guard StockUTM.installed else { throw UTMError("UTM is not installed in /Applications (https://mac.getutm.app)") }
+    guard UTMApplication.installed else { throw UTMError("UTM is not installed in /Applications (https://mac.getutm.app)") }
     #if !arch(arm64)
     throw UTMError("an Apple Silicon Mac is required")
     #endif
@@ -76,13 +76,15 @@ func requireUTM() throws {
 
 func buildCommand(_ argv: [String]) throws {
     guard argv.first == "macos" else { throw UTMError("usage: utm-cli build macos ... (utm-cli --help lists the options)", code: 2) }
-    let a = try Arguments(Array(argv.dropFirst()), options: ["restore-url", "build", "sha256", "inputs", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"],
+    let a = try Arguments(Array(argv.dropFirst()), options: ["config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"],
                           flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source"])
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
-    let restore = try RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
+    let repository = try findRepository(a.value("repository"))
+    let configFile = a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
     let runner = SystemRunner(), data = DataRoot(), progress = StepLog()
-    let builder = BaseBuilder(runner: runner, vm: StockUTM(runner: runner), data: data, progress: progress)
+    let builder = BaseBuilder(runner: runner, vm: UTMApplication(runner: runner), data: data, progress: progress)
     if a.flag("check-source") {
+        let restore = try BuildConfig.load(configFile).config.restore
         let image = try builder.verifiedRestoreImage(restore, publisherCheck: !a.flag("no-publisher-check"))
         say("restore image: \(image.check)")
         print("source ok  \(restore.sha256)  \(image.file.path)")
@@ -93,8 +95,8 @@ func buildCommand(_ argv: [String]) throws {
         guard let n = Int(v), n > 0 else { throw UTMError("--\(k) must be a number", code: 2) }
         return n
     }
-    var request = BuildRequest(restore: restore, inputsFile: URL(fileURLWithPath: try a.required("inputs")).standardizedFileURL, revision: try a.required("revision"),
-                               output: URL(fileURLWithPath: try a.required("output")), repository: try findRepository(a.value("repository")), executable: executablePath())
+    var request = BuildRequest(configFile: configFile, revision: try a.required("revision"),
+                               output: URL(fileURLWithPath: try a.required("output")), repository: repository, executable: executablePath())
     request.work = a.value("work").map { URL(fileURLWithPath: $0) }
     request.keepWork = a.flag("keep-work"); request.keepFailedMachine = a.flag("keep-failed")
     request.diskGiB = try number("disk-gib", 64); request.memoryMiB = try number("memory-mib", 6144); request.cpuCores = try number("cpu-cores", 4)
@@ -111,7 +113,7 @@ func copyCommand(_ argv: [String]) throws {
     guard let verb = argv.first else { throw UTMError("usage: utm-cli copy create|start|ssh|credential|screen|stop|drop-seed|remove|list", code: 2) }
     let rest = Array(argv.dropFirst())
     let runner = SystemRunner()
-    let copies = CopyManager(runner: runner, vm: StockUTM(runner: runner), data: DataRoot())
+    let copies = CopyManager(runner: runner, vm: UTMApplication(runner: runner), data: DataRoot())
     copies.log = say
     func one(_ a: Arguments) throws -> String {
         guard a.positional.count == 1 else { throw UTMError("usage: utm-cli copy \(verb) <name>", code: 2) }
@@ -119,14 +121,13 @@ func copyCommand(_ argv: [String]) throws {
     }
     switch verb {
     case "create":
-        let a = try Arguments(rest, options: ["key"], flags: ["skip-base-check"])
-        guard a.positional.count == 3 else { throw UTMError("usage: utm-cli copy create <base.utm> <name> base|developer|desktop [--key <key.pub>] [--skip-base-check]", code: 2) }
-        guard let profile = Profile(rawValue: a.positional[2]) else { throw UTMError("unknown profile: \(a.positional[2]) (base, developer or desktop)", code: 2) }
+        let a = try Arguments(rest, options: ["key"], flags: ["skip-base-check", "screen-sharing"])
+        guard a.positional.count == 2 else { throw UTMError("usage: utm-cli copy create <base.utm> <name> [--screen-sharing] [--key <key.pub>] [--skip-base-check]", code: 2) }
         try requireUTM()
         var o = CopyManager.CreateOptions()
-        o.skipBaseCheck = a.flag("skip-base-check"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
-        let r = try copies.create(base: URL(fileURLWithPath: a.positional[0]), name: a.positional[1], profile: profile, options: o)
-        say("created \(r.name) (\(r.id)), profile \(r.profile.rawValue), with its own UTM identifier, hardware address and Apple machine identifier; state in \(copies.directory(r.name).path)")
+        o.skipBaseCheck = a.flag("skip-base-check"); o.screenSharing = a.flag("screen-sharing"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
+        let r = try copies.create(base: URL(fileURLWithPath: a.positional[0]), name: a.positional[1], options: o)
+        say("created \(r.name) (\(r.id)), Screen Sharing \(r.screenSharing ? "on" : "off"), with its own UTM identifier, hardware address and Apple machine identifier; state in \(copies.directory(r.name).path)")
     case "start":
         let a = try Arguments(rest, options: [], flags: ["show"])
         let name = try one(a)
@@ -156,25 +157,25 @@ func copyCommand(_ argv: [String]) throws {
         let name = try one(try Arguments(rest, options: [], flags: []))
         try copies.remove(name); say("\(name) removed")
     case "list":
-        for r in copies.all() { print("\(r.name)\t\(r.profile.rawValue)\t\(r.id)\t\(r.address ?? "-")") }
+        for r in copies.all() { print("\(r.name)\t\(r.state == .ready ? "ready" : "creation interrupted")\tscreen-sharing=\(r.screenSharing ? "on" : "off")\t\(r.id)\t\(r.address ?? "-")") }
+        for name in copies.unreadable() { say("\(copies.directory(name).path): its identity record cannot be read; no copy is created or started until it is repaired or removed") }
     default: throw UTMError("unknown copy command: \(verb)", code: 2)
     }
 }
 
 func verifyCommand(_ argv: [String]) throws {
     guard argv.first == "macos" else { throw UTMError("usage: utm-cli verify macos --base <base.utm> [options]", code: 2) }
-    let a = try Arguments(Array(argv.dropFirst()), options: ["base", "profiles", "report"], flags: ["keep-failed"])
+    let a = try Arguments(Array(argv.dropFirst()), options: ["base", "report"], flags: ["keep-failed"])
     let base = URL(fileURLWithPath: try a.required("base")).standardizedFileURL
-    let profiles = try a.value("profiles").map(Profile.list) ?? Profile.allCases
     try requireUTM()
     let runner = SystemRunner(), data = DataRoot()
     let report = a.value("report").map { URL(fileURLWithPath: $0) } ?? data.work.appendingPathComponent("verify-\(base.deletingPathExtension().lastPathComponent)-\(Stamp.compact())")
     try Files.makeDirectory(report, mode: 0o755)
     let progress = StepLog(file: report.appendingPathComponent("verify.log"))
-    let vm = StockUTM(runner: runner)
+    let vm = UTMApplication(runner: runner)
     let verifier = Verifier(runner: runner, vm: vm, copies: CopyManager(runner: runner, vm: vm, data: data), progress: progress)
     verifier.keepFailed = a.flag("keep-failed")
-    if !(try verifier.verify(base: base, profiles: profiles, report: report)) { exit(1) }
+    if !(try verifier.verify(base: base, report: report)) { exit(1) }
 }
 
 let argv = Array(CommandLine.arguments.dropFirst())

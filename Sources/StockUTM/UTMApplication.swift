@@ -4,7 +4,7 @@ import UTMCore
 /// Stock UTM through its documented scripting interface: one Apple Event exchange per operation, sent with
 /// osascript. No modified build and no private interface. Values travel as arguments of the script's run handler,
 /// never spliced into its text. macOS asks once whether the calling program may control UTM.
-public struct StockUTM: VMController {
+public struct UTMApplication: VMController {
     public static let application = "/Applications/UTM.app"
     let runner: CommandRunner
     public init(runner: CommandRunner = SystemRunner()) { self.runner = runner }
@@ -34,7 +34,7 @@ public struct StockUTM: VMController {
     public func list() throws -> [VMInfo] {
         let out = try tell(["set o to \"\"", "repeat with v in virtual machines",
                             "set o to o & (id of v) & tab & (name of v) & tab & ((status of v) as text) & linefeed", "end repeat", "return o"])
-        return StockUTM.parseList(out)
+        return UTMApplication.parseList(out)
     }
     public static func parseList(_ raw: String) -> [VMInfo] {
         raw.split(separator: "\n").compactMap { line in
@@ -78,10 +78,10 @@ public struct StockUTM: VMController {
                             "update configuration of vm with cfg", "return count of (drives of (configuration of vm))"], [id])
         return Int(out) ?? -1
     }
-    public func hardwareAddresses(_ id: String) throws -> [String] {
-        let out = try tell(["set cfg to configuration of virtual machine id (item 1 of argv)", "set o to \"\"", "repeat with n in (network interfaces of cfg)",
-                            "set o to o & (address of n) & linefeed", "end repeat", "return o"], [id], timeout: 30)
-        return out.split(separator: "\n").map(String.init)
+    public func registeredBundle(_ id: String) throws -> URL {
+        let path = try tell(["return POSIX path of ((file of virtual machine id (item 1 of argv)) as alias)"], [id], timeout: 30)
+        guard path.hasPrefix("/") else { throw UTMError("UTM: no bundle for machine \(id)") }
+        return URL(fileURLWithPath: path)
     }
     public func minimizeWindow(named name: String) throws -> Bool {
         try tell(["set miniaturized of window (item 1 of argv) to true", "return miniaturized of window (item 1 of argv)"], [name], timeout: 20) == "true"

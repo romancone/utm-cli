@@ -7,7 +7,7 @@ public struct CheckResult: Equatable {
 }
 
 /// Verifies a sealed macOS base the way an owner uses it: disposable copies, one at a time, each started, checked,
-/// restarted and removed. It stops and removes only the copies it created itself.
+/// restarted and removed, the last of them a replacement under a name used before. It stops and removes only the copies it created itself.
 public final class Verifier {
     let runner: CommandRunner
     let vm: VMController
@@ -32,18 +32,20 @@ public final class Verifier {
     }
     public var failures: Int { results.filter { !$0.passed }.count }
 
-    struct Previous { let key: URL, hostKey: String, instance: String, credential: String, uuid: String, mac: [String], marker: String, machineIdentifier: String, platformUUID: String, serial: String }
+    /// What an earlier copy of this run was, kept to show that a later one shares none of it.
+    struct Earlier { let name: String, key: URL, hostKey: String, instance: String, credential: String, uuid: String, mac: [String], marker: String, machineIdentifier: String, platformUUID: String, serial: String }
 
-    public func verify(base: URL, profiles: [Profile] = Profile.allCases, report: URL) throws -> Bool {
+    /// Three copies, one at a time: one without Screen Sharing, one with it, and then a replacement: a new copy
+    /// under the name of the first, after that one was removed. Each must share nothing with any before it.
+    public func verify(base: URL, report: URL) throws -> Bool {
         let manifest = try BaseManifest.load(forBundle: base)
         try Files.makeDirectory(report, mode: 0o755)
         let baseConfig = try BundleConfig(bundle: base)
         progress.step("base \(base.path)")
         check("base", "bundle digest equals the manifest, before the copies", expected: manifest.bundle.tree_sha256, observed: try Digest.tree(base).digest)
         check("base", "no file of the base is writable", expected: "0", observed: String(try Verifier.writableEntries(base)))
-        guard !profiles.isEmpty else { throw UTMError("name at least one profile to verify", code: 2) }
 
-        var previous: Previous?
+        var earlier: [Earlier] = []
         var stops: [String] = []
         var created: Set<String> = []      // UTM identifiers of the copies this run made: the only ones it answers for
         // The results and the shutdown record are written however the run ends, so a run that stops on an error
@@ -52,15 +54,20 @@ public final class Verifier {
             try Files.write(results.map(\.line).joined(separator: "\n") + "\n", to: report.appendingPathComponent("results.tsv"), mode: 0o644)
             try Files.write(stops.joined(separator: "\n") + "\n", to: report.appendingPathComponent("shutdowns.txt"), mode: 0o644)
         }
-        func run() throws {
-            for (n, profile) in profiles.enumerated() {
-                let name = "verify-\(n + 1)-\(profile.rawValue)-\(UUID().uuidString.prefix(6).lowercased())"
+        let run = UUID().uuidString.prefix(6).lowercased()
+        let first = "verify-\(run)-a", second = "verify-\(run)-b"
+        let plan: [(name: String, screenSharing: Bool, what: String)] = [
+            (first, false, "copy 1, without Screen Sharing"), (second, true, "copy 2, with Screen Sharing"), (first, false, "copy 3, the replacement of copy 1 under its name"),
+        ]
+        func runCopies() throws {
+            for step in plan {
+                let name = step.name
                 let failuresBefore = failures
-                progress.step("copy \(n + 1) (\(profile.rawValue)): \(name)")
-                var options = CopyManager.CreateOptions(); options.skipBaseCheck = true
+                progress.step("\(step.what): \(name)")
+                var options = CopyManager.CreateOptions(); options.skipBaseCheck = true; options.screenSharing = step.screenSharing
                 // Until create has returned, nothing with this name is this run's to clean up.
                 let record: CopyRecord
-                do { record = try copies.create(base: base, name: name, profile: profile, options: options) }
+                do { record = try copies.create(base: base, name: name, options: options) }
                 catch { check(name, "the copy could be created", expected: "yes", observed: "no: \(error)"); throw error }
                 created.insert(record.id)
                 var owned = true
@@ -72,7 +79,7 @@ public final class Verifier {
                     try? copies.remove(name)
                 }
                 do {
-                    previous = try exercise(record, profile: profile, manifest: manifest, baseConfig: baseConfig, previous: previous, report: report, stops: &stops)
+                    earlier.append(try exercise(record, subject: "\(name) (\(step.what))", manifest: manifest, baseConfig: baseConfig, earlier: earlier, report: report, stops: &stops))
                 } catch {
                     check(name, "the copy could be exercised to the end", expected: "yes", observed: "no: \(error)")
                     finish(error: true)
@@ -87,9 +94,9 @@ public final class Verifier {
                 check("base", "no machine of this run is left in UTM", expected: "0", observed: String(Set(try vm.list().map(\.id)).intersection(created).count))
             }
         }
-        // The key kept to try against the next copy goes with the run, however it ends.
-        defer { try? FileManager.default.removeItem(at: report.appendingPathComponent("previous-key")) }
-        do { try run() } catch { try? writeReports(); throw error }
+        // The keys kept to try against later copies go with the run, however it ends.
+        defer { for e in earlier { try? FileManager.default.removeItem(at: e.key) } }
+        do { try runCopies() } catch { try? writeReports(); throw error }
         try writeReports()
         progress.step("\(failures == 0 ? "PASS" : "FAIL"): \(results.count) checks, \(failures) failed, \(progress.seconds) s; results in \(report.appendingPathComponent("results.tsv").path)")
         return failures == 0
@@ -104,11 +111,13 @@ public final class Verifier {
         return n
     }
 
-    func exercise(_ record: CopyRecord, profile: Profile, manifest: BaseManifest, baseConfig: BundleConfig, previous: Previous?, report: URL, stops: inout [String]) throws -> Previous {
-        let name = record.name
-        let started = try copies.start(name)
+    func exercise(_ record: CopyRecord, subject name: String, manifest: BaseManifest, baseConfig: BundleConfig, earlier: [Earlier], report: URL, stops: inout [String]) throws -> Earlier {
+        let copy = record.name
+        let file = "\(copy)-\(earlier.count + 1)"
+        // The start itself refuses a copy whose registered machine does not have the identity in its record.
+        let started = try copies.start(copy)
         progress.note("       first start to SSH: \(started.seconds) s")
-        let ssh = try copies.ssh(try copies.load(name))
+        let ssh = try copies.ssh(try copies.load(copy))
         func remote(_ command: String) -> String { ssh.run(command).stdout }
         /// Two values read from guests differ only when both were read: an answer that never came is not a difference.
         func differ(_ a: String, _ b: String) -> String { a.isEmpty || b.isEmpty ? "not read" : (a != b ? "different" : "same") }
@@ -120,25 +129,28 @@ public final class Verifier {
             case .transport(let why): return "error: \(why)"
             }
         }
-        func save(_ suffix: String, _ text: String) { try? Files.write(text + "\n", to: report.appendingPathComponent("\(name).\(suffix).txt"), mode: 0o644) }
+        func save(_ suffix: String, _ text: String) { try? Files.write(text + "\n", to: report.appendingPathComponent("\(file).\(suffix).txt"), mode: 0o644) }
         func refused(_ extra: [String]) -> String {
             let r = runner.run("/usr/bin/ssh", extra + ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
                                                        "-o", "ConnectTimeout=5", ssh.destination, "true"], timeout: 30)
             return (r.stdout + r.stderr).contains("Permission denied") ? "denied" : (r.ok ? "allowed" : "error: \(r.err)")
         }
-        func console() -> String {
+        func console(_ run: (String) -> String) -> String {
             var user = ""
-            for _ in 0..<30 { user = remote("stat -f %Su /dev/console"); if user == CopyManager.login { break }; sleep(2) }
+            for _ in 0..<30 { user = run("stat -f %Su /dev/console"); if user == CopyManager.login { break }; sleep(2) }
             return user
         }
         func probe() -> (ProbeOutcome, String) { let r = ssh.run("\(ShimBuild.launcher) probe"); return (ProbeOutcome.from(r), r.output) }
         let probeAtBuild = manifest.metal_shim.verification.probe
 
-        // Identity: the copy's own, and none of the base's or the earlier copy's.
+        // Identity: the copy's own, and none of the base's.
         check(name, "UTM identifier differs from the base's", expected: "different", observed: record.id != baseConfig.uuid ? "different" : "same")
         check(name, "hardware address differs from the base's", expected: "different", observed: Set(record.mac).isDisjoint(with: baseConfig.macAddresses) ? "different" : "same")
         check(name, "the guest's adapter has the copy's hardware address", expected: record.mac.first ?? "", observed: remote("ifconfig en0 | awk '/ether/ {print $2}'"))
         check(name, "Apple machine identifier differs from the base's", expected: "different", observed: record.machineIdentifier != record.baseIdentity.machineIdentifier ? "different" : "same")
+        // What UTM registered, read from its own bundle: the identity the copy boots with is the one in its record.
+        let registered = (try? HardwareIdentity(config: try BundleConfig(bundle: try vm.registeredBundle(record.id))))
+        check(name, "the machine UTM registered has the identity in the copy's record", expected: "same", observed: registered.map { $0.same(as: record.identity) ? "same" : "different" } ?? "not read")
         func platform(_ run: (String) -> String) -> (uuid: String, serial: String) {
             (run("ioreg -rd1 -c IOPlatformExpertDevice | awk -F'\"' '/IOPlatformUUID/ {print $4}'"), run("ioreg -rd1 -c IOPlatformExpertDevice | awk -F'\"' '/IOPlatformSerialNumber/ {print $4}'"))
         }
@@ -146,34 +158,38 @@ public final class Verifier {
         check(name, "the guest reports a platform UUID", expected: "yes", observed: hardware.uuid.count == 36 ? "yes" : "no: \(hardware.uuid)")
         let instance = remote("sed -n 's/^instance_id=//p' /var/db/utm-base/instance")
         let credential = remote("shasum -a 256 < /var/db/utm-base/credential | cut -d ' ' -f 1")
-        check(name, "instance record names this copy", expected: name, observed: remote("sed -n 's/^hostname=//p' /var/db/utm-base/instance"))
-        check(name, "profile in the instance record", expected: profile.rawValue, observed: remote("sed -n 's/^profile=//p' /var/db/utm-base/instance"))
-        check(name, "host name", expected: name, observed: remote("scutil --get LocalHostName"))
+        check(name, "the guest was set up from this copy's seed", expected: record.instanceID, observed: instance)
+        check(name, "instance record names this copy", expected: copy, observed: remote("sed -n 's/^hostname=//p' /var/db/utm-base/instance"))
+        check(name, "Screen Sharing choice in the instance record", expected: record.screenSharing ? "on" : "off", observed: remote("sed -n 's/^screen_sharing=//p' /var/db/utm-base/instance"))
+        check(name, "host name", expected: copy, observed: remote("scutil --get LocalHostName"))
         check(name, "password login refused", expected: "denied", observed: refused(["-o", "PubkeyAuthentication=no"]))
-        let admin = profile.administrator ? "yes" : "no"
-        check(name, "administrator", expected: admin, observed: remote("id -Gn | tr ' ' '\\n' | grep -qx admin && echo yes || echo no"))
-        check(name, "sudo without a password", expected: admin, observed: answered(ssh.run("sudo -n true")))
-        check(name, "console session after automatic login", expected: CopyManager.login, observed: console())
-        check(name, "pinned mise and uv", expected: "\(manifest.inputs.tools.mise.version) \(manifest.inputs.tools.uv.version)",
+        check(name, "standard account: not an administrator", expected: "no", observed: remote("id -Gn | tr ' ' '\\n' | grep -qx admin && echo yes || echo no"))
+        check(name, "standard account: no sudo without a password", expected: "no", observed: answered(ssh.run("sudo -n true")))
+        check(name, "native desktop: console session after automatic login", expected: CopyManager.login, observed: console(remote))
+        check(name, "native desktop: the session is not locked", expected: "unlocked",
+              observed: remote("ioreg -n Root -d1 -a | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw -o - - 2>/dev/null | grep -qx true && echo locked || echo unlocked"))
+        check(name, "pinned mise and uv", expected: "\(manifest.config.tools.mise.version) \(manifest.config.tools.uv.version)",
               observed: remote("echo $(mise --version 2>/dev/null | cut -d ' ' -f 1) $(uv --version | cut -d ' ' -f 2)"))
-        if let p = previous {
-            check(name, "UTM identifier differs from the copy before", expected: "different", observed: record.id != p.uuid ? "different" : "same")
-            check(name, "hardware address differs from the copy before", expected: "different", observed: Set(record.mac).isDisjoint(with: p.mac) ? "different" : "same")
-            check(name, "Apple machine identifier differs from the copy before", expected: "different", observed: record.machineIdentifier != p.machineIdentifier ? "different" : "same")
-            check(name, "platform UUID differs from the copy before", expected: "different", observed: differ(hardware.uuid, p.platformUUID))
-            check(name, "serial number differs from the copy before", expected: "different", observed: differ(hardware.serial, p.serial))
-            check(name, "host key differs from the copy before", expected: "different", observed: differ(started.hostKey, p.hostKey))
-            check(name, "instance differs from the copy before", expected: "different", observed: differ(instance, p.instance))
-            check(name, "account password differs from the copy before", expected: "different", observed: differ(credential, p.credential))
-            check(name, "key of the copy before is refused", expected: "denied", observed: refused(["-i", p.key.path, "-o", "IdentitiesOnly=yes"]))
+        // Nothing shared with any earlier copy of this run, the removed one it replaces included.
+        for p in earlier {
+            let than = p.name == copy ? "the removed copy it replaces" : "copy \(p.name)"
+            check(name, "UTM identifier differs from \(than)", expected: "different", observed: record.id != p.uuid ? "different" : "same")
+            check(name, "hardware address differs from \(than)", expected: "different", observed: Set(record.mac).isDisjoint(with: p.mac) ? "different" : "same")
+            check(name, "Apple machine identifier differs from \(than)", expected: "different", observed: record.machineIdentifier != p.machineIdentifier ? "different" : "same")
+            check(name, "platform UUID differs from \(than)", expected: "different", observed: differ(hardware.uuid, p.platformUUID))
+            check(name, "serial number differs from \(than)", expected: "different", observed: differ(hardware.serial, p.serial))
+            check(name, "host key differs from \(than)", expected: "different", observed: differ(started.hostKey, p.hostKey))
+            check(name, "instance differs from \(than)", expected: "different", observed: differ(instance, p.instance))
+            check(name, "account password differs from \(than)", expected: "different", observed: differ(credential, p.credential))
+            check(name, "key of \(than) is refused", expected: "denied", observed: refused(["-i", p.key.path, "-o", "IdentitiesOnly=yes"]))
             // Before this copy writes anything of its own.
-            check(name, "the marker of the copy before is not on this disk", expected: "absent", observed: remote("test -e ~/\(p.marker) && echo present || echo absent"))
+            check(name, "the marker of \(than) is not on this disk", expected: "absent", observed: remote("test -e ~/\(p.marker) && echo present || echo absent"))
         }
-        let marker = "verify-marker-\(name)"
+        let marker = "verify-marker-\(file)"
         check(name, "no marker of any copy on its disk before it writes", expected: "0", observed: remote("ls -A ~ | grep -c '^verify-marker-' || true"))
-        check(name, "disk is writable", expected: name, observed: remote("echo \(name) > ~/\(marker) && sync && cat ~/\(marker)"))
+        check(name, "disk is writable", expected: file, observed: remote("echo \(file) > ~/\(marker) && sync && cat ~/\(marker)"))
 
-        // The shim: what the manifest names, in every profile; the launcher's two refusals.
+        // The shim, in every copy: what the manifest names, and the launcher's refusal when the probe fails.
         check(name, "shim library digest equals the manifest", expected: manifest.metal_shim.files[ShimBuild.library] ?? "",
               observed: remote("shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library) | cut -d ' ' -f 1"))
         check(name, "shim files match their SHA256SUMS, signature and notices", expected: "ok",
@@ -188,12 +204,6 @@ public final class Verifier {
         let bad = ssh.run("UTM_METAL_APPLE_FAMILY_MAX=2002 \(ShimBuild.launcher) run /usr/bin/true"); save("failed-probe", bad.output)
         check(name, "failed probe: the launcher refuses to start the program", expected: "failed, with the reason",
               observed: ProbeOutcome.from(bad) == .failed && bad.output.contains("the capability probe failed") ? "failed, with the reason" : ProbeOutcome.from(bad).label)
-        if profile.administrator {
-            let dir = ShimBuild.guestDirectory
-            let gone = ssh.run("sudo -n mv \(dir) \(dir).aside; \(ShimBuild.launcher) run /usr/bin/true; rc=$?; sudo -n mv \(dir).aside \(dir); exit $rc"); save("missing-shim", gone.output)
-            check(name, "missing shim: the launcher refuses to start the program", expected: "missing, with the reason",
-                  observed: ProbeOutcome.from(gone) == .missing && gone.output.contains("is not installed") ? "missing, with the reason" : ProbeOutcome.from(gone).label)
-        }
 
         // The guest firewall, as the guide states it.
         let address = ssh.host
@@ -210,56 +220,41 @@ public final class Verifier {
         check(name, "firewall: that port answers on the guest's loopback", expected: "open", observed: loopback)
         check(name, "firewall: SSH is reachable from the Mac", expected: "open", observed: Network.portOpen(address, 22, runner: runner) ? "open" : "closed")
         check(name, "firewall: name service and public HTTPS work", expected: "200", observed: remote("curl -sS -m 20 -o /dev/null -w '%{http_code}' https://www.apple.com/library/test/success.html"))
-        if profile.administrator {
-            let rules = remote("sudo -n pfctl -s rules 2>/dev/null")
-            save("firewall-rules", rules)
-            check(name, "firewall: outbound blocks for private and link-local addresses are loaded", expected: "7", observed: String(rules.split(separator: "\n").filter { $0.hasPrefix("block return out ") }.count))
-        }
-        if profile == .desktop {
-            let status = remote("sudo -n \(BaseBuilder.guestLib)/utm-base-desktop status")
-            check(name, "Screen Sharing switched on", expected: "enabled", observed: status.split(separator: " ").first { $0.hasPrefix("screen_sharing=") }.map { String($0.dropFirst(15)) } ?? "")
-            if !manifest.manual_actions.isEmpty {
-                check(name, "Screen Sharing permission from the build is in the copy", expected: "granted", observed: status.split(separator: " ").first { $0.hasPrefix("permission=") }.map { String($0.dropFirst(11)) } ?? "")
-            }
-            check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed",
-                  observed: "\(remote("nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1 && echo open || echo closed")) \(Network.portOpen(address, 5900, runner: runner) ? "open" : "closed")")
-            let port = try copies.openScreenTunnel(name)
-            check(name, "Screen Sharing answers through the SSH forward", expected: "open", observed: Network.portOpen("127.0.0.1", port, runner: runner) ? "open" : "closed")
-        }
-        if profile.administrator {
-            // Failure handling: run with a ruleset that cannot load, the boot job must close SSH (and Screen Sharing).
-            _ = ssh.run("sudo -n env UTM_GUARD_CONF=/nonexistent \(BaseBuilder.guestLib)/boot", timeout: 60)
-            var closed = "open"
-            for _ in 0..<10 { if !Network.portOpen(address, 22, timeout: 2, runner: runner) { closed = "closed"; break }; sleep(1) }
-            check(name, "firewall cannot be loaded: SSH is closed", expected: "closed", observed: closed)
+        // Screen Sharing: on only where the copy was created with it, and then through the SSH forward only.
+        let inGuest = remote("nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1 && echo open || echo closed")
+        let fromMac = Network.portOpen(address, 5900, runner: runner) ? "open" : "closed"
+        if record.screenSharing {
+            check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: "\(inGuest) \(fromMac)")
+            let port = try copies.openScreenTunnel(copy)
+            let banner = runner.run("/usr/bin/nc", ["-w", "5", "127.0.0.1", String(port)], input: Data(), timeout: 15).stdout
+            check(name, "Screen Sharing answers through the SSH forward with its protocol greeting", expected: "RFB", observed: String(banner.prefix(3)))
+        } else {
+            check(name, "Screen Sharing is off: nothing answers in the guest or from the Mac", expected: "closed closed", observed: "\(inGuest) \(fromMac)")
         }
 
         // Restart: what the copy keeps, and how it stopped.
-        progress.step("\(name): restart")
-        let how = try copies.stop(name)
-        // On developer and desktop copies SSH was just closed by the firewall failure test, so this stop cannot use it.
-        stops.append("\(name): \(how.description)\(profile.administrator ? " (SSH had been closed by the firewall failure test)" : "")")
+        progress.step("\(copy): restart")
+        let how = try copies.stop(copy)
+        stops.append("\(copy): \(how.description)")
         progress.note("       stop: \(how.description)")
-        let again = try copies.start(name)
+        let again = try copies.start(copy)
         progress.note("       restart to SSH: \(again.seconds) s")
-        let ssh2 = try copies.ssh(try copies.load(name))
+        let ssh2 = try copies.ssh(try copies.load(copy))
         func remote2(_ command: String) -> String { ssh2.run(command).stdout }
-        check(name, "after restart: console session after automatic login", expected: CopyManager.login, observed: { var u = ""; for _ in 0..<30 { u = remote2("stat -f %Su /dev/console"); if u == CopyManager.login { break }; sleep(2) }; return u }())
-        if profile.administrator {
-            check(name, "after restart: SSH is open again and the firewall failure is in the guest's log", expected: "1", observed: remote2("grep -c 'the guest firewall could not be loaded' /var/log/utm-base.log"))
-        }
+        check(name, "after restart: console session after automatic login", expected: CopyManager.login, observed: console(remote2))
         check(name, "after restart: same host key", expected: started.hostKey, observed: again.hostKey)
         check(name, "after restart: same platform UUID", expected: hardware.uuid, observed: platform(remote2).uuid)
         check(name, "after restart: same serial number", expected: hardware.serial, observed: platform(remote2).serial)
         check(name, "after restart: same instance", expected: instance, observed: remote2("sed -n 's/^instance_id=//p' /var/db/utm-base/instance"))
-        check(name, "after restart: the marker is still on its disk", expected: name, observed: remote2("cat ~/\(marker)"))
+        check(name, "after restart: the marker is still on its disk", expected: file, observed: remote2("cat ~/\(marker)"))
         let second = ssh2.run("\(ShimBuild.launcher) probe"); save("probe-restart", second.output)
         check(name, "after restart: capability probe through the launcher, as at the build", expected: probeAtBuild, observed: ProbeOutcome.from(second).label)
 
-        // The copy's key stays in the report folder only to try it against the next copy.
-        let keptKey = report.appendingPathComponent("previous-key")
+        // The copy's key stays in the report folder only to try it against the later copies.
+        let keptKey = report.appendingPathComponent("key-\(file)")
         try? FileManager.default.removeItem(at: keptKey)
-        try FileManager.default.copyItem(at: copies.keyFile(name), to: keptKey)
-        return Previous(key: keptKey, hostKey: started.hostKey, instance: instance, credential: credential, uuid: record.id, mac: record.mac, marker: marker, machineIdentifier: record.machineIdentifier, platformUUID: hardware.uuid, serial: hardware.serial)
+        try FileManager.default.copyItem(at: copies.keyFile(copy), to: keptKey)
+        return Earlier(name: copy, key: keptKey, hostKey: started.hostKey, instance: instance, credential: credential, uuid: record.id, mac: record.mac, marker: marker,
+                       machineIdentifier: record.machineIdentifier, platformUUID: hardware.uuid, serial: hardware.serial)
     }
 }

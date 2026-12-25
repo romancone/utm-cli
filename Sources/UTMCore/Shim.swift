@@ -29,7 +29,7 @@ public struct ShimBuilder {
         return (String(first), sdk.out)
     }
     /// Fetches the pinned commit into `source`, builds into `output` and adds the notices.
-    public func build(_ pin: BuildInputs.Shim, source: URL, output: URL, logs: URL) throws -> ShimBuild {
+    public func build(_ pin: BuilderPins.Shim, source: URL, output: URL, logs: URL) throws -> ShimBuild {
         let tools = try toolchain()
         let git = "/usr/bin/git"
         try runner.require("git init", git, ["init", "-q", source.path])

@@ -16,7 +16,7 @@ final class ScriptedRunner: CommandRunner {
 
 /// UTM, as far as the host logic can tell: a list of machines, with the failures a test asks for.
 final class FakeUTM: VMController {
-    struct Machine { var name: String; var status: String; var readOnlyEntries: Int; var machineIdentifier: String; var mac: [String] = [] }
+    struct Machine { var name: String; var status: String; var readOnlyEntries: Int; var machineIdentifier: String; var bundle: URL? = nil }
     var machines: [String: Machine] = [:]
     var importError: UTMError?
     var importReturns: String?          // another identifier than the bundle's
@@ -35,15 +35,25 @@ final class FakeUTM: VMController {
         if let listError { throw listError }
         return machines.map { VMInfo(id: $0.key, name: $0.value.name, status: $0.value.status) }
     }
-    func hardwareAddresses(_ id: String) throws -> [String] { machines[id]?.mac ?? [] }
+    func registeredBundle(_ id: String) throws -> URL {
+        guard let b = machines[id]?.bundle else { throw UTMError("UTM: no bundle for machine \(id)") }
+        return b
+    }
     func start(_ id: String) throws { machines[id]?.status = "started" }
     func stop(_ id: String, by method: StopMethod) throws { stopRequests.append(method); if stopsHonoured.contains(method) { machines[id]?.status = "stopped" } }
     func delete(_ id: String) throws { guard machines.removeValue(forKey: id) != nil else { throw UTMError("no such machine") }; deleted.append(id) }
+    /// Like UTM, it keeps its own copy of what it imports: that copy is what the machine would boot with.
+    let registry = FileManager.default.temporaryDirectory.appendingPathComponent("utm-cli-fake-utm-\(UUID().uuidString)")
+    private(set) var imports = 0
     func importBundle(_ bundle: URL) throws -> String {
+        imports += 1
         let config = try BundleConfig(bundle: bundle)
         let id = importReturns ?? config.uuid
+        let kept = registry.appendingPathComponent("\(id).utm")
+        try FileManager.default.createDirectory(at: registry, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: bundle, to: kept)
         machines[id] = Machine(name: config.name, status: "stopped", readOnlyEntries: try CopyManager.readOnlyEntries(bundle).count,
-                                machineIdentifier: (try? HardwareIdentity(config: config).machineIdentifier) ?? "", mac: config.macAddresses)
+                                machineIdentifier: (try? HardwareIdentity(config: config).machineIdentifier) ?? "", bundle: kept)
         if let importError { throw importError }
         return id
     }
@@ -69,14 +79,28 @@ enum Fixture {
     }
     static var guestAssets: URL { repository.appendingPathComponent("builder/macos/guest") }
 
-    static let inputs: [String: Any] = [
+    static let pins: [String: Any] = [
         "tools": ["mise": ["version": "1.0", "url": "https://example.invalid/mise.tar.gz", "sha256": String(repeating: "a", count: 64), "archive_binary": "mise/bin/mise"],
                   "uv": ["version": "1.0", "url": "https://example.invalid/uv.tar.gz", "sha256": String(repeating: "b", count: 64), "archive_binary": "uv/uv"]],
         "metal_shim": ["repository": "https://example.invalid/shim", "commit": String(repeating: "c", count: 40), "path": "libs/shim"],
     ]
-    static func writeInputs(_ object: [String: Any], in folder: URL) throws -> URL {
-        let u = folder.appendingPathComponent("inputs-\(UUID().uuidString).json")
-        try JSONSerialization.data(withJSONObject: object).write(to: u)
+    /// build.toml as a tree: [restore] and [builder].
+    static let config: [String: Any] = [
+        "restore": ["url": "https://example.invalid/a.ipsw", "build": "26C62", "sha256": String(repeating: "a", count: 64)],
+        "builder": pins,
+    ]
+    /// Writes a tree of tables and strings as TOML.
+    static func writeConfig(_ object: [String: Any], in folder: URL) throws -> URL {
+        var out = ""
+        func emit(_ table: [String: Any], _ path: [String]) {
+            let values = table.filter { !($0.value is [String: Any]) }.sorted { $0.key < $1.key }
+            if !path.isEmpty && !values.isEmpty { out += "[\(path.joined(separator: "."))]\n" }
+            for (k, v) in values { out += "\(k) = \"\(v)\"\n" }
+            for (k, v) in table.sorted(by: { $0.key < $1.key }) { if let t = v as? [String: Any] { emit(t, path + [k]) } }
+        }
+        emit(object, [])
+        let u = folder.appendingPathComponent("build-\(UUID().uuidString).toml")
+        try out.write(to: u, atomically: true, encoding: .utf8)
         return u
     }
     static func changed(_ path: [String], to value: Any?) -> [String: Any] {
@@ -86,7 +110,7 @@ enum Fixture {
             else { d[p.first!] = set(d[p.first!] as? [String: Any] ?? [:], p.dropFirst()) }
             return d
         }
-        return set(inputs, path[...])
+        return set(config, path[...])
     }
 
     /// A small sealed macOS base: a read-only bundle with a configuration, a disk and its manifest.
@@ -105,7 +129,7 @@ enum Fixture {
         let manifest: [String: Any] = [
             "name": name, "os": "macos", "release": "27", "arch": "arm64", "revision": "r1", "built_utc": "2026-12-23T00:00:00Z", "build_seconds": 1,
             "source": ["url": "https://example.invalid/x.ipsw", "build": "26C62", "version": "27.3", "sha256": String(repeating: "0", count: 64), "bytes": 1, "checksum_check": "test"],
-            "inputs": ["file": "inputs.json", "sha256": String(repeating: "0", count: 64), "tools": inputs["tools"]!],
+            "config": ["file": "build.toml", "sha256": String(repeating: "0", count: 64), "tools": pins["tools"]!],
             "builder": ["guest_assets_sha256": "x", "guest_assets": [String: String]()],
             "host": ["macos": "27.3", "utm": "5.0.9", "model": "Mac", "memory_gib": 16, "compiler": "clang", "macos_sdk": "27.3"],
             "guest": ["version": "27.3", "build": "26C62", "model": "VirtualMac2,1", "login_user": "vmuser", "seal_record": [String](), "screen_sharing": "test"],
@@ -113,7 +137,7 @@ enum Fixture {
                            "install_dir": ShimBuild.guestDirectory, "launcher": ShimBuild.launcher, "files": [ShimBuild.library: "f2"],
                            "verification": ["artifacts": "test", "probe_without_shim": [String](), "probe_with_shim": [String](), "probe": "passed", "host_ForceUnrestrictedDeviceFeatureLevel": "1"]],
             "firewall": ["ruleset_sha256": "r", "loaded_rules": 25, "verified": "test"],
-            "profiles": [String: String](), "manual_actions": [[String: Any]](),
+            "copies": [String: String](), "manual_actions": [[String: Any]](),
             "hardware": ["architecture": "aarch64", "cpu_cores": 4, "memory_mib": 6144, "disk_gib": 64, "backend": "Apple", "network": "shared"],
             "bundle": ["name": "\(name).utm", "tree_sha256": tree.digest, "bytes": 1, "digest_method": "test", "files": tree.files.map { ["path": $0.path, "sha256": $0.sha256] }],
         ]

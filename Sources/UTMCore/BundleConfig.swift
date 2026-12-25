@@ -31,25 +31,23 @@ public struct BundleConfig {
         b[0] = (b[0] & 0xFC) | 0x02
         return b.map { String(format: "%02x", $0) }.joined(separator: ":")
     }
-    /// The identity of a copy: its own UTM identifier, name and a hardware address on every adapter.
-    public mutating func personalize(name: String, uuid: String = UUID().uuidString) -> (uuid: String, mac: [String]) {
+    public var adapterCount: Int { (plist["Network"] as? [[String: Any]] ?? []).count }
+    /// A new Apple Virtualization machine identifier: with it a copy boots as a different Mac, with its own serial
+    /// number and platform UUID.
+    public static func newMachineIdentifier() -> Data { VZMacMachineIdentifier().dataRepresentation }
+    /// Gives the bundle the identity planned for a copy: its name, UTM identifier, one hardware address for each
+    /// adapter and its Apple machine identifier. The same plan applied again gives the same machine.
+    public mutating func apply(name: String, uuid: String, mac: [String], machineIdentifier: Data) throws {
         var i = dict("Information"); i["UUID"] = uuid; i["Name"] = name; plist["Information"] = i
         var nets = plist["Network"] as? [[String: Any]] ?? []
-        var macs: [String] = []
-        for k in nets.indices { let m = BundleConfig.randomMAC(); nets[k]["MacAddress"] = m; macs.append(m) }
+        guard nets.count == mac.count, !mac.isEmpty else { throw UTMError("the bundle has \(nets.count) network adapters, the copy's plan \(mac.count) hardware addresses") }
+        for k in nets.indices { nets[k]["MacAddress"] = mac[k] }
         plist["Network"] = nets
-        return (uuid, macs)
-    }
-    /// A new Apple Virtualization machine identifier: the copy boots as a different Mac, with its own serial number
-    /// and platform UUID. Returns the new identifier.
-    @discardableResult
-    public mutating func freshMachineIdentifier(_ make: () -> Data = { VZMacMachineIdentifier().dataRepresentation }) throws -> Data {
         var sys = dict("System")
         guard var platform = sys["MacPlatform"] as? [String: Any] else { throw UTMError("the bundle is not a macOS guest") }
-        let id = make()
-        platform["MachineIdentifier"] = id
+        guard !machineIdentifier.isEmpty else { throw UTMError("the copy's plan has no Apple machine identifier") }
+        platform["MachineIdentifier"] = machineIdentifier
         sys["MacPlatform"] = platform; plist["System"] = sys
-        return id
     }
     /// Adds one read-only drive for the first-boot seed. Returns the file name to give the image in Data/.
     public mutating func attachSeed() -> String {
@@ -70,6 +68,11 @@ public struct HardwareIdentity: Codable, Equatable {
     public init(config: BundleConfig) throws {
         guard let id = config.machineIdentifier, !id.isEmpty else { throw UTMError("the bundle has no Apple machine identifier") }
         self.init(uuid: config.uuid, mac: config.macAddresses, machineIdentifier: Digest.sha256(id))
+    }
+    /// The same machine: every part equal, whatever the case of its letters.
+    public func same(as other: HardwareIdentity) -> Bool {
+        uuid.lowercased() == other.uuid.lowercased() && mac.map { $0.lowercased() } == other.mac.map { $0.lowercased() }
+            && machineIdentifier.lowercased() == other.machineIdentifier.lowercased()
     }
     /// The reason a new machine must not start with this identity, or nil when it shares nothing with the others.
     /// Comparison ignores case. Applied before a copy is imported and again before every start.

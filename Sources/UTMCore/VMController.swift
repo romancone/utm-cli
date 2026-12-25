@@ -10,7 +10,7 @@ public struct ProvisioningAccount {
     public init(username: String, fullName: String, passwordFile: URL) { self.username = username; self.fullName = fullName; self.passwordFile = passwordFile }
 }
 
-/// What the host logic needs from a hypervisor front end. The real implementation is stock UTM (UTMStock);
+/// What the host logic needs from a hypervisor front end. The real implementation is stock UTM (StockUTM);
 /// tests use a stand-in. Every call is one operation; sequencing, waiting and decisions stay with the caller.
 public protocol VMController {
     func version() throws -> String
@@ -30,8 +30,9 @@ public protocol VMController {
     /// Keeps the first drive only. Returns the number of drives left.
     func keepFirstDriveOnly(_ id: String) throws -> Int
     func minimizeWindow(named name: String) throws -> Bool
-    /// The hardware addresses the registered machine has now, one for each network adapter.
-    func hardwareAddresses(_ id: String) throws -> [String]
+    /// Where the front end keeps the bundle of a registered machine. Its configuration there is what the machine
+    /// boots with, so that is where a machine's effective hardware identity is read. Read only.
+    func registeredBundle(_ id: String) throws -> URL
 }
 
 public extension VMController {

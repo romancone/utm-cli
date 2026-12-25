@@ -58,7 +58,7 @@ SEED="$MP/first-boot.seed"
 SUM=$(shasum -a 256 "$SEED" 2>/dev/null | cut -d ' ' -f 1 || echo missing)
 read_seed "$SEED" || reject "$SUM" "not a valid utm-seed-v1 document"
 printf '%s\n' "$SEED_KEY" | ssh-keygen -lf /dev/stdin >/dev/null 2>&1 || reject "$SUM" "the public key does not parse"
-log "accepted seed for instance $SEED_ID, profile $SEED_PROFILE"
+log "accepted seed for instance $SEED_ID, Screen Sharing $SEED_SCREEN_SHARING"
 
 # The console account comes from the base. Each copy gives it a fresh password of 8 hexadecimal
 # characters, short enough to type, kept for the account in a root-made file it alone can read and never logged.
@@ -79,20 +79,10 @@ if [ "${SELFTEST:-0}" != 1 ]; then
   # The login keychain was locked with the base's discarded password; the next login makes a new one.
   rm -rf "/Users/$LOGIN/Library/Keychains"
   "$LIB/utm-base-desktop" autologin on > /dev/null
-  # Base: a standard account. Developer and desktop: an administrator, sudo without a password.
-  if [ "$SEED_PROFILE" = base ]; then
-    dseditgroup -o edit -d "$LOGIN" -t user admin 2>/dev/null || true
-    rm -f /etc/sudoers.d/utm-vmuser
-  else
-    dseditgroup -o edit -a "$LOGIN" -t user admin
-    printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$LOGIN" > /etc/sudoers.d/utm-vmuser.pending
-    chmod 0440 /etc/sudoers.d/utm-vmuser.pending
-    visudo -cqf /etc/sudoers.d/utm-vmuser.pending || { log "sudo rule check failed"; exit 1; }
-    mv /etc/sudoers.d/utm-vmuser.pending /etc/sudoers.d/utm-vmuser
-  fi
-  IS_ADMIN=no
-  id -Gn "$LOGIN" | tr ' ' '\n' | grep -Fxq admin && IS_ADMIN=yes
-  case "$SEED_PROFILE:$IS_ADMIN" in base:no|developer:yes|desktop:yes) ;; *) log "unexpected administrator state"; exit 1 ;; esac
+  # Every copy has a standard account: not an administrator, no sudo.
+  dseditgroup -o edit -d "$LOGIN" -t user admin 2>/dev/null || true
+  rm -f /etc/sudoers.d/utm-vmuser
+  ! id -Gn "$LOGIN" | tr ' ' '\n' | grep -Fxq admin || { log "$LOGIN is still an administrator"; exit 1; }
 fi
 # A failed step from here on ends this run before the copy is marked as set up, so launchd tries again.
 "$LIB/session" >> "$LOG" 2>&1 || { log "desktop settings could not be applied; trying again"; exit 1; }
@@ -133,11 +123,11 @@ else
   launchctl disable "$SSH_SERVICE"
 fi
 
-if [ "$SEED_PROFILE" = desktop ]; then
+if [ "$SEED_SCREEN_SHARING" = on ]; then
   "$LIB/utm-base-desktop" enable >> "$LOG" 2>&1 || { log "Screen Sharing could not be enabled; trying again"; exit 1; }
 fi
 
-printf 'instance_id=%s\nhostname=%s\nprofile=%s\nset_up=%s\nsetup_boot=%s\n' "$SEED_ID" "$SEED_HOSTNAME" "$SEED_PROFILE" \
+printf 'instance_id=%s\nhostname=%s\nscreen_sharing=%s\nset_up=%s\nsetup_boot=%s\n' "$SEED_ID" "$SEED_HOSTNAME" "$SEED_SCREEN_SHARING" \
   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(sysctl -n kern.bootsessionuuid)" > "$STATE/instance.pending"
 chmod 0644 "$STATE/instance.pending"
 mv "$STATE/instance.pending" "$STATE/instance"
