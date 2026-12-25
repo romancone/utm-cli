@@ -1,0 +1,200 @@
+# Run Ubuntu and macOS VMs with utm-cli
+
+This guide takes you from a checkout to a running VM of either kind, then to an application in it. Everything runs on your Mac: there is no service to sign in to and nothing runs in the background.
+
+| You need | Notes |
+| --- | --- |
+| Apple Silicon Mac | A VM uses 4 cores and 6 GB of memory unless you choose otherwise. Run one such VM at a time on a 16 GB Mac. |
+| [UTM](https://mac.getutm.app/) 5.0.9 or later | The stock app, in `/Applications`. |
+| Command Line Tools | `xcode-select --install`, for `swift build`. |
+| Free disk space | About 4 GB for the Ubuntu base; a macOS VM has a 64 GB disk that fills as it is used. |
+
+Local data goes to `~/utm-data`: downloads in `cache/`, bases in `images/`, VMs' state in `instances/`. Set `UTM_DATA` to use another folder.
+
+## 1. Build and install
+
+```bash
+git clone https://github.com/romancone/utm-cli && cd utm-cli
+swift build -c release
+mkdir -p ~/.local/bin && cp .build/release/utm-cli ~/.local/bin/
+```
+
+Put `~/.local/bin` on your `PATH`, or call the program by its path. To remove it, delete that one file.
+
+The first command that talks to UTM makes macOS ask once whether your terminal may control UTM. Allow it.
+
+## 2. See what there is
+
+```bash
+utm-cli catalog list
+```
+
+It prints the bases and applications of the [recipe catalog](https://github.com/romancone/utm-recipes), by guest. Names are exact: nothing is "latest".
+
+```text
+ubuntu
+  base         ubuntu-26.04-arm64-r1    published archive, downloaded and verified
+  application  llama.cpp/b13499-r1    settings: LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
+
+macos
+  base         macos-27-arm64-r1    built on this Mac from Apple's restore image
+  application  llama.cpp/b13526-r1    settings: MODEL_PATH, CONTEXT_SIZE, PORT, METAL_SHIM, LOG_VERBOSITY
+  application  mlx-lm/0.32.2-r1    settings: MODEL_PATH, PORT, METAL_SHIM
+```
+
+The catalog is read at the commit this version was tested with. `--catalog-commit <sha>` reads another published commit and `--catalog <folder>` a local checkout.
+
+## 3. An Ubuntu VM
+
+```bash
+utm-cli create lab --base ubuntu-26.04-arm64-r1
+utm-cli start lab
+utm-cli ssh lab
+```
+
+`create` downloads the published archive once, compares it with its manifest and the catalog's pins before it unpacks anything, and keeps the unpacked base read-only in `~/utm-data/images/`. Later VMs are made from that base without a download. Each VM is a copy with its own UTM identifier, network address, SSH key and first-boot data. `start` waits until the VM accepts its key and its first boot is finished.
+
+You are `ubuntu` in the VM, with `sudo` and Docker. SSH reaches the VM through a port on your Mac's loopback address only.
+
+Choose the resources when you create a VM; the base stays as it is:
+
+```bash
+utm-cli create small --base ubuntu-26.04-arm64-r1 --cpu-cores 2 --memory-mib 4096
+```
+
+Ubuntu's first boot installs no updates. `--package-update` refreshes the package index and `--package-upgrade` installs pending upgrades; each is its own switch.
+
+## 4. A macOS VM
+
+A macOS base is not offered as a download. Build it once on your Mac, about 40 minutes with one step at the VM's window ([details](macos-image-builder.md)):
+
+```bash
+utm-cli build macos --base macos-27-arm64-r1 --output ~/utm-data/images/macos-27-arm64/r1
+```
+
+If Apple no longer lists the pinned restore image, add `--no-publisher-check`. Then:
+
+```bash
+utm-cli create mac --base macos-27-arm64-r1
+utm-cli start mac
+utm-cli ssh mac
+```
+
+You are `vmuser` in the VM, an administrator. `utm-cli copy credential mac` prints the VM's own password, for `sudo`, the console and System Settings. `utm-cli copy screen mac` opens its desktop through SSH.
+
+## 5. Look after a VM
+
+```bash
+utm-cli status lab
+utm-cli list
+utm-cli stop lab
+utm-cli restart lab
+utm-cli remove lab
+```
+
+- **`status`** reports seven things, each on its own: power, connectivity, SSH, storage, service, acceleration and benchmark. `untested` means the check could not be made, which is not a failure. Acceleration must name `Virtio-GPU Venus` in Ubuntu and a passing Metal capability probe in macOS.
+- **`stop`** asks the guest to shut down and reports success only once UTM shows it stopped. If the guest does not shut down, `stop` fails and the VM keeps running; `stop --force` may then cut its power.
+- **`restart`** stops, waits for the confirmed stop and starts. A VM keeps its identity, its disk and its data across restarts, and its first boot never runs again.
+- **`start`** on a running VM and **`stop`** on a stopped one succeed and change nothing.
+- **`remove`** deletes a stopped VM and its disk. The base, your models on the Mac and other VMs stay.
+- **`create`** again with the same name and the same options finishes a creation that was interrupted, or finds the finished VM. Other options under the same name are refused.
+
+Add `--json` to `create`, `start`, `stop`, `status`, `list` or `bench` to get the result as JSON.
+
+## 6. An application
+
+An application is chosen when the VM is created. This example is llama.cpp; the CLI knows nothing about it beyond its recipe folder. Bring your own GGUF model: nothing downloads one.
+
+**Ubuntu**
+
+```bash
+utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --set LLAMA_MODEL=/models/model.gguf
+utm-cli start llama --no-app
+utm-cli ssh llama 'sudo install -d -o ubuntu -g ubuntu /srv/models'
+utm-cli put llama ~/Downloads/model.gguf /srv/models/model.gguf
+utm-cli start llama
+utm-cli status llama --service-url http://127.0.0.1:8080/health
+```
+
+**macOS**
+
+```bash
+utm-cli create llama-mac --base macos-27-arm64-r1 --app llama.cpp/b13526-r1 --set MODEL_PATH=/Users/vmuser/models/model.gguf
+utm-cli start llama-mac --no-app
+utm-cli ssh llama-mac 'mkdir -p models'
+utm-cli put llama-mac ~/Downloads/model.gguf models/model.gguf
+utm-cli start llama-mac
+utm-cli status llama-mac --service-url http://127.0.0.1:8080/health
+```
+
+`start --no-app` boots the VM without the application, so you can put the model in first. The next `start` hands the recipe and its settings to the guest: Docker Compose runs it in Ubuntu, mise in macOS. The service answers once the model is loaded; until then `status` shows the service check as failed with HTTP 503.
+
+The API listens inside the VM only and has no authentication. Ask it there, or forward it to your Mac with your own `ssh -L`:
+
+```bash
+utm-cli ssh llama 'curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 6 times 7?\"}]}"'
+```
+
+### Settings
+
+A recipe declares its settings with defaults (`utm-cli catalog list` names them). Override one and every other keeps its default:
+
+```bash
+utm-cli configure llama --set CONTEXT_SIZE=8192
+utm-cli configure llama --unset CONTEXT_SIZE
+```
+
+A running VM takes the change at once, a stopped one at its next start. A setting the recipe does not declare is refused. `--env-file <file>` reads several `KEY=VALUE` lines.
+
+### Your own application
+
+Any folder with a `compose.yaml` (Ubuntu) or a `mise.toml` with `install` and `start` tasks (macOS) is an application, with an optional `.env.example` for its settings and at most three files. For example, a small web service that has nothing to do with models:
+
+```bash
+mkdir -p ~/whoami && cat > ~/whoami/compose.yaml <<'EOF'
+name: whoami
+services:
+  whoami:
+    image: traefik/whoami@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab
+    command: ["--port", "8080", "--name", "${WHOAMI_NAME:-utm}"]
+    ports:
+      - 127.0.0.1:${WHOAMI_PORT:-8081}:8080
+EOF
+utm-cli create web --base ubuntu-26.04-arm64-r1 --app-dir ~/whoami --set WHOAMI_NAME=web
+utm-cli start web
+utm-cli status web --service-url http://127.0.0.1:8081/
+```
+
+## 7. Measure
+
+`bench` sends one request you declare to a service in the VM: once cold, then five times warm. It records every answer, the numbers under the key you name, the median of the warm runs, how busy the Mac's GPU was meanwhile, and what exactly was measured: the base, the recipe's files, the settings, the request and the digests of the files you list.
+
+```bash
+cat > request.json <<'EOF'
+{"prompt": "Write a short story about a lighthouse.", "n_predict": 256, "cache_prompt": false, "temperature": 0}
+EOF
+utm-cli bench llama --url http://127.0.0.1:8080/completion --request request.json --metrics timings \
+  --evidence 'offloaded [0-9]+/[0-9]+ layers' --evidence 'model buffer size' \
+  --artifact /srv/models/model.gguf --output ~/utm-data/work/bench-llama
+```
+
+`--metrics timings` reads llama.cpp's own timing object; another service names another key, or none. `--evidence` keeps the lines of the application's log that match a pattern, and a pattern with no match is reported as a failure. A request that fails is reported as failed; nothing is retried with other settings.
+
+## Without the catalog
+
+Every input can be a local path, and then nothing is fetched:
+
+```bash
+utm-cli create lab2 --base ~/utm-data/images/ubuntu-26.04-arm64/r1-7550bbb5/ubuntu-26.04-arm64-r1.utm --app-dir ~/whoami
+```
+
+An Ubuntu base on disk is one that `utm-cli base get ubuntu-26.04-arm64-r1` unpacked from a verified archive; its record lies next to it. A macOS base has the manifest of its build next to it. `utm-cli base verify <bundle.utm>` reads every file of a base and compares it with that record.
+
+To rebuild the Ubuntu base yourself instead of downloading it, see [the Ubuntu image builder](ubuntu-image-builder.md).
+
+## Good to know
+
+- **One VM, one identity.** Two VMs never share a UTM identifier, a network address, an SSH key or first-boot data, and a VM is refused before it boots if anything is missing, inherited from the base or shared. A VM you remove and create again under the same name is a new machine.
+- **The base is never started.** VMs are clones; the base stays read-only.
+- **Models and data.** Keep them outside the VM folder if they matter: `remove` deletes the VM's disk.
+- **Machines made in UTM by hand** are listed by UTM, not by `utm-cli list`, and are never touched.

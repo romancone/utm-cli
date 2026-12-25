@@ -2,7 +2,7 @@
 
 Build, run and remotely access AI virtual machines on your Mac.
 
-**Interface preview.** This repository describes the planned Swift CLI. There is no installable release yet. The commands below illustrate the intended workflow. Desktop access in the diagram is a draft.
+**What works today.** The local commands: build or download a base, create Ubuntu and macOS VMs from it, start, stop, restart, inspect, benchmark and remove them ([section 6](#6-run-vms-locally)), and the same logic as a Swift library ([section 7](#7-use-the-library)). **Interface preview.** Remote sharing in sections 2 and 3 is a design: `share`, `access`, `remote` and `doctor` do not exist yet, and desktop access in the diagram is a draft.
 
 ## 1. Project and licensing
 
@@ -41,8 +41,8 @@ Install stock UTM and the CLI. Keep the Mac online and awake. Authorize the CLI 
 
 ```sh
 utm-cli doctor
-utm-cli recipes list
-utm-cli create llama.cpp --os ubuntu-26.04 --name lab
+utm-cli catalog list
+utm-cli create lab --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --set LLAMA_MODEL=/models/model.gguf
 utm-cli start lab
 utm-cli share lab --key ./lab_friend.pub --expires 24h --allow status,start,stop,restart,ssh,api
 utm-cli access list lab
@@ -115,3 +115,20 @@ The image builder works today, without the planned CLI. On an Apple Silicon Mac 
 ## 5. Build a macOS base
 
 `utm-cli` is a Swift program (`swift build -c release`, `swift test`). On a Mac with macOS 27, `utm-cli build macos` restores Apple's official macOS 27 image locally into one sealed base with a native desktop, SSH, first-boot setup, `mise`, `uv`, a guest firewall and a preinstalled Metal capability shim for GPU workloads. The restore image is named on the command line; one file, `builder/macos/build.toml`, pins what the builder adds (`mise`, `uv`, the shim). `utm-cli copy` makes independent copies of it without repeating the restore, each a different Mac with its own identifiers and keys, and `utm-cli verify macos` tests them. A macOS base and its restore image stay on the Mac that built them. See [docs/macos-image-builder.md](docs/macos-image-builder.md).
+
+## 6. Run VMs locally
+
+```sh
+swift build -c release
+.build/release/utm-cli catalog list
+.build/release/utm-cli create lab --base ubuntu-26.04-arm64-r1
+.build/release/utm-cli start lab
+.build/release/utm-cli status lab
+.build/release/utm-cli ssh lab
+```
+
+`create` takes an exact base and, if you want one, an exact application from the [utm-recipes](https://github.com/romancone/utm-recipes) catalog, or local folders with no catalog at all. The published Ubuntu base is downloaded once and verified before it is unpacked; a macOS base is the one you built on this Mac. Every VM is a copy with its own identity, SSH key and disk, and its owner is an administrator in it. `stop` asks the guest to shut down and cuts the power only with `--force`. `status` reports power, connectivity, SSH, storage, service, acceleration and benchmark separately. `bench` measures a request you declare and records the GPU's load. No command knows a particular application or model. See [the walkthrough](docs/walkthrough.md).
+
+## 7. Use the library
+
+`UTMCore` is a SwiftPM library product: artifact verification, plans, identities, the instance lifecycle through an adapter you supply, readiness checks and the benchmark, without the CLI or stock UTM. Its inputs and results are plain files and values with [examples outside Swift](Tests/fixtures). [Tests/UTMCoreConsumer](Tests/UTMCoreConsumer) is an external package that uses it with its own adapter. See [the library guide](docs/library.md).
