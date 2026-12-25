@@ -39,8 +39,9 @@ plutil -lint /Library/LaunchAgents/org.utm.base.app.plist >/dev/null
 GUI_UID=$(id -u "$U")
 launchctl print "gui/$GUI_UID/org.utm.base.app" >/dev/null 2>&1 \
   || launchctl bootstrap "gui/$GUI_UID" /Library/LaunchAgents/org.utm.base.app.plist || true
-# The one thing a copy's standard account may do as root: switch Screen Sharing with the helper, with these exact
-# arguments. The helper is root's own file and takes nothing from its caller.
+# The one thing a copy's account may do as root without its password: switch Screen Sharing with the helper, with
+# these exact arguments. The helper is root's own file and takes nothing from its caller. Everything else an
+# administrator does through sudo asks for the copy's password.
 SUDO_RULE=/etc/sudoers.d/utm-base-screen-sharing
 printf '%s ALL=(root) NOPASSWD: %s enable, %s disable, %s status\n' "$U" "$LIB/utm-base-desktop" "$LIB/utm-base-desktop" "$LIB/utm-base-desktop" > "$SUDO_RULE.pending"
 chmod 0440 "$SUDO_RULE.pending"

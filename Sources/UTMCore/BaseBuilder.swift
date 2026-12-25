@@ -405,7 +405,7 @@ public final class BaseBuilder {
                                                   probe_with_shim: probeRun.output.split(separator: "\n").map(String.init), probe: probe.label,
                                                   host_ForceUnrestrictedDeviceFeatureLevel: override.ok ? override.out : "not set")),
             firewall: .init(ruleset_sha256: rulesetDigest, loaded_rules: rules.count, verified: "the installed ruleset has this digest and pf held its rules in the build machine"),
-            copies: ["account": "standard account, no sudo", "desktop": "automatic login to an unlocked native desktop", "screen_sharing": "off; switched on and off over SSH by the copy's owner, reached through SSH only",
+            copies: ["account": "administrator of the guest with the copy's own password; sudo asks for it, except for the Screen Sharing switch", "desktop": "automatic login to an unlocked native desktop", "screen_sharing": "off; switched on and off over SSH by the copy's owner, reached through SSH only",
                      "metal_shim": "installed in every copy; utm-metal-shim refuses to start a program without it or when its probe fails"],
             manual_actions: manual,
             hardware: .init(architecture: "aarch64", cpu_cores: request.cpuCores, memory_mib: request.memoryMiB, disk_gib: request.diskGiB, backend: "Apple", network: "shared"),

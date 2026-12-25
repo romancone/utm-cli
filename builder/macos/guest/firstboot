@@ -79,11 +79,12 @@ if [ "${SELFTEST:-0}" != 1 ]; then
   # The login keychain was locked with the base's discarded password; the next login makes a new one.
   rm -rf "/Users/$LOGIN/Library/Keychains"
   "$LIB/utm-base-desktop" autologin on > /dev/null
-  # Every copy has a standard account: not an administrator. Its one sudo rule, installed at the build, lets it
-  # switch Screen Sharing through utm-base-desktop and nothing else.
-  dseditgroup -o edit -d "$LOGIN" -t user admin 2>/dev/null || true
+  # The copy's owner is an administrator of the guest, with the copy's own password: System Settings and sudo
+  # accept it. The one thing it may do as root without typing that password is switch Screen Sharing through
+  # utm-base-desktop (the rule installed at the build), so that switch works unattended over SSH.
+  dseditgroup -o edit -a "$LOGIN" -t user admin
   rm -f /etc/sudoers.d/utm-vmuser
-  ! id -Gn "$LOGIN" | tr ' ' '\n' | grep -Fxq admin || { log "$LOGIN is still an administrator"; exit 1; }
+  id -Gn "$LOGIN" | tr ' ' '\n' | grep -Fxq admin || { log "$LOGIN is not an administrator"; exit 1; }
 fi
 # A failed step from here on ends this run before the copy is marked as set up, so launchd tries again.
 "$LIB/session" >> "$LOG" 2>&1 || { log "desktop settings could not be applied; trying again"; exit 1; }

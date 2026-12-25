@@ -128,12 +128,12 @@ There is one macOS base and one kind of copy. Every copy has the same contents:
 
 | Part | In every copy |
 | --- | --- |
-| Account | `vmuser`, a standard account: not an administrator. Its one `sudo` rule lets it switch Screen Sharing and nothing else |
+| Account | `vmuser`, an administrator of the guest from the first boot, with the copy's own password (`utm-cli copy credential <name>`): System Settings and `sudo` accept it. One `sudo` rule needs no password: the Screen Sharing switch |
 | Desktop | The native macOS desktop: `vmuser` logs in automatically to an unlocked session that never sleeps |
 | Metal capability shim | Installed, with its launcher `utm-metal-shim`; see [Metal capability shim](#metal-capability-shim) |
 | Screen Sharing | Off. Switched on and off over SSH when wanted (`utm-cli copy screen <name>`, `--off`), for `vmuser` only, reached through SSH |
 
-A copy with an administrator account and developer tools (the Command Line Tools, Xcode) is not part of this builder yet.
+Developer tools (the Command Line Tools, Xcode) are not part of this builder yet. Administrator rights in the guest give no access to the Mac.
 
 - **Tools.** `/usr/local/bin/mise` and `/usr/local/bin/uv` at the pinned versions. No compiler, Homebrew, Xcode, application or model.
 - **Applications.** `utm-app-select <folder>` installs a folder holding a `mise.toml` (with `install` and `start` tasks) for the account and starts it at login through one LaunchAgent; `utm-app-start` runs it without a desktop session. The base ships no application.
@@ -210,7 +210,7 @@ utm-cli verify macos --base ~/utm-data/images/macos-27-arm64/r1/macos-27-arm64-r
 
 1. Checks that the base matches its manifest and has no writable file. If either fails it stops there: no copy is created from such a base. It also records whether the base's own build passed the capability probe; a base whose build did not is unqualified for GPU work.
 2. Makes three copies, one at a time: two for isolation, and a replacement, created under the name of the first after that one was removed. Each is created and started, which includes the check of what UTM registered.
-3. For each copy it checks that its UTM identifier, hardware address and Apple machine identifier differ from the base's, that the machine UTM registered has the identity in the copy's record, that the guest's adapter has the copy's hardware address and that the guest was set up from this copy's seed. It checks the host name, the standard account (no administrator, no general `sudo`, a `sudo` rule for the Screen Sharing helper's three commands and nothing else), the refused password login, the unlocked desktop session after automatic login and the pinned tools.
+3. For each copy it checks that its UTM identifier, hardware address and Apple machine identifier differ from the base's, that the machine UTM registered has the identity in the copy's record, that the guest's adapter has the copy's hardware address and that the guest was set up from this copy's seed. It checks the host name, the owner's administrator rights (in the `admin` group from the first boot, `sudo` refused without a password and running as root with the copy's own password, again after a restart; one `sudo` rule without a password for the Screen Sharing helper's three commands), the refused password login, the unlocked desktop session after automatic login and the pinned tools.
 4. Compares each copy with every copy before it, the removed one it replaces included: UTM identifier, hardware address, Apple machine identifier, platform UUID, serial number, SSH host key, instance ID and account password must differ, and the earlier copy's key must be refused. It looks for the earlier copies' markers on the disk before the copy writes its own.
 5. Checks the shim in every copy: its digest against the manifest, `SHA256SUMS`, signature and notices, no compiler in the copy, and the capability probe with and without it. The GPU check passes only when the probe passes in the copy and passed at the build: two failed probes are not a match. A probe counts as passed or failed only by the launcher's own exit status (0 or 70); an SSH failure is an error, never a failed probe. With a ceiling the library does not accept the launcher must refuse (exit 70). The refusal without the library (exit 69) is covered by the offline tests, which run the real launcher: a copy's account cannot remove the library.
 6. Checks the guest firewall: the installed ruleset has the manifest's digest, the boot job reports it loaded before it opened SSH, a listener in the guest on another port is first seen listening, then does not answer from the Mac and does answer on the guest's loopback, SSH is reachable, name service and a public HTTPS address work. In a new copy nothing may answer for Screen Sharing. On the second copy it is switched on over SSH: the guest must report it running and, when the build had the manual step, its permission granted; it must answer in the guest, not from the Mac, and give its protocol greeting through the SSH forward.
@@ -229,7 +229,7 @@ Results are in `results.tsv`, `shutdowns.txt` and `verify.log` in the report fol
 - **Restore catalog.** Apple lists only the current build. Later builds of the same image need `--no-publisher-check` and rely on `--sha256` alone.
 - **Compiler.** The shim's bytes depend on the Mac's compiler, so its digest differs between Macs with different Command Line Tools. The manifest records the compiler, the source digests and the result.
 - **Copies stop hard.** See `stop` above.
-- **No administrator copy.** Every copy has a standard account whose only `sudo` rule is the Screen Sharing switch. A copy for development, with an administrator account and Apple's developer tools, is deferred.
+- **Administrator without a secure token.** The owner's account is an administrator but holds no secure token: the build moves it away so that every copy can be given its own password. What macOS reserves for a volume owner (for example installing a system update or changing startup security) is therefore not available in a copy. Apple's developer tools are not installed.
 - **Registered identity.** The check before boot reads the bundle UTM keeps in its own container. If macOS denies the program that runs `utm-cli` access to another application's data, the check fails and the copy is not started.
 - **Console access.** Anyone who can open the copy's UTM window, or who has root in the guest, can use its desktop.
 

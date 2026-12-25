@@ -1033,3 +1033,24 @@ import Testing
         #expect(slow.listCalls == 1)
     }
 }
+
+@Suite struct OwnerRights {
+    /// First boot is what gives a copy its owner's rights: it must add the account to the administrators and stop
+    /// if that did not hold, and it must never take the account out of them.
+    @Test func firstBootMakesTheOwnerAnAdministratorAndNeverDemotesIt() {
+        let script = Files.text(Fixture.guestAssets.appendingPathComponent("firstboot")) ?? ""
+        #expect(script.contains(#"dseditgroup -o edit -a "$LOGIN" -t user admin"#))
+        #expect(script.contains(#"log "$LOGIN is not an administrator"; exit 1"#))
+        #expect(!script.contains(#"-d "$LOGIN" -t user admin"#))
+    }
+
+    /// The administrator check in a copy authenticates with the copy's own password without that password leaving
+    /// the guest, and leaves no sudo ticket behind for a later check to pass on.
+    @Test func theAdministratorCheckKeepsThePasswordInTheGuestAndLeavesNoTicket() {
+        let command = Verifier.sudoWithCredential
+        #expect(command.hasPrefix("sudo -k;"))
+        #expect(command.hasSuffix("; sudo -k"))
+        #expect(command.contains("< /var/db/utm-base/credential"))
+        #expect(!command.contains("cat "))
+    }
+}

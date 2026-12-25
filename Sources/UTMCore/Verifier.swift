@@ -119,6 +119,12 @@ public final class Verifier {
 
     /// What a probe in a copy says about GPU work. It passes only when the probe passed now and at the build.
     /// A probe that failed at the build and fails again is not "as at the build": it is an unqualified base.
+    /// Guest commands for the owner's administrator rights. The second one runs `id -u` through sudo with the
+    /// password read in the guest from the copy's credential file, forgetting sudo's ticket before and after, so
+    /// that no later check passes on a remembered authentication. It prints 0 and nothing of the password.
+    static let inAdminGroup = "id -Gn | tr ' ' '\\n' | grep -qx admin && echo yes || echo no"
+    static let sudoWithCredential = "sudo -k; sudo -S -p '' id -u < /var/db/utm-base/credential 2>/dev/null; sudo -k"
+
     static func gpu(atBuild: String, now: ProbeOutcome) -> String {
         guard atBuild == "passed" else { return "unqualified: the base's own build recorded \(atBuild)" }
         return now == .passed ? "passed" : "not passed: \(now.label)"
@@ -184,13 +190,14 @@ public final class Verifier {
         check(name, "instance record names this copy", expected: copy, observed: remote("sed -n 's/^hostname=//p' /var/db/utm-base/instance"))
         check(name, "host name", expected: copy, observed: remote("scutil --get LocalHostName"))
         check(name, "password login refused", expected: "denied", observed: refused(["-o", "PubkeyAuthentication=no"]))
-        check(name, "standard account: not an administrator", expected: "no", observed: remote("id -Gn | tr ' ' '\\n' | grep -qx admin && echo yes || echo no"))
-        check(name, "standard account: no sudo without a password", expected: "no", observed: answered(ssh.run("sudo -n true")))
-        // Its one rule: the Screen Sharing helper with enable, disable or status. sudo -l asks without running anything.
-        check(name, "sudo rule: the account may switch Screen Sharing", expected: "yes yes yes",
+        // The owner is an administrator from the first boot, with the copy's own password. The password stays in
+        // the guest: sudo reads it from the copy's credential file, and nothing of it reaches this program's output.
+        check(name, "administrator: the account is in the admin group from the first boot", expected: "yes", observed: remote(Verifier.inAdminGroup))
+        check(name, "administrator: sudo without a password is refused", expected: "no no", observed: [answered(ssh.run("sudo -n true")), answered(ssh.run("sudo -n /bin/sh -c true"))].joined(separator: " "))
+        check(name, "administrator: sudo with the copy's password runs as root", expected: "0", observed: remote(Verifier.sudoWithCredential))
+        // The one rule without a password: the Screen Sharing helper with enable, disable or status. sudo -l asks without running anything.
+        check(name, "sudo rule: the account may switch Screen Sharing without a password", expected: "yes yes yes",
               observed: ["enable", "disable", "status"].map { answered(ssh.run("sudo -n -l \(CopyManager.screenHelper) \($0) >/dev/null 2>&1")) }.joined(separator: " "))
-        check(name, "sudo rule: nothing else of the helper, and no shell", expected: "no no no",
-              observed: ["\(CopyManager.screenHelper) autologin off", "\(CopyManager.screenHelper)", "/bin/sh"].map { answered(ssh.run("sudo -n -l \($0) >/dev/null 2>&1")) }.joined(separator: " "))
         check(name, "native desktop: console session after automatic login", expected: CopyManager.login, observed: console(remote))
         check(name, "native desktop: the session is not locked", expected: "unlocked",
               observed: remote("ioreg -n Root -d1 -a | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw -o - - 2>/dev/null | grep -qx true && echo locked || echo unlocked"))
@@ -286,6 +293,8 @@ public final class Verifier {
         check(name, "after restart: same host key", expected: started.hostKey, observed: again.hostKey)
         check(name, "after restart: same platform UUID", expected: hardware.uuid, observed: platform(remote2).uuid)
         check(name, "after restart: same serial number", expected: hardware.serial, observed: platform(remote2).serial)
+        check(name, "after restart: administrator: still in the admin group, and sudo with the copy's password runs as root", expected: "yes 0",
+              observed: "\(remote2(Verifier.inAdminGroup)) \(remote2(Verifier.sudoWithCredential))")
         check(name, "after restart: same instance", expected: instance, observed: remote2("sed -n 's/^instance_id=//p' /var/db/utm-base/instance"))
         check(name, "after restart: the marker is still on its disk", expected: file, observed: remote2("cat ~/\(marker)"))
         if screenSharing {

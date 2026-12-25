@@ -392,7 +392,7 @@ public final class CopyManager {
 
     /// Stops a copy and says how. UTM's stop request reaches macOS as a press of the power button, which an
     /// unattended guest ignores or answers with a confirmation window. So the copy is shut down over SSH if its
-    /// account may do that (a standard account, as every copy has, may not), then asked, then forced after its disks
+    /// account may do that without a password (a copy's account may not), then asked, then forced after its disks
     /// are flushed.
     @discardableResult
     public func stop(_ name: String) throws -> StopOutcome {

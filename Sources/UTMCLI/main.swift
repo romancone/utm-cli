@@ -30,11 +30,11 @@ utm-cli: a local macOS base for stock UTM on Apple Silicon, its copies and their
       --repository <folder>  the utm-cli checkout with the guest assets (default: found from this executable)
 
   utm-cli copy create <base.utm> <name> [--key <key.pub>] [--skip-base-check]
-                                          a standard account on a native desktop; run again to finish an
+                                          its owner is an administrator of the guest, on a native desktop; run again to finish an
                                           interrupted creation
   utm-cli copy start <name> [--show]
   utm-cli copy ssh <name> [command...]
-  utm-cli copy credential <name>          the copy's own password, for its console or Screen Sharing
+  utm-cli copy credential <name>          the copy's own password, for its console, Screen Sharing, sudo and System Settings
   utm-cli copy screen <name> [--off]      switch Screen Sharing on in the copy over SSH and open it through an SSH
                                           forward; --off closes the forward and switches it off again
   utm-cli copy stop <name>
