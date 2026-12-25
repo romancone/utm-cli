@@ -23,6 +23,11 @@ public struct CopyRecord: Codable, Equatable {
     public var tunnel: Tunnel?
     public var seedDrive: String? = nil    // identifier of the first-boot seed drive: the only drive drop-seed detaches
     public var suppliedKey: String? = nil  // the public key file given at creation; nil when the copy made its own key
+    public var guest: GuestKind? = nil     // nil in a record written before Ubuntu instances existed: a macOS copy
+    public var sshPort: Int? = nil         // an Ubuntu instance's SSH port on the Mac's loopback address
+    public var plan: LaunchPlan? = nil     // what the instance was created from; its settings may change later
+    public var firstBoot: String? = nil    // when the guest was seen to have finished its first boot as this instance
+    public var applied: String? = nil      // digest of the application files and environment last handed to the guest
 }
 
 /// What Screen Sharing in a copy is, as the guest's helper reported it, and what became of the forward.
@@ -58,6 +63,37 @@ public struct ScreenSharingStatus: Equatable {
 
 public extension CopyRecord {
     var identity: HardwareIdentity { HardwareIdentity(uuid: id, mac: mac, machineIdentifier: machineIdentifier) }
+    var kind: GuestKind { guest ?? .macos }
+    /// The record's identity as a binding. The Apple machine identifier itself is in it only until the machine is registered.
+    var binding: IdentityBinding {
+        IdentityBinding(name: name, guest: kind, instanceID: instanceID, hardware: identity, machineIdentifier: plannedMachineIdentifier, seedDrive: seedDrive ?? "", sshPort: sshPort)
+    }
+}
+
+/// What starting an instance came to.
+public struct StartResult: Equatable, Codable {
+    public let address: String          // where SSH answers: the guest's address, or the Mac's loopback address
+    public let port: Int
+    public let seconds: Int             // from the request to an accepted key
+    public let hostKey: String
+    public let alreadyRunning: Bool     // the instance was running; nothing was started
+    public let firstBoot: Bool          // this start was the one that set the instance up
+    public let application: String?     // what was done about the selected application, or nil for a bare guest
+}
+
+/// One instance as it is, read at the moment of asking: the record's side and the adapter's side, and whether
+/// they agree. Reading it changes nothing.
+public struct Observation: Equatable, Codable {
+    public let name: String
+    public let id: String
+    public let guest: GuestKind
+    public let recorded: String             // creating, ready
+    public let power: String                // the adapter's status, or "absent" when it lists no such machine
+    public let identity: String             // matches, differs: <what>, unreadable: <why>, absent
+    public let base: String
+    public let application: String?
+    public let address: String?
+    public let sshPort: Int?
 }
 
 public enum StopOutcome: Equatable {
@@ -74,6 +110,8 @@ public enum StopOutcome: Equatable {
         }
     }
     public var wasForced: Bool { if case .forced = self { return true }; return false }
+    /// Whether the guest itself shut down, as opposed to having its power cut.
+    public var graceful: Bool { !wasForced }
 }
 
 /// The one owner of working copies: their names, state folders, machines in UTM and forwarding processes.
@@ -81,12 +119,21 @@ public enum StopOutcome: Equatable {
 public final class CopyManager {
     public static let login = BaseBuilder.login
     let runner: CommandRunner
-    let vm: VMController
+    let vm: VMAdapter
     let data: DataRoot
+    let registry: IdentityRegistry
     public var log: (String) -> Void = { _ in }
     public var sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// Called once an instance that this call started answers on SSH. The core shows nothing itself; a front end
+    /// with windows may tidy them here.
+    public var afterStart: (String) -> Void = { _ in }
 
-    public init(runner: CommandRunner, vm: VMController, data: DataRoot) { self.runner = runner; self.vm = vm; self.data = data }
+    /// The adapter runs the machines, the data root holds the instances' state and the registry their
+    /// identities. All three are the caller's; without a registry the identities are kept in the data root.
+    public init(runner: CommandRunner, vm: VMAdapter, data: DataRoot, registry: IdentityRegistry? = nil) {
+        self.runner = runner; self.vm = vm; self.data = data
+        self.registry = registry ?? FileIdentityRegistry(directory: data.instances.appendingPathComponent(".identities"))
+    }
 
     public func directory(_ name: String) -> URL { data.instances.appendingPathComponent(name) }
     func recordFile(_ name: String) -> URL { directory(name).appendingPathComponent("copy.json") }
@@ -140,9 +187,21 @@ public final class CopyManager {
             return r
         }
     }
+    /// Every other instance's identity: what the registry keeps, and the record of any instance the registry
+    /// does not know (one made before identities were kept there).
+    func others(except name: String) throws -> [IdentityBinding] {
+        var out = try registry.bindings().filter { $0.name != name }
+        let known = Set(out.map(\.name))
+        for r in try records(except: name) where !known.contains(r.name) { out.append(r.binding) }
+        return out
+    }
     public func ssh(_ r: CopyRecord) throws -> GuestSSH {
-        guard let address = r.address else { throw UTMError("\(r.name) has not been started yet") }
-        return GuestSSH(user: CopyManager.login, host: address, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
+        if r.kind == .ubuntu {
+            guard let port = r.sshPort else { throw UTMError(.missingData, "the record of \(r.name) names no SSH port") }
+            return GuestSSH(user: r.kind.login, host: "127.0.0.1", port: port, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
+        }
+        guard let address = r.address else { throw UTMError(.state, "\(r.name) has not been started yet") }
+        return GuestSSH(user: r.kind.login, host: address, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
     }
 
     // MARK: Create
@@ -150,6 +209,8 @@ public final class CopyManager {
     public struct CreateOptions {
         public var publicKey: URL?
         public var skipBaseCheck = false
+        /// A finished instance of the same name and the same inputs is an error, not the answer to a retry.
+        public var existingIsError = false
         public init() {}
     }
     /// Thrown by `checkpoint` to stand for a creation that stops where it is: a killed process, a crash, a power
@@ -158,21 +219,37 @@ public final class CopyManager {
     /// Called between the steps of a creation. Tests interrupt a creation here.
     var checkpoint: (String) throws -> Void = { _ in }
 
-    /// A writable clone of a sealed base, registered in UTM with its own identifier, hardware address, Apple
-    /// machine identifier, SSH key and first-boot seed. The base is only read.
-    ///
-    /// The name is reserved and the copy's whole identity is recorded before anything is cloned. A creation that
-    /// fails removes what it made. A creation that is interrupted leaves its record; the same call again finishes
-    /// it with the recorded identity, the same key and the same seed, and adopts the machine if UTM already holds
-    /// it. It never makes a second machine or a second identity for the same record.
+    /// A macOS copy of a sealed base with the base's own resources and no application: the plan is made here.
     @discardableResult
     public func create(base: URL, name: String, options: CreateOptions = CreateOptions()) throws -> CopyRecord {
-        guard Names.valid(name) else { throw UTMError("use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
+        guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
         let base = base.standardizedFileURL
-        let manifest = try BaseManifest.load(forBundle: base)
-        guard Files.exists(base.appendingPathComponent("config.plist")) else { throw UTMError("not a UTM bundle: \(base.path)") }
+        _ = try BaseManifest.load(forBundle: base)
+        guard Files.exists(base.appendingPathComponent("config.plist")) else { throw UTMError(.missingData, "not a UTM bundle: \(base.path)") }
+        let config = try BundleConfig(bundle: base)
+        guard config.backend == "Apple" else { throw UTMError(.incompatible, "\(base.lastPathComponent) is not a macOS base") }
+        let verified = try ArtifactVerifier(runner: runner).verifyLocal(bundle: base, deep: false)
+        var o = options; o.existingIsError = true
+        return try create(plan: try Planner.plan(name: name, base: verified, baseResources: Resources(cpuCores: config.cpuCores, memoryMiB: config.memoryMiB)), base: verified, options: o)
+    }
+
+    /// A writable clone of a verified base, registered with the adapter with its own identity, resources, SSH
+    /// key and first-boot image. The base is only read.
+    ///
+    /// The name is reserved and the instance's whole identity is kept before anything is cloned. A creation that
+    /// fails removes what it made. A creation that is interrupted leaves its record; the same call again finishes
+    /// it with the kept identity, the same key and the same first-boot image, and adopts the machine if the
+    /// adapter already holds it. The same call for a finished instance changes nothing and returns it. Other
+    /// inputs under the same name are refused. It never makes a second machine or a second identity for a name.
+    @discardableResult
+    public func create(plan: LaunchPlan, base verified: VerifiedBase, options: CreateOptions = CreateOptions()) throws -> CopyRecord {
+        let name = plan.name, guest = plan.guest
+        guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
+        guard verified.guest == guest, verified.pin == plan.base, verified.treeSHA256 == plan.baseTreeSHA256 else { throw UTMError(.conflictingInputs, "the plan of \(name) was made for another base than \(verified.bundle)") }
+        let base = verified.bundleURL.standardizedFileURL
+        guard Files.exists(base.appendingPathComponent("config.plist")) else { throw UTMError(.missingData, "not a UTM bundle: \(base.path)") }
         let baseConfig = try BundleConfig(bundle: base)
-        guard baseConfig.backend == "Apple" else { throw UTMError("\(base.lastPathComponent) is not a macOS base") }
+        guard baseConfig.backend == guest.bundleBackend else { throw UTMError(.incompatible, "\(base.lastPathComponent) is not a \(guest.rawValue) base") }
         let baseIdentity = try HardwareIdentity(config: baseConfig)
 
         try Files.makeDirectory(data.instances)
@@ -182,50 +259,60 @@ public final class CopyManager {
         let lock = try lockName(name)
         defer { unlockName(lock) }
         // The name is reserved by creating its folder, which only one caller can do. A folder that is there
-        // already is another copy, unless its record says its creation was never finished.
+        // already is another instance, unless its record says its creation was never finished.
         var reservedNow = mkdir(folder.path, 0o700) == 0
         if !reservedNow {
             guard errno == EEXIST else { throw UTMError("cannot create \(folder.path): \(String(cString: strerror(errno)))") }
             // An empty folder is a reservation that ended before its record was written: nothing was planned yet.
             if Files.isDirectory(folder), (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.isEmpty == true { reservedNow = true }
             else {
-                guard let earlier = try? load(name), earlier.state == .creating else { throw UTMError("a copy named \(name) exists already: \(folder.path)") }
+                guard let earlier = try? load(name) else { throw UTMError(.state, "a copy named \(name) exists already: \(folder.path)") }
+                if earlier.state == .ready {
+                    // A retry of a call that finished: the same inputs find the instance they made.
+                    guard !options.existingIsError else { throw UTMError(.state, "a copy named \(name) exists already: \(folder.path)") }
+                    try sameInputs(earlier, plan: plan, base: base, baseIdentity: baseIdentity, key: options.publicKey)
+                    return earlier
+                }
             }
         }
 
         var record: CopyRecord
         if reservedNow {
-            // The plan: everything that makes this copy a Mac of its own, decided once and written down first.
-            let identifier = BundleConfig.newMachineIdentifier()
-            record = CopyRecord(state: .creating, name: name, id: UUID().uuidString, screenSharing: false, base: base.path,
-                                baseDigest: manifest.bundle.tree_sha256, mac: (0..<baseConfig.adapterCount).map { _ in BundleConfig.randomMAC() },
-                                machineIdentifier: Digest.sha256(identifier), plannedMachineIdentifier: identifier, instanceID: UUID().uuidString.lowercased(),
+            // The plan: everything that makes this instance a machine of its own, decided once and kept first.
+            // The registry answers with the identity of an earlier attempt at this name, if it holds one.
+            let binding: IdentityBinding
+            do {
+                let taken = Set(try others(except: name).compactMap(\.sshPort))
+                binding = try registry.reserveOrLoad(name, candidate: try Identities.generate(name: name, guest: guest, adapters: baseConfig.adapterCount, takenPorts: taken))
+                guard binding.name == name, binding.guest == guest, binding.hardware.mac.count == baseConfig.adapterCount else {
+                    throw UTMError(.identityConflict, "the identity kept for \(name) is of another kind of instance; release it or choose another name")
+                }
+            } catch { OwnedDirectory(url: folder).remove(); throw error }
+            record = CopyRecord(state: .creating, name: name, id: binding.hardware.uuid, screenSharing: false, base: base.path,
+                                baseDigest: plan.baseTreeSHA256, mac: binding.hardware.mac,
+                                machineIdentifier: binding.hardware.machineIdentifier, plannedMachineIdentifier: binding.machineIdentifier, instanceID: binding.instanceID,
                                 baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil,
-                                seedDrive: UUID().uuidString, suppliedKey: options.publicKey?.standardizedFileURL.path)
-            do { try save(record) } catch { OwnedDirectory(url: folder).remove(); throw error }
+                                seedDrive: binding.seedDrive, suppliedKey: options.publicKey?.standardizedFileURL.path,
+                                guest: guest, sshPort: binding.sshPort, plan: plan)
+            do { try save(record) } catch { OwnedDirectory(url: folder).remove(); try? registry.release(name); throw error }
         } else {
             record = try load(name)
-            guard record.base == base.path, record.baseDigest == manifest.bundle.tree_sha256, record.baseIdentity == baseIdentity else {
-                throw UTMError("the creation of \(name) was interrupted and was for another base (\(record.base)). Run it again with that one, or remove it with: utm-cli copy remove \(name)")
-            }
-            if let given = options.publicKey?.standardizedFileURL.path, given != record.suppliedKey {
-                throw UTMError("the creation of \(name) was started with \(record.suppliedKey.map { "the key \($0)" } ?? "a key of its own"); it is finished with that one")
-            }
+            try sameInputs(record, plan: plan, base: base, baseIdentity: baseIdentity, key: options.publicKey)
             log("finishing the interrupted creation of \(name) with its recorded identity")
         }
-        let identity = record.identity
+        let binding = record.binding
 
-        // A failure of a creation this call started removes what it made: its machine, if UTM holds it under this
-        // copy's identifier and name, and then its folder. A failure while an earlier creation is being finished
-        // removes nothing, and neither does an interruption: the record and whatever UTM holds stay as they are,
-        // to be finished by the same command or removed with copy remove.
+        // A failure of a creation this call started removes what it made: its machine, if the adapter holds it
+        // under this instance's identifier and name, and then its folder and its kept identity. A failure while
+        // an earlier creation is being finished removes nothing, and neither does an interruption: the record
+        // and whatever the adapter holds stay as they are, to be finished by the same call or removed.
         do {
             try checkpoint("planned")
             let key = keyFile(name), publicKey = key.appendingPathExtension("pub")
             if let given = record.suppliedKey.map({ URL(fileURLWithPath: $0) }) {
                 // Two steps, each done only if it is missing, so a creation interrupted between them is completed.
                 if !Files.exists(publicKey) {
-                    guard let text = try? Data(contentsOf: given) else { throw UTMError("cannot read the key \(given.path)") }
+                    guard let text = try? Data(contentsOf: given) else { throw UTMError(.missingData, "cannot read the key \(given.path)") }
                     try Files.write(text, to: publicKey, mode: 0o644)
                 }
                 try checkpoint("key copied")
@@ -239,26 +326,31 @@ public final class CopyManager {
                 try? FileManager.default.removeItem(at: key)
                 try runner.require("making the copy's SSH key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key.path])
             }
-            let seed = try Seed(hostname: name, publicKey: Files.text(publicKey) ?? "", instanceID: record.instanceID)
-            // The gate, before UTM sees the copy and so before any boot: nothing inherited from the base, nothing
-            // shared with another copy, and no other copy whose identity is unknown.
-            if let why = identity.refusal(against: [baseIdentity] + (try records(except: name)).map(\.identity)) { throw UTMError("refused before first boot: \(why)") }
+            // The first-boot document is made, and so validated, before anything is cloned.
+            let keyText = Files.text(publicKey) ?? ""
+            let macSeed = guest == .macos ? try Seed(hostname: name, publicKey: keyText, instanceID: record.instanceID) : nil
+            let cloudSeed = guest == .ubuntu ? try NoCloudSeed(hostname: name, publicKey: keyText, instanceID: record.instanceID, options: plan.firstBoot) : nil
+            // The gate, before the adapter sees the instance and so before any boot: nothing missing, nothing
+            // inherited from the base, nothing shared with another instance, and no instance whose identity is unknown.
+            if let why = Identities.refusal(binding, base: baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "refused before first boot: \(why)") }
 
             if try ownedMachine(record) != nil {
-                // UTM registered the machine before the interruption. It is this copy's storage now: it is kept,
-                // not imported a second time.
+                // The adapter registered the machine before the interruption. It is this instance's storage now:
+                // it is kept, not imported a second time.
                 log("UTM already holds the machine of \(name); it is kept")
             } else {
-                guard let identifier = record.plannedMachineIdentifier, Digest.sha256(identifier) == record.machineIdentifier else {
-                    throw UTMError("the record of \(name) no longer holds its planned Apple machine identifier")
+                if guest == .macos {
+                    guard let identifier = record.plannedMachineIdentifier, Digest.sha256(identifier) == record.machineIdentifier else {
+                        throw UTMError(.identityConflict, "the record of \(name) no longer holds its planned Apple machine identifier")
+                    }
                 }
                 if !options.skipBaseCheck {
                     log("comparing the base with its manifest")
-                    guard try Digest.tree(base).digest == manifest.bundle.tree_sha256 else { throw UTMError("the base does not match its manifest: \(base.path)") }
+                    guard try Digest.tree(base).digest == plan.baseTreeSHA256 else { throw UTMError(.digestMismatch, "the base does not match its manifest: \(base.path)") }
                 }
-                // The clone is made writable before UTM sees it: UTM keeps the permissions of what it imports, and
-                // a read-only machine in UTM can be neither cloned nor removed. A clone left by an interrupted
-                // creation was never started, so it is made again from the base.
+                // The clone is made writable before the adapter sees it: UTM keeps the permissions of what it
+                // imports, and a read-only machine in UTM can be neither cloned nor removed. A clone left by an
+                // interrupted creation was never started, so it is made again from the base.
                 let staging = folder.appendingPathComponent("staging")
                 OwnedDirectory(url: staging).remove()
                 try Files.makeDirectory(staging)
@@ -267,37 +359,69 @@ public final class CopyManager {
                 Files.setWritable(stage, true)
                 guard try CopyManager.readOnlyEntries(stage).isEmpty else { throw UTMError("the clone still has read-only files; it is not imported") }
                 var config = try BundleConfig(bundle: stage)
-                try config.apply(name: name, uuid: record.id, mac: record.mac, machineIdentifier: identifier)
-                guard let seedDrive = record.seedDrive else { throw UTMError("the record of \(name) names no seed drive") }
-                let seedFile = config.attachSeed(identifier: seedDrive)
-                try seed.writeImage(to: stage.appendingPathComponent("Data").appendingPathComponent(seedFile), scratch: staging, runner: runner)
+                try config.apply(name: name, uuid: record.id, mac: record.mac, machineIdentifier: record.plannedMachineIdentifier)
+                config.setResources(cpuCores: plan.resources.cpuCores, memoryMiB: plan.resources.memoryMiB)
+                if guest == .ubuntu {
+                    guard let port = record.sshPort else { throw UTMError(.identityConflict, "the record of \(name) names no SSH port") }
+                    try config.setLoopbackSSHForward(hostPort: port)
+                }
+                guard let seedDrive = record.seedDrive else { throw UTMError(.identityConflict, "the record of \(name) names no seed drive") }
+                let seedFile = stage.appendingPathComponent("Data").appendingPathComponent(config.attachSeed(identifier: seedDrive))
+                try macSeed?.writeImage(to: seedFile, scratch: staging, runner: runner)
+                try cloudSeed?.writeImage(to: seedFile, scratch: staging, runner: runner)
                 try config.write(to: stage)
                 // What is written to the bundle is read back and compared, not assumed.
-                guard try HardwareIdentity(config: try BundleConfig(bundle: stage)).same(as: identity) else { throw UTMError("the copy's configuration does not hold the identity it was given") }
+                let written = try BundleConfig(bundle: stage)
+                guard try HardwareIdentity(config: written).same(as: record.identity) else { throw UTMError(.identityConflict, "the copy's configuration does not hold the identity it was given") }
+                guard written.cpuCores == plan.resources.cpuCores, written.memoryMiB == plan.resources.memoryMiB else { throw UTMError("the copy's configuration does not hold the resources it was given") }
                 try checkpoint("staged")
                 let got = try vm.importBundle(stage)
                 guard got == record.id else {
                     // What was imported a moment ago is this call's to remove; if that fails, the machine is named.
-                    do { try vm.delete(got) } catch { throw UTMError("UTM registered the copy under an unexpected identifier, \(got), and that machine could not be removed (\(error)); remove it in UTM") }
-                    throw UTMError("UTM registered the copy under an unexpected identifier: \(got)")
+                    do { try vm.delete(got) } catch { throw UTMError(.adapter, "UTM registered the copy under an unexpected identifier, \(got), and that machine could not be removed (\(error)); remove it in UTM") }
+                    throw UTMError(.adapter, "UTM registered the copy under an unexpected identifier: \(got)")
                 }
                 try checkpoint("imported")
             }
-            // What UTM holds is what was planned, before the copy is called ready and so before it can be started.
+            // What the adapter holds is what was planned, before the instance is called ready and so before it can be started.
             try verifyRegistered(record)
             OwnedDirectory(url: folder.appendingPathComponent("staging")).remove()
             record.state = .ready; record.plannedMachineIdentifier = nil
             try save(record)
             return record
         } catch is Interruption { throw Interruption() } catch {
-            let code = (error as? UTMError)?.code ?? 1
+            let code = (error as? UTMError)?.code ?? 1, kind = (error as? UTMError)?.kind ?? .other
             guard reservedNow else {
-                throw UTMError("\(error). The creation of \(name) is not finished; its record and what UTM holds for it are kept. Run the same command again, or remove it with: utm-cli copy remove \(name)", code: code)
+                throw UTMError("\(error). The creation of \(name) is not finished; its record and what UTM holds for it are kept. Run the same command again, or remove it with: utm-cli copy remove \(name)", code: code, kind: kind)
             }
             do { try discard(record) } catch let cleanup {
-                throw UTMError("\(error). What the creation made could not be removed (\(cleanup)); the record of \(name) is kept in \(folder.path), so it can be removed with: utm-cli copy remove \(name)", code: code)
+                throw UTMError("\(error). What the creation made could not be removed (\(cleanup)); the record of \(name) is kept in \(folder.path), so it can be removed with: utm-cli copy remove \(name)", code: code, kind: kind)
             }
             throw error
+        }
+    }
+
+    /// A name stands for the inputs it was created with: the same base, the same plan apart from the
+    /// application's settings, the same key. Anything else under the name is refused.
+    func sameInputs(_ record: CopyRecord, plan: LaunchPlan, base: URL, baseIdentity: HardwareIdentity, key: URL?) throws {
+        let unfinished = record.state == .creating
+        let what = unfinished ? "the creation of \(record.name) was interrupted and" : "\(record.name) exists and"
+        let hint = unfinished ? "Run it again with that one, or remove it with: utm-cli copy remove \(record.name)" : "Choose another name, or remove it first"
+        guard record.base == base.path, record.baseDigest == plan.baseTreeSHA256, record.baseIdentity == baseIdentity else {
+            throw UTMError(.conflictingInputs, "\(what) was for another base (\(record.base)). \(hint)")
+        }
+        if let earlier = record.plan, earlier.identityDigest != plan.identityDigest {
+            var differs: [String] = []
+            if earlier.resources != plan.resources { differs.append("resources") }
+            if earlier.application != plan.application { differs.append("application") }
+            if earlier.firstBoot != plan.firstBoot { differs.append("first-boot options") }
+            throw UTMError(.conflictingInputs, "\(what) was for other inputs (\(differs.isEmpty ? "plan" : differs.joined(separator: ", "))). \(hint)")
+        }
+        if let earlier = record.plan, record.state == .ready, earlier.settings != plan.settings {
+            throw UTMError(.conflictingInputs, "\(what) has other application settings; change them with: utm-cli configure \(record.name)")
+        }
+        if let given = key?.standardizedFileURL.path, given != record.suppliedKey {
+            throw UTMError(.conflictingInputs, "\(what) was started with \(record.suppliedKey.map { "the key \($0)" } ?? "a key of its own"); it is finished with that one")
         }
     }
 
@@ -307,11 +431,18 @@ public final class CopyManager {
     /// then still names the machine, so the removal can be tried again.
     func discard(_ r: CopyRecord) throws {
         if let info = try ownedMachine(r) {
-            guard info.status == "stopped" else { throw UTMError("stop \(r.name) first") }
+            guard info.status == "stopped" else { throw UTMError(.state, "stop \(r.name) first") }
+            // The machine under this identifier and name must still be the one this instance was given: a
+            // configuration that can be read and holds another identity is not this instance's to delete.
+            if let held = try? HardwareIdentity(config: try BundleConfig(bundle: try vm.registeredBundle(r.id))), !held.same(as: r.identity) {
+                throw UTMError(.identityConflict, "the machine UTM holds as \(r.name) no longer has the identity this copy was given; it is left alone")
+            }
             try vm.delete(r.id)
             guard try ownedMachine(r) == nil else { throw UTMError("UTM still lists the machine \(r.id) of \(r.name) after deleting it") }
         }
         try OwnedDirectory(url: directory(r.name)).removeOrThrow()
+        // The name is free again, and a replacement gets an identity of its own.
+        try registry.release(r.name)
     }
 
     /// The hardware identity of the machine as UTM holds it, read from the bundle UTM registered, must be the one
@@ -327,7 +458,13 @@ public final class CopyManager {
             if effective.uuid.lowercased() != r.id.lowercased() { changed.append("UTM identifier") }
             if effective.mac.map({ $0.lowercased() }) != r.mac.map({ $0.lowercased() }) { changed.append("hardware address") }
             if effective.machineIdentifier.lowercased() != r.machineIdentifier.lowercased() { changed.append("Apple machine identifier") }
-            throw UTMError("the machine UTM holds for \(r.name) does not have the identity the copy was given: \(changed.joined(separator: ", ")) differ")
+            throw UTMError(.identityConflict, "the machine UTM holds for \(r.name) does not have the identity the copy was given: \(changed.joined(separator: ", ")) differ")
+        }
+        if r.kind == .ubuntu {
+            // The one way in is the loopback forward of the recorded port; anything else would open the guest elsewhere.
+            guard let port = r.sshPort, config.forwards == [BundleConfig.Forward(hostAddress: "127.0.0.1", hostPort: port, guestPort: 22)] else {
+                throw UTMError(.identityConflict, "the machine UTM holds for \(r.name) does not forward exactly 127.0.0.1:\(r.sshPort ?? 0) to its SSH port")
+            }
         }
     }
 
@@ -362,57 +499,229 @@ public final class CopyManager {
 
     // MARK: Lifecycle
 
-    /// Starts a copy and waits for SSH with its key. The first start sets the copy up and restarts it once.
-    @discardableResult
-    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420) throws -> (address: String, seconds: Int, hostKey: String) {
-        var r = try ready(name)
-        guard let info = try ownedMachine(r) else { throw UTMError("UTM no longer lists \(name)") }
-        guard info.status == "stopped" else { throw UTMError("\(name) is not stopped (\(info.status))") }
-        // Before every boot: the identity this copy was given is still its own alone, no other copy's identity is
-        // unknown, and the machine UTM holds still has exactly that identity.
-        if let why = r.identity.refusal(against: [r.baseIdentity] + (try records(except: name)).map(\.identity)) { throw UTMError("\(name) is not started: \(why)") }
-        do { try verifyRegistered(r) } catch let e as UTMError { throw UTMError("\(name) is not started: \(e.message)") }
-        let began = Date()
-        try vm.start(r.id)
-        let end = began.addingTimeInterval(TimeInterval(waitSeconds))
-        var ready: (String, GuestSSH)?
-        while Date() < end {
-            // The address can change across the copy's own restart, so it is read again on every try.
-            if let ip = vm.ipv4(r.id), Network.portOpen(ip, 22, timeout: 2, runner: runner) {
-                let s = GuestSSH(user: CopyManager.login, host: ip, key: keyFile(name), knownHosts: knownHosts(name), runner: runner)
-                if s.reachable() { ready = (ip, s); break }
-            }
-            sleep(1)
-        }
-        guard let (ip, session) = ready else { throw UTMError("\(name) did not accept its key on SSH within \(waitSeconds) s; it is not ready") }
-        r.address = ip; try save(r)
-        if !show { for _ in 0..<6 { if (try? vm.minimizeWindow(named: name)) == true { break }; sleep(2) } }
-        return (ip, Int(Date().timeIntervalSince(began)), session.hostKeyFingerprint() ?? "")
+    /// Where SSH of an instance answers right now, if it does: an Ubuntu guest on its loopback port, a macOS
+    /// guest on the address the adapter reports, which can change across the guest's own restart.
+    func reachableSession(_ r: CopyRecord) -> (address: String, session: GuestSSH)? {
+        let host: String, port: Int
+        if r.kind == .ubuntu { guard let p = r.sshPort else { return nil }; host = "127.0.0.1"; port = p }
+        else { guard let ip = vm.ipv4(r.id) else { return nil }; host = ip; port = 22 }
+        guard Network.portOpen(host, port, timeout: 2, runner: runner) else { return nil }
+        let s = GuestSSH(user: r.kind.login, host: host, port: port, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
+        return s.reachable() ? (host, s) : nil
     }
 
-    /// Stops a copy and says how. UTM's stop request reaches macOS as a press of the power button, which an
-    /// unattended guest ignores or answers with a confirmation window. So the copy is shut down over SSH if its
-    /// account may do that without a password (a copy's account may not), then asked, then forced after its disks
-    /// are flushed.
+    /// Starts an instance and waits for SSH with its key. Starting one that runs already starts nothing and
+    /// succeeds once it answers. The first start sets the instance up; no later start does: the identity, the
+    /// disk and the first-boot image are the ones of its creation. An instance with an application has it handed
+    /// to the guest here, apart from the first boot.
     @discardableResult
-    public func stop(_ name: String) throws -> StopOutcome {
+    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420) throws -> StartResult {
+        var r = try ready(name)
+        guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
+        let alreadyRunning = info.status == "started"
+        guard alreadyRunning || info.status == "stopped" else { throw UTMError(.state, "\(name) is not stopped (\(info.status))") }
+        let began = Date()
+        if !alreadyRunning {
+            // Before every boot: the identity this instance was given is still its own alone, no other
+            // instance's identity is unknown, and the machine the adapter holds still has exactly that identity.
+            if let why = Identities.refusal(r.binding, base: r.baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "\(name) is not started: \(why)") }
+            do { try verifyRegistered(r) } catch let e as UTMError { throw UTMError("\(name) is not started: \(e.message)", code: e.code, kind: e.kind) }
+            try vm.start(r.id)
+        }
+        let end = began.addingTimeInterval(TimeInterval(waitSeconds))
+        var found: (address: String, session: GuestSSH)?
+        while Date() < end {
+            if let f = reachableSession(r) { found = f; break }
+            sleep(1)
+        }
+        guard let (address, session) = found else { throw UTMError(.guest, "\(name) did not accept its key on SSH within \(waitSeconds) s; it is not ready") }
+        r.address = address; try save(r)
+        let firstBoot = r.firstBoot == nil
+        if firstBoot { try confirmFirstBoot(&r, session: session) }
+        if !alreadyRunning && !show { afterStart(name) }
+        let application = try r.plan?.application == nil ? nil : applyApplication(&r, session: session)
+        return StartResult(address: address, port: session.port, seconds: Int(Date().timeIntervalSince(began)), hostKey: session.hostKeyFingerprint() ?? "",
+                           alreadyRunning: alreadyRunning, firstBoot: firstBoot, application: application)
+    }
+
+    /// The guest must have finished its first boot as this instance and no other: the instance identifier and
+    /// the host name it took from its first-boot image are the recorded ones. Recorded once; never repeated.
+    func confirmFirstBoot(_ r: inout CopyRecord, session: GuestSSH) throws {
+        let name = r.name
+        let seen: (id: String, host: String)
+        switch r.kind {
+        case .ubuntu:
+            // cloud-init reports when the first boot is over; its exit status also says whether it went well.
+            let status = session.run("cloud-init status --wait", timeout: 900)
+            guard status.stdout.contains("status: done") else { throw UTMError(.guest, "the first boot of \(name) did not finish: \(status.output)") }
+            let facts = try session.require("reading the first-boot result of \(name)", "cloud-init query instance-id; hostname; ls /var/lib/cloud/instances | wc -l").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard facts.count == 3 else { throw UTMError(.guest, "the first-boot result of \(name) is not understood: \(facts)") }
+            guard facts[2] == "1" else { throw UTMError(.identityConflict, "\(name) holds \(facts[2]) first-boot instances; its first boot ran more than once") }
+            seen = (facts[0], facts[1])
+        case .macos:
+            let text = try session.require("reading the first-boot result of \(name)", "cat /var/db/utm-base/instance")
+            func value(_ k: String) -> String { text.split(separator: "\n").first { $0.hasPrefix("\(k)=") }.map { String($0.dropFirst(k.count + 1)) } ?? "" }
+            seen = (value("instance_id"), value("hostname"))
+        }
+        guard seen.id == r.instanceID, seen.host == name else {
+            throw UTMError(.identityConflict, "\(name) booted as instance \(seen.id) named \(seen.host), not as \(r.instanceID) named \(name)")
+        }
+        r.firstBoot = Stamp.iso(); try save(r)
+    }
+
+    /// Whether the guest can be asked to shut itself down, and the command that does it. The owner is an
+    /// administrator: an Ubuntu owner's sudo asks for nothing, a macOS owner's sudo takes the copy's own password,
+    /// which the guest keeps for its owner.
+    func shutdownCommand(_ r: CopyRecord) -> String {
+        switch r.kind {
+        case .ubuntu: return "sudo -n systemctl poweroff"
+        case .macos: return "if sudo -n true 2>/dev/null; then sudo -n /sbin/shutdown -h now; else sudo -S -p '' /sbin/shutdown -h now < /var/db/utm-base/credential; fi"
+        }
+    }
+
+    /// Stops an instance and says how. The guest is asked to shut down, over SSH and then through the adapter,
+    /// and the stop counts only once the adapter reports the machine stopped. Its power is cut only with
+    /// `allowForce`: without that permission a guest that does not shut down is an error and keeps running.
+    /// Stopping a stopped instance succeeds.
+    @discardableResult
+    public func stop(_ name: String, allowForce: Bool = false, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
         try closeTunnel(&r); try save(r)
-        guard let info = try ownedMachine(r) else { throw UTMError("UTM no longer lists \(name)") }
+        guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         guard info.status != "stopped" else { return .alreadyStopped }
         let began = Date()
         func elapsed() -> Int { Int(Date().timeIntervalSince(began)) }
         if let session = try? ssh(r) {
-            if session.run("sudo -n true", timeout: 15).succeeded {
-                _ = session.run("sudo -n /sbin/shutdown -h now", timeout: 20)   // the guest may close the connection first
-                if vm.wait(r.id, status: "stopped", seconds: 60, sleep: sleep) { return .shutDownOverSSH(seconds: elapsed()) }
-            } else { _ = session.run("sync", timeout: 15) }
+            _ = session.run("sync", timeout: 15)
+            _ = session.run(shutdownCommand(r), timeout: 30)      // the guest may close the connection first
+            if vm.wait(r.id, status: "stopped", seconds: graceSeconds, sleep: sleep) { return .shutDownOverSSH(seconds: elapsed()) }
         }
         try? vm.stop(r.id, by: .request)
         if vm.wait(r.id, status: "stopped", seconds: 30, sleep: sleep) { return .stoppedOnRequest(seconds: elapsed()) }
+        guard allowForce else {
+            throw UTMError(.notPermitted, "\(name) did not shut down when asked and is still \((try? vm.status(r.id)) ?? "running"). Cutting its power needs explicit permission (--force)")
+        }
         try vm.stop(r.id, by: .force)
-        guard vm.wait(r.id, status: "stopped", seconds: 30, sleep: sleep) else { throw UTMError("\(name) did not stop") }
+        guard vm.wait(r.id, status: "stopped", seconds: 30, sleep: sleep) else { throw UTMError(.adapter, "\(name) did not stop") }
         return .forced(seconds: elapsed())
+    }
+
+    /// Stops an instance, waits until the adapter confirms it is stopped, and only then starts it again.
+    @discardableResult
+    public func restart(_ name: String, allowForce: Bool = false, show: Bool = false, waitSeconds: Int = 420) throws -> (stop: StopOutcome, start: StartResult) {
+        let how = try stop(name, allowForce: allowForce)
+        guard try vm.status(try ready(name).id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; it is not started again") }
+        return (how, try start(name, show: show, waitSeconds: waitSeconds))
+    }
+
+    /// Shuts an instance down, confirms it, and gives back what it held besides its storage: its forwards here
+    /// and whatever the adapter holds for it. The instance, its disk and its identity stay.
+    @discardableResult
+    public func shutdownAndRelease(_ name: String, allowForce: Bool = false) throws -> (stop: StopOutcome, observation: Observation) {
+        let how = try stop(name, allowForce: allowForce)
+        let r = try ready(name)
+        guard try vm.status(r.id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; nothing is released") }
+        do { try vm.release(r.id) } catch { throw UTMError(.adapter, "\(name) is stopped, but the adapter did not release its resources: \(error)") }
+        return (how, try observe(name))
+    }
+
+    // MARK: Observation
+
+    /// One instance as it is now. Nothing is changed and nothing is repaired.
+    public func observe(_ name: String) throws -> Observation {
+        let r = try load(name)
+        let listed = try vm.list().first { $0.id == r.id }
+        var identity = "absent"
+        if let listed {
+            if listed.name != r.name { identity = "differs: the machine is named \(listed.name)" }
+            else {
+                do { try verifyRegistered(r); identity = "matches" }
+                catch let e as UTMError { identity = e.kind == .identityConflict ? "differs: \(e.message)" : "unreadable: \(e.message)" }
+                catch { identity = "unreadable: \(error)" }
+            }
+        }
+        return Observation(name: r.name, id: r.id, guest: r.kind, recorded: r.state.rawValue, power: listed?.status ?? "absent", identity: identity,
+                           base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent,
+                           application: r.plan?.application?.id, address: r.address, sshPort: r.sshPort)
+    }
+    /// Every machine the adapter holds, with the instance that owns it where one does. A machine nobody here
+    /// made is listed and left alone: finding it says nothing about what it is.
+    public func discover() throws -> [(machine: VMInfo, instance: String?)] {
+        let owners = Dictionary(all().map { ($0.id.lowercased(), $0.name) }, uniquingKeysWith: { a, _ in a })
+        return try vm.list().map { ($0, owners[$0.id.lowercased()]) }
+    }
+    /// What became of the instances the caller expects, and which recorded ones it did not name. Nothing is
+    /// deleted, adopted or repaired: the caller decides.
+    public struct Reconciliation: Equatable {
+        public let observed: [Observation]      // expected and recorded
+        public let missing: [String]            // expected, but no record of that name
+        public let unexpected: [String]         // recorded, but not expected
+    }
+    public func reconcile(expected: [String]) throws -> Reconciliation {
+        let recorded = Set(try entries().filter { (try? load($0)) != nil })
+        return Reconciliation(observed: try expected.filter(recorded.contains).map(observe), missing: expected.filter { !recorded.contains($0) },
+                              unexpected: recorded.subtracting(expected).sorted())
+    }
+
+    // MARK: Application
+
+    /// Hands the instance's application to its guest: the recipe's files as they are and the environment file
+    /// made from its defaults and the instance's settings. What the files mean is the guest's business: Ubuntu
+    /// runs them with Docker Compose, macOS with mise through the base's own selector. Compose is brought up on
+    /// every start, apart from first boot; the macOS guest starts its selection itself at login.
+    @discardableResult
+    func applyApplication(_ r: inout CopyRecord, session: GuestSSH, force: Bool = false) throws -> String {
+        guard let plan = r.plan, let app = plan.application, let env = try plan.environment() else { return "none" }
+        let folder = directory(r.name).appendingPathComponent("application")
+        let digest = Digest.sha256(Data((app.files.map { "\($0.sha256)  \($0.name)\n" }.joined() + env.text).utf8))
+        let changed = force || r.applied != digest
+        let remote = ".local/share/utm-cli/application"
+        if changed {
+            for f in app.files {
+                guard Files.exists(folder.appendingPathComponent(f.name)), try Digest.sha256(folder.appendingPathComponent(f.name)) == f.sha256 else {
+                    throw UTMError(.digestMismatch, "the application file \(f.name) kept for \(r.name) is not the one its plan pins")
+                }
+            }
+            try Files.write(env.text, to: directory(r.name).appendingPathComponent("application.env"))
+            try session.require("making the application folder", "rm -rf \(remote) && mkdir -p \(remote) && chmod 700 \(remote)")
+            for f in app.files where f.name != ".env.example" { try session.copy(folder.appendingPathComponent(f.name), to: "\(remote)/\(f.name)") }
+            try session.copy(directory(r.name).appendingPathComponent("application.env"), to: "\(remote)/.env")
+        }
+        switch r.kind {
+        case .ubuntu:
+            try session.require("starting the application with Docker Compose", "cd \(remote) && docker compose up -d --quiet-pull --remove-orphans", timeout: 3600)
+        case .macos:
+            guard changed else { return "unchanged; the guest starts it at login" }
+            // The selector takes the folder without hidden files and the environment file apart from it.
+            try session.require("selecting the application with mise", "cp \(remote)/.env \(remote).env && rm \(remote)/.env && utm-app-select \(remote) --env-file \(remote).env", timeout: 3600)
+        }
+        r.applied = digest; try save(r)
+        return changed ? "applied" : "started again, unchanged"
+    }
+    /// Keeps the files of the plan's application with the instance, so later starts need no catalog.
+    public func keepApplication(_ name: String, from folder: URL) throws {
+        let r = try load(name)
+        guard let app = r.plan?.application else { return }
+        let kept = directory(name).appendingPathComponent("application")
+        try Files.makeDirectory(kept)
+        for f in app.files {
+            let source = folder.appendingPathComponent(f.name)
+            guard try Digest.sha256(source) == f.sha256 else { throw UTMError(.digestMismatch, "\(source.path) is not the file the plan of \(name) pins") }
+            try Files.write(try Data(contentsOf: source), to: kept.appendingPathComponent(f.name), mode: 0o644)
+        }
+    }
+    /// Changes settings of the instance's application: the named keys get the given values, a key given as nil
+    /// goes back to the recipe's default, and every other setting stays as it is. A running instance takes the
+    /// change at once; a stopped one at its next start.
+    @discardableResult
+    public func configure(_ name: String, set changes: [String: String?]) throws -> (settings: [String: String], applied: String) {
+        var r = try ready(name)
+        guard var plan = r.plan, let app = plan.application else { throw UTMError(.state, "\(name) has no application: there is nothing to configure") }
+        for (k, v) in changes { if let v { plan.settings[k] = v } else { plan.settings.removeValue(forKey: k) } }
+        _ = try app.environment(overrides: plan.settings)
+        r.plan = plan; try save(r)
+        guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { return (plan.settings, "kept for the next start") }
+        return (plan.settings, try applyApplication(&r, session: found.session))
     }
 
     /// Detaches the first-boot seed drive of a stopped copy, and only that drive: the one whose identifier the
@@ -422,8 +731,8 @@ public final class CopyManager {
     public func dropSeed(_ name: String) throws {
         var r = try ready(name)
         guard r.seedAttached else { throw UTMError("the seed disk of \(name) is detached already") }
-        guard r.address != nil else { throw UTMError("\(name) has not finished its first start, which needs the seed disk; start it once first") }
-        guard let info = try ownedMachine(r), info.status == "stopped" else { throw UTMError("stop \(name) first") }
+        guard r.address != nil, r.kind == .macos || r.firstBoot != nil else { throw UTMError(.state, "\(name) has not finished its first start, which needs the seed disk; start it once first") }
+        guard let info = try ownedMachine(r), info.status == "stopped" else { throw UTMError(.state, "stop \(name) first") }
         guard let seed = r.seedDrive else { throw UTMError("the record of \(name) does not name its seed disk, so it cannot be told from other drives; nothing is detached") }
         let drives = try BundleConfig(bundle: try vm.registeredBundle(r.id)).drives
         let matches = drives.indices.filter { drives[$0].identifier.caseInsensitiveCompare(seed) == .orderedSame }
@@ -453,7 +762,8 @@ public final class CopyManager {
     }
 
     public func credential(_ name: String) throws -> String {
-        try ssh(try ready(name)).require("reading the copy's password", "cat /var/db/utm-base/credential")
+        guard try ready(name).kind == .macos else { throw UTMError(.incompatible, "\(name) is an Ubuntu instance: it has a key and no password") }
+        return try ssh(try ready(name)).require("reading the copy's password", "cat /var/db/utm-base/credential")
     }
 
     // MARK: Screen Sharing through SSH
@@ -466,6 +776,7 @@ public final class CopyManager {
     @discardableResult
     public func setScreenSharing(_ name: String, on: Bool) throws -> ScreenSharingStatus {
         var r = try ready(name)
+        guard r.kind == .macos else { throw UTMError(.incompatible, "\(name) is an Ubuntu instance: it has no desktop to share") }
         let session = try ssh(r)
         let output = try session.require("switching Screen Sharing \(on ? "on" : "off") in \(name)", "sudo -n \(CopyManager.screenHelper) \(on ? "enable" : "disable")")
         var status = ScreenSharingStatus(line: output.split(separator: "\n").last.map(String.init) ?? output)

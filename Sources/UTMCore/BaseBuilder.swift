@@ -48,7 +48,7 @@ public final class BaseBuilder {
     static let stage = "/private/tmp/utm-build"
 
     let runner: CommandRunner
-    let vm: VMController
+    let vm: BuildAdapter
     let data: DataRoot
     let progress: StepLog
     /// Replaced in tests so that nothing waits in real time.
@@ -56,7 +56,7 @@ public final class BaseBuilder {
     public var consentWaitSeconds = 45 * 60
     public var installWaitSeconds = 30 * 60
 
-    public init(runner: CommandRunner, vm: VMController, data: DataRoot, progress: StepLog) {
+    public init(runner: CommandRunner, vm: BuildAdapter, data: DataRoot, progress: StepLog) {
         self.runner = runner; self.vm = vm; self.data = data; self.progress = progress
     }
 

@@ -10,14 +10,14 @@ public struct CheckResult: Equatable {
 /// restarted and removed, the last of them a replacement under a name used before. It stops and removes only the copies it created itself.
 public final class Verifier {
     let runner: CommandRunner
-    let vm: VMController
+    let vm: VMAdapter
     let copies: CopyManager
     let progress: StepLog
     public private(set) var results: [CheckResult] = []
     public var keepFailed = false
     public var sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
 
-    public init(runner: CommandRunner, vm: VMController, copies: CopyManager, progress: StepLog) {
+    public init(runner: CommandRunner, vm: VMAdapter, copies: CopyManager, progress: StepLog) {
         self.runner = runner; self.vm = vm; self.copies = copies; self.progress = progress
         copies.log = { [progress] in progress.note("       \($0)") }
     }
@@ -90,7 +90,7 @@ public final class Verifier {
                     guard owned else { return }
                     owned = false
                     if keepFailed && (error || failures != failuresBefore) { progress.note("left in UTM for inspection: \(name)"); retained.insert(name); return }
-                    if let how = try? copies.stop(name), how != .alreadyStopped { stops.append("\(name): \(how.description)") }
+                    if let how = try? copies.stop(name, allowForce: true), how != .alreadyStopped { stops.append("\(name): \(how.description)") }
                     try? copies.remove(name)
                 }
                 do {
@@ -282,7 +282,7 @@ public final class Verifier {
 
         // Restart: what the copy keeps, and how it stopped.
         progress.step("\(copy): restart")
-        let how = try copies.stop(copy)
+        let how = try copies.stop(copy, allowForce: true)
         stops.append("\(copy): \(how.description)")
         progress.note("       stop: \(how.description)")
         let again = try copies.start(copy)

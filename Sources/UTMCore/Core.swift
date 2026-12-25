@@ -1,10 +1,27 @@
 import Foundation
 
-/// An error with the message a person reads and the exit status of the command.
+/// What went wrong, for a caller that decides by kind and never reads the message.
+public enum FailureKind: String, Codable, Equatable, Sendable {
+    case invalidInput        // an argument, a name or a document that does not have the required form
+    case missingData         // a file, a manifest, a record or a pin that is not there
+    case digestMismatch      // bytes that are not the pinned ones
+    case incompatible        // guest, architecture, compute backend or application that do not go together
+    case identityConflict    // a missing, inherited or reused identity
+    case conflictingInputs   // the same name with other inputs than it was created with
+    case state               // the instance is not in the state the operation needs
+    case notPermitted        // an action that needs explicit permission, such as a forced shutdown
+    case adapter             // the execution adapter failed or refused
+    case guest               // the guest did not answer or answered with a failure
+    case other
+}
+
+/// An error with its kind, the message a person reads and the exit status of the command.
 public struct UTMError: Error, CustomStringConvertible, Equatable {
     public let message: String
     public let code: Int32
-    public init(_ message: String, code: Int32 = 1) { self.message = message; self.code = code }
+    public let kind: FailureKind
+    public init(_ message: String, code: Int32 = 1, kind: FailureKind = .other) { self.message = message; self.code = code; self.kind = kind }
+    public init(_ kind: FailureKind, _ message: String, code: Int32 = 1) { self.message = message; self.code = code; self.kind = kind }
     public var description: String { message }
 }
 
@@ -93,22 +110,25 @@ public struct SystemRunner: CommandRunner {
     }
 }
 
-/// Progress lines with the seconds since the start, on standard error and in a log file.
+/// Progress lines with the seconds since the start, in a log file and to whoever listens. The core prints
+/// nothing itself: the caller sets `emit` to show the lines.
 public final class StepLog {
     public let start = Date()
     public var logFile: URL?
     private var file: URL? { logFile }
     public var quiet = false
-    public init(file: URL? = nil) { self.logFile = file }
+    public var emit: (String) -> Void = { _ in }
+    public init(file: URL? = nil, emit: @escaping (String) -> Void = { _ in }) { self.logFile = file; self.emit = emit }
     public var seconds: Int { Int(Date().timeIntervalSince(start)) }
     public func step(_ text: String) {
-        let line = "[\(seconds)s] \(text)\n"
-        if !quiet { FileHandle.standardError.write(Data(line.utf8)) }
+        let line = "[\(seconds)s] \(text)"
+        if !quiet { emit(line) }
         guard let file else { return }
-        if let h = try? FileHandle(forWritingTo: file) { defer { try? h.close() }; _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)) }
-        else { try? Data(line.utf8).write(to: file) }
+        let data = Data((line + "\n").utf8)
+        if let h = try? FileHandle(forWritingTo: file) { defer { try? h.close() }; _ = try? h.seekToEnd(); try? h.write(contentsOf: data) }
+        else { try? data.write(to: file) }
     }
-    public func note(_ text: String) { if !quiet { FileHandle.standardError.write(Data((text + "\n").utf8)) } }
+    public func note(_ text: String) { if !quiet { emit(text) } }
 }
 
 public enum Files {
@@ -160,34 +180,5 @@ public enum Stamp {
     public static func compact(_ d: Date = Date()) -> String {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
         return f.string(from: d)
-    }
-}
-
-/// Command-line arguments: positionals, `--flag` and `--key value`. Unknown options are errors.
-public struct Arguments {
-    public private(set) var positional: [String] = []
-    private var values: [String: String] = [:]
-    private var present: Set<String> = []
-    public init(_ argv: [String], options: Set<String>, flags: Set<String>) throws {
-        var i = 0
-        while i < argv.count {
-            let a = argv[i]
-            if a == "--" { positional += argv[(i + 1)...]; break }
-            if a.hasPrefix("--") {
-                let k = String(a.dropFirst(2))
-                if flags.contains(k) { present.insert(k) }
-                else if options.contains(k) {
-                    guard i + 1 < argv.count else { throw UTMError("option \(a) needs a value", code: 2) }
-                    values[k] = argv[i + 1]; i += 1
-                } else { throw UTMError("unknown option: \(a)", code: 2) }
-            } else { positional.append(a) }
-            i += 1
-        }
-    }
-    public func value(_ k: String) -> String? { values[k] }
-    public func flag(_ k: String) -> Bool { present.contains(k) }
-    public func required(_ k: String) throws -> String {
-        guard let v = values[k], !v.isEmpty else { throw UTMError("--\(k) is required", code: 2) }
-        return v
     }
 }

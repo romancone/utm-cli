@@ -15,7 +15,7 @@ final class ScriptedRunner: CommandRunner {
 }
 
 /// UTM, as far as the host logic can tell: a list of machines, with the failures a test asks for.
-final class FakeUTM: VMController {
+final class FakeUTM: BuildAdapter {
     struct Machine { var name: String; var status: String; var readOnlyEntries: Int; var machineIdentifier: String; var bundle: URL? = nil }
     var machines: [String: Machine] = [:]
     var importError: UTMError?
@@ -137,7 +137,7 @@ enum Fixture {
                                     "Information": ["Name": name, "UUID": "00000000-0000-4000-8000-000000000000"],
                                     "Network": [["MacAddress": "5e:1b:20:b4:7c:95", "Mode": "Shared"]],
                                     "Drive": [["Identifier": "D", "ImageName": "D.img", "ReadOnly": false, "Nvme": false]],
-                                    "System": ["MacPlatform": ["MachineIdentifier": Data([1, 2, 3])], "MemorySize": 6144]]
+                                    "System": ["Architecture": "aarch64", "CPUCount": 4, "MacPlatform": ["MachineIdentifier": Data([1, 2, 3])], "MemorySize": 6144]]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: bundle.appendingPathComponent("config.plist"))
         try Data((0..<4096).map { _ in UInt8.random(in: 0...255) }).write(to: bundle.appendingPathComponent("Data/D.img"))
         Files.setWritable(bundle, false)
