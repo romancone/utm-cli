@@ -93,6 +93,15 @@ extension CopyManager {
         return c.port ?? (scheme == "https" ? 443 : 80)
     }
 
+    /// The part of a macOS guest's application log that the current start wrote. The log is one file across
+    /// every start, and the base starts an application with `mise run start`, which announces each run with a
+    /// line "[start] $ …": what follows the last such line is the current start. A log without that line does
+    /// not show where the current start begins, so nothing of it is used.
+    static func currentStart(_ log: [String]) -> [String]? {
+        guard let at = log.lastIndex(where: { $0.hasPrefix("[start] $ ") }) else { return nil }
+        return Array(log[(at + 1)...])
+    }
+
     /// Asks the guest which process serves a port, whether that is the instance's application, and for what that
     /// one process wrote since it started; in macOS also whether it was started with the capability shim.
     /// Nothing is started or changed.
@@ -120,7 +129,7 @@ extension CopyManager {
             if fields.contains("application=yes") {
                 let log = session.run("cat Library/Logs/utm-base-app.log", timeout: 120)
                 var lines: [String]?
-                if case .exited(0, let text, _) = log { lines = text.split(separator: "\n").map(String.init) }
+                if case .exited(0, let text, _) = log { lines = CopyManager.currentStart(text.split(separator: "\n").map(String.init)) }
                 return ServingProcess(application: true, shim: fields.contains("shim=yes"), log: lines)
             }
             return fields.contains("application=no") || fields.contains("application=none") ? ServingProcess(application: false) : ServingProcess()

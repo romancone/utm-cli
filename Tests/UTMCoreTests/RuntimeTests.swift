@@ -498,7 +498,7 @@ enum Shared {
         _ = try s.create("demo")
         _ = try s.m.start("demo", waitSeconds: 5)
         var serving = "application=yes shim=yes"
-        let shimLog = try Self.log("macos-shim").joined(separator: "\n") + "\n"
+        let shimLog = "[start] $ exec utm-metal-shim run llama-server\n" + (try Self.log("macos-shim").joined(separator: "\n")) + "\n"
         let original = s.guest.runner.handler
         s.guest.runner.handler = { exe, args in
             if exe == "/usr/sbin/ioreg" { return ProcessResult(status: 0, stdout: "\"Device Utilization %\"=93") }
@@ -550,6 +550,18 @@ enum Shared {
         #expect(m.servingProcess(record, session: session, port: 8080).application == false)
         guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 255, stderr: "Connection closed"))]
         #expect(m.servingProcess(record, session: session, port: 8080).application == nil)
+    }
+    @Test func onlyTheCurrentStartOfAMacOSLogCounts() throws {
+        let shim = try Self.log("macos-shim")
+        // Two starts: the earlier one placed its layers on the GPU, the current one has not said anything yet.
+        let quiet = ["[start] $ run", "server is starting"]
+        let log = ["[start] $ run"] + shim + quiet
+        #expect(CopyManager.currentStart(log) == ["server is starting"])
+        let current = BackendEvidence(guest: .macos, servedByApplication: true, shimLoaded: true, log: CopyManager.currentStart(log) ?? [], gpuMean: 94)
+        #expect(ObservedBackend.classify(current).observed == "unverified")
+        // The current start's own statement is what counts, and a log with no start line shows no current start.
+        #expect(CopyManager.currentStart(["[start] $ run"] + (try Self.log("macos-cpu")) + ["[start] $ run"] + shim)?.contains { $0.contains("offloaded 25/25") } == true)
+        #expect(CopyManager.currentStart(shim) == nil && CopyManager.currentStart([]) == nil)
     }
     @Test func onlyAnAddressInsideTheGuestIsTiedToAProcess() {
         #expect(CopyManager.guestLocal("http://127.0.0.1:8080/completion") == 8080 && CopyManager.guestLocal("http://localhost/health") == 80)
