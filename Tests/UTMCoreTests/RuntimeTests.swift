@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import UTMCore
 
-// Offline tests of what Task 017 added to the core: environment files, the catalog, archive rules, local macOS
+// Offline tests of the runtime side of the core: environment files, the catalog, archive rules, local macOS
 // bases, instances with an application, settings, the benchmark and the written contracts.
 
 enum Shared {
@@ -204,7 +204,7 @@ enum Shared {
                                         resources: Resources(cpuCores: cores, memoryMiB: 8192), hostCores: 8, hostMemoryMiB: 16384)
             let r = try m.create(plan: plan, base: base)
             try m.keepApplication(name, from: folder)
-            vm.addressesByID[r.id] = ["192.168.64.9"]
+            vm.addressesByID[r.id] = ["192.0.2.9"]
             guest.instance = (r.instanceID, name)
             guest.onShutdown = { [vm] in vm.machines[r.id]?.status = "stopped" }
             return r
@@ -221,9 +221,9 @@ enum Shared {
         let s = try Setup()
         _ = try s.create("demo", settings: ["ECHO_PORT": "9000"])
         let started = try s.m.start("demo", waitSeconds: 5)
-        #expect(started.firstBoot && started.application == "applied" && started.address == "192.168.64.9" && started.port == 22)
+        #expect(started.firstBoot && started.application == "applied" && started.address == "192.0.2.9" && started.port == 22)
         // The declaration and the environment file travel; the example file stays on the Mac.
-        #expect(s.guest.copied == ["mise.toml -> vmuser@192.168.64.9:.local/share/utm-cli/application/mise.toml", "application.env -> vmuser@192.168.64.9:.local/share/utm-cli/application/.env"])
+        #expect(s.guest.copied == ["mise.toml -> vmuser@192.0.2.9:.local/share/utm-cli/application/mise.toml", "application.env -> vmuser@192.0.2.9:.local/share/utm-cli/application/.env"])
         #expect(s.guest.commands.contains { $0.contains("utm-app-select .local/share/utm-cli/application --env-file .local/share/utm-cli/application.env") })
         let env = try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8)
         #expect(env.contains("ECHO_PORT=9000") && env.contains("ECHO_TEXT=hello") && env.contains("# Port on the VM's loopback address."))

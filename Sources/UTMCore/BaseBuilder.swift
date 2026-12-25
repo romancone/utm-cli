@@ -17,7 +17,7 @@ public struct BuildRequest {
     public var sourceCommit: String?
     /// The checkout the builder runs from: its guest assets and its Git revision.
     public var repository: URL
-    /// This executable, which also answers ssh's password prompt once (see Askpass).
+    /// The calling executable, which ssh starts once to be told the build password (see Askpass).
     public var executable: String
     public init(restore: RestoreSource, configFile: URL, revision: String, output: URL, repository: URL, executable: String) {
         self.restore = restore; self.configFile = configFile; self.revision = revision; self.output = output; self.repository = repository; self.executable = executable
@@ -29,15 +29,11 @@ public struct BuildRequest {
 
 public struct BuildResult { public let bundle: URL, manifest: URL, treeDigest: String }
 
-/// ssh asks an external program for a password when it has no terminal. This executable is that program:
-/// started with UTM_CLI_ASKPASS_FILE set, it prints the file and exits. The password is in no argument list.
+/// ssh asks an external program for a password when it has no terminal. The build names the calling executable
+/// as that program and the password file in this variable; the executable answers (the CLI does, at its start).
+/// The password is in no argument list.
 public enum Askpass {
     public static let variable = "UTM_CLI_ASKPASS_FILE"
-    public static func answerIfAsked(environment: [String: String] = ProcessInfo.processInfo.environment) {
-        guard let file = environment[variable] else { return }
-        if let d = FileManager.default.contents(atPath: file) { FileHandle.standardOutput.write(d); print() ; exit(0) }
-        exit(1)
-    }
 }
 
 /// Builds one sealed macOS base: restore, provisioning, guest preparation, shim, self-test, the one manual step,

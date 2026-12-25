@@ -4,8 +4,13 @@ import StockUTM
 
 let version = "0.2.0"
 
-// ssh asks this executable for the build password once; see Askpass.
-Askpass.answerIfAsked()
+// During a build ssh starts this executable once to be told the build password: started with the variable set,
+// it prints the file the variable names and exits. Nothing else is done in that role.
+if let file = ProcessInfo.processInfo.environment[Askpass.variable] {
+    guard let secret = FileManager.default.contents(atPath: file) else { exit(1) }
+    FileHandle.standardOutput.write(secret + Data("\n".utf8))
+    exit(0)
+}
 
 let usage = """
 utm-cli: Ubuntu and macOS virtual machines for stock UTM on Apple Silicon, from pinned bases and recipes
