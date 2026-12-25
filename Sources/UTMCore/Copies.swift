@@ -302,6 +302,9 @@ public final class CopyManager {
             log("finishing the interrupted creation of \(name) with its recorded identity")
         }
         let binding = record.binding
+        // Whether the adapter may hold a machine of this creation. Until then a failure has nothing of the
+        // adapter's to remove, and its identifier, which may be the refused one, is never used to look.
+        var adapterAsked = false
 
         // A failure of a creation this call started removes what it made: its machine, if the adapter holds it
         // under this instance's identifier and name, and then its folder and its kept identity. A failure while
@@ -335,7 +338,8 @@ public final class CopyManager {
             // inherited from the base, nothing shared with another instance, and no instance whose identity is unknown.
             if let why = Identities.refusal(binding, base: baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "refused before first boot: \(why)") }
 
-            if try ownedMachine(record) != nil {
+            if !reservedNow, try ownedMachine(record) != nil {
+                adapterAsked = true
                 // The adapter registered the machine before the interruption. It is this instance's storage now:
                 // it is kept, not imported a second time.
                 log("UTM already holds the machine of \(name); it is kept")
@@ -376,6 +380,7 @@ public final class CopyManager {
                 guard try HardwareIdentity(config: written).same(as: record.identity) else { throw UTMError(.identityConflict, "the copy's configuration does not hold the identity it was given") }
                 guard written.cpuCores == plan.resources.cpuCores, written.memoryMiB == plan.resources.memoryMiB else { throw UTMError("the copy's configuration does not hold the resources it was given") }
                 try checkpoint("staged")
+                adapterAsked = true
                 let got = try vm.importBundle(stage)
                 guard got == record.id else {
                     // What was imported a moment ago is this call's to remove; if that fails, the machine is named.
@@ -395,7 +400,10 @@ public final class CopyManager {
             guard reservedNow else {
                 throw UTMError("\(error). The creation of \(name) is not finished; its record and what UTM holds for it are kept. Run the same command again, or remove it with: utm-cli copy remove \(name)", code: code, kind: kind)
             }
-            do { try discard(record) } catch let cleanup {
+            do {
+                if adapterAsked { try discard(record) }
+                else { try OwnedDirectory(url: folder).removeOrThrow(); try registry.release(name) }
+            } catch let cleanup {
                 throw UTMError("\(error). What the creation made could not be removed (\(cleanup)); the record of \(name) is kept in \(folder.path), so it can be removed with: utm-cli copy remove \(name)", code: code, kind: kind)
             }
             throw error
