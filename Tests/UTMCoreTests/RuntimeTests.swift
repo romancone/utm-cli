@@ -538,18 +538,29 @@ enum Shared {
                                 guest: .ubuntu, sshPort: 2200)
         let session = GuestSSH(user: "ubuntu", host: "127.0.0.1", port: 2200, key: dir, knownHosts: dir, runner: guest.runner)
         let venus = try Self.log("ubuntu-venus").joined(separator: "\n") + "\n"
-        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 0, stdout: "84fa05beefb3 /home/ubuntu/.local/share/utm-cli/application\n")),
-                         ("docker logs --since", ProcessResult(status: 0, stdout: "", stderr: venus))]
+        guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "84fa05beefb3|127.0.0.1:8080->8080/tcp|/home/ubuntu/.local/share/utm-cli/application\n")),
+                         ("docker logs --since", ProcessResult(status: 0, stdout: venus))]
         let served = m.servingProcess(record, session: session, port: 8080)
         #expect(served.application == true && served.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
-        #expect(guest.commands.contains { $0.contains("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' 84fa05beefb3)\" 84fa05beefb3") })
+        // Its own log since its current start, with both streams merged in the guest in the order written.
+        #expect(guest.commands.contains { $0.contains("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' 84fa05beefb3)\" 84fa05beefb3 2>&1") })
         // A container of another project on that port, and no container at all.
-        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 0, stdout: "0123456789ab /home/ubuntu/other\n"))]
+        guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "0123456789ab|127.0.0.1:8080->8080/tcp|/home/ubuntu/other\n"))]
         #expect(m.servingProcess(record, session: session, port: 8080).application == false)
-        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 0, stdout: "\n"))]
+        guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "\n"))]
         #expect(m.servingProcess(record, session: session, port: 8080).application == false)
-        guest.answers = [("docker ps --filter publish=8080", ProcessResult(status: 255, stderr: "Connection closed"))]
+        guest.answers = [("docker ps --format", ProcessResult(status: 255, stderr: "Connection closed"))]
         #expect(m.servingProcess(record, session: session, port: 8080).application == nil)
+    }
+    @Test func theGuestsSideOfABindingDecidesWhichContainerServesAPort() {
+        // A main service on the guest's 8080 that listens on 8000 inside, and a sidecar on the guest's 8081 that listens on 8080 inside.
+        let listing = "aaaaaaaaaaaa|127.0.0.1:8081->8080/tcp|/home/ubuntu/.local/share/utm-cli/application\nbbbbbbbbbbbb|127.0.0.1:8080->8000/tcp, 9000/tcp|/home/ubuntu/.local/share/utm-cli/application\n"
+        #expect(CopyManager.publisher(of: 8080, in: listing)?.id == "bbbbbbbbbbbb")
+        #expect(CopyManager.publisher(of: 8081, in: listing)?.id == "aaaaaaaaaaaa")
+        // The port inside a container, an exposed port without a binding, and a port that only ends alike do not match.
+        #expect(CopyManager.publisher(of: 8000, in: listing) == nil && CopyManager.publisher(of: 9000, in: listing) == nil && CopyManager.publisher(of: 80, in: listing) == nil)
+        #expect(CopyManager.publisher(of: 8080, in: "cccccccccccc|0.0.0.0:8080->80/tcp, [::]:8080->80/tcp|/x\n")?.id == "cccccccccccc")
+        #expect(CopyManager.publisher(of: 8080, in: "") == nil)
     }
     @Test func onlyTheCurrentStartOfAMacOSLogCounts() throws {
         let shim = try Self.log("macos-shim")

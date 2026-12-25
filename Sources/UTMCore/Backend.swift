@@ -93,6 +93,22 @@ extension CopyManager {
         return c.port ?? (scheme == "https" ? 443 : 80)
     }
 
+    /// The container that publishes a port on the guest's side, from lines "<id>|<ports>|<project folder>" as
+    /// `docker ps` prints them. A binding reads "127.0.0.1:8080->8000/tcp": the port before the arrow is the
+    /// guest's, the one after it the container's, and only the first is matched.
+    static func publisher(of port: Int, in listing: String) -> (id: String, project: String)? {
+        for line in listing.split(separator: "\n") {
+            let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 3 else { continue }
+            let bound = f[1].split(separator: ",").contains { binding in
+                guard let arrow = binding.range(of: "->") else { return false }
+                return binding[..<arrow.lowerBound].trimmingCharacters(in: .whitespaces).hasSuffix(":\(port)")
+            }
+            if bound { return (f[0], f[2]) }
+        }
+        return nil
+    }
+
     /// The part of a macOS guest's application log that the current start wrote. The log is one file across
     /// every start, and the base starts an application with `mise run start`, which announces each run with a
     /// line "[start] $ …": what follows the last such line is the current start. A log without that line does
@@ -110,14 +126,17 @@ extension CopyManager {
         case .ubuntu:
             // The one container that publishes the port: the Compose project folder it belongs to, and its own
             // log since its current start. Another service of the same project says nothing about this one.
-            let found = session.run("docker ps --filter publish=\(port) --format '{{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}' | head -1", timeout: 60)
+            // Every container with its published ports: the one whose binding has this port on the guest's side
+            // is looked for here. (Docker's own `publish=` filter also matches the port inside a container.)
+            let found = session.run("docker ps --format '{{.ID}}|{{.Ports}}|{{.Label \"com.docker.compose.project.working_dir\"}}'", timeout: 60)
             guard case .exited(0, let out, _) = found else { return ServingProcess() }
-            let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
-            guard fields.count == 2, fields[1].hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
-            guard fields[0].range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
-                  case .exited(0, let log, let errors) = session.run("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' \(fields[0]))\" \(fields[0])", timeout: 120) else { return ServingProcess(application: true) }
-            // A container's log is its standard output and its standard error; both are the server's own words.
-            return ServingProcess(application: true, log: (log + errors).split(separator: "\n").map(String.init))
+            guard let container = CopyManager.publisher(of: port, in: out) else { return ServingProcess(application: false) }
+            guard container.project.hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
+            // A container's log is its standard output and its standard error. They are merged in the guest, in
+            // the order they were written, so the last statement of the log is the server's latest.
+            guard container.id.range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
+                  case .exited(0, let log, _) = session.run("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' \(container.id))\" \(container.id) 2>&1", timeout: 120) else { return ServingProcess(application: true) }
+            return ServingProcess(application: true, log: log.split(separator: "\n").map(String.init))
         case .macos:
             // The listener, whether the application's launchd job is among its ancestors, and whether it was
             // started with the shim library inserted. The application's log is one process's log there.
