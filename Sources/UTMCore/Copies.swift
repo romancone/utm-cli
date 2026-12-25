@@ -115,17 +115,21 @@ public final class CopyManager {
     }
     /// One process at a time creates, finishes or removes the copy of a name. The lock is a file outside the
     /// copy's folder, so it is the same file before the folder exists and after it is gone, and the system drops
-    /// it when its holder ends, however it ends. The caller closes the descriptor.
+    /// it when its holder ends, however it ends. The caller gives it up with `unlockName`.
     func lockName(_ name: String) throws -> Int32 {
         let locks = data.instances.appendingPathComponent(".locks")
         try Files.makeDirectory(locks)
-        let fd = open(locks.appendingPathComponent("\(name).lock").path, O_CREAT | O_RDWR, 0o600)
+        let fd = open(locks.appendingPathComponent("\(name).lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             if fd >= 0 { close(fd) }
             throw UTMError("\(name) is being created or removed by another process")
         }
         return fd
     }
+    /// Gives the name's lock up. It is released, not only closed: a program this process is starting at that
+    /// moment holds a duplicate of the descriptor until it has started, and closing alone would leave the lock held
+    /// for that long.
+    func unlockName(_ fd: Int32) { flock(fd, LOCK_UN); close(fd) }
     /// Every other copy's record, for the identity comparison. A folder whose record cannot be read may hold any
     /// identity, so it is an error, never "no copy": nothing is created or started past it.
     func records(except name: String) throws -> [CopyRecord] {
@@ -176,7 +180,7 @@ public final class CopyManager {
         // The name's lock is held from before the name is reserved to the end, so a removal or a second creation
         // of the same name cannot run beside this one.
         let lock = try lockName(name)
-        defer { close(lock) }
+        defer { unlockName(lock) }
         // The name is reserved by creating its folder, which only one caller can do. A folder that is there
         // already is another copy, unless its record says its creation was never finished.
         var reservedNow = mkdir(folder.path, 0o700) == 0
@@ -442,7 +446,7 @@ public final class CopyManager {
     public func remove(_ name: String) throws {
         guard Names.valid(name), Files.exists(recordFile(name)) else { throw UTMError("no copy named \(name)") }
         let lock = try lockName(name)
-        defer { close(lock) }
+        defer { unlockName(lock) }
         var r = try load(name)
         try closeTunnel(&r); try save(r)
         try discard(r)

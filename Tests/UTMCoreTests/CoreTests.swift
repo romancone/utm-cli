@@ -861,11 +861,11 @@ import Testing
         #expect(throws: UTMError.self) { try m.create(base: base, name: "demo") }
         #expect(vm.deleted.isEmpty)
         #expect(try m.load("demo") == planned)
-        close(held)
+        m.unlockName(held)
         // The lock is the same file once the copy's folder is gone, and free again.
         try m.remove("demo")
         #expect(!Files.exists(m.directory("demo")) && vm.deleted == [planned.id])
-        let again = try m.lockName("demo"); close(again)
+        let again = try m.lockName("demo"); m.unlockName(again)
         #expect(try m.create(base: base, name: "demo").id != planned.id)
     }
 

@@ -110,9 +110,9 @@ public final class BaseBuilder {
     /// workspaces share the cache and so the partial file of a download; the lock is a file beside the entry, held
     /// until the entry was read, and a second build waits for it and then finds the finished file.
     func cacheEntry<T>(_ file: URL, _ body: () throws -> T) throws -> T {
-        let fd = open(file.path + ".lock", O_CREAT | O_RDWR, 0o600)
+        let fd = open(file.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw UTMError("cannot lock \(file.path): \(String(cString: strerror(errno)))") }
-        defer { close(fd) }
+        defer { flock(fd, LOCK_UN); close(fd) }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             progress.step("waiting for another build that is using \(file.lastPathComponent)")
             guard flock(fd, LOCK_EX) == 0 else { throw UTMError("cannot lock \(file.path): \(String(cString: strerror(errno)))") }
