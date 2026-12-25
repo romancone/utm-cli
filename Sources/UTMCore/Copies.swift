@@ -330,13 +330,13 @@ public final class CopyManager {
                 try? FileManager.default.removeItem(at: key)
                 try runner.require("making the copy's SSH key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key.path])
             }
+            // The gate, before the adapter sees the instance and so before any boot: nothing missing, nothing
+            // inherited from the base, nothing shared with another instance, and no instance whose identity is unknown.
+            if let why = Identities.refusal(binding, base: baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "refused before first boot: \(why)") }
             // The first-boot document is made, and so validated, before anything is cloned.
             let keyText = Files.text(publicKey) ?? ""
             let macSeed = guest == .macos ? try Seed(hostname: name, publicKey: keyText, instanceID: record.instanceID) : nil
             let cloudSeed = guest == .ubuntu ? try NoCloudSeed(hostname: name, publicKey: keyText, instanceID: record.instanceID, options: plan.firstBoot) : nil
-            // The gate, before the adapter sees the instance and so before any boot: nothing missing, nothing
-            // inherited from the base, nothing shared with another instance, and no instance whose identity is unknown.
-            if let why = Identities.refusal(binding, base: baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "refused before first boot: \(why)") }
 
             if !reservedNow, try ownedMachine(record) != nil {
                 adapterAsked = true
