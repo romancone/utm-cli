@@ -5,8 +5,6 @@ import Testing
 
 // Offline tests: no virtual machine, no UTM, no network. System tools that ship with macOS are used for real.
 
-var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOptions(); o.screenSharing = true; return o }
-
 @Suite struct InputContract {
     @Test func acceptsTheDocumentedDocument() throws {
         let dir = try Fixture.temporary()
@@ -236,8 +234,8 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
     static let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOx0C5cKq0mL9q1o3o0m4b1bYw3s9mV0k0m3n0r0e0p0"
     @Test func theGuestReaderAcceptsWhatTheHostWrites() throws {
         let dir = try Fixture.temporary()
-        let seed = try Seed(hostname: "demo", screenSharing: true, publicKey: Seeds.key + " comment")
-        #expect(seed.document.split(separator: "\n").count == 5)
+        let seed = try Seed(hostname: "demo", publicKey: Seeds.key + " comment")
+        #expect(seed.document.split(separator: "\n").count == 4)
         #expect(seed.publicKey == Seeds.key)
         let file = dir.appendingPathComponent("first-boot.seed"); try seed.document.write(to: file, atomically: true, encoding: .utf8)
         func guestReads(_ f: URL) -> Bool { SystemRunner().run("/bin/bash", ["-c", ". \"$1\"; read_seed \"$2\"", "_", Fixture.guestAssets.appendingPathComponent("seed.sh").path, f.path]).ok }
@@ -246,9 +244,9 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
         #expect(!guestReads(extra))
     }
     @Test func unsafeValuesAreRefused() {
-        #expect(throws: UTMError.self) { try Seed(hostname: "Demo VM", screenSharing: false, publicKey: Seeds.key) }
-        #expect(throws: UTMError.self) { try Seed(hostname: "demo", screenSharing: false, publicKey: "command=\"id\" " + Seeds.key) }
-        #expect(throws: UTMError.self) { try Seed(hostname: "demo", screenSharing: false, publicKey: "ssh-rsa AAAA") }
+        #expect(throws: UTMError.self) { try Seed(hostname: "Demo VM", publicKey: Seeds.key) }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", publicKey: "command=\"id\" " + Seeds.key) }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", publicKey: "ssh-rsa AAAA") }
     }
 }
 
@@ -261,7 +259,7 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
     @Test func aCopyIsWritableHasItsOwnIdentityAndLeavesTheBaseAlone() throws {
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
         let before = try Digest.tree(base).digest
-        let r = try manager(dir, vm).create(base: base, name: "demo", options: withScreenSharing)
+        let r = try manager(dir, vm).create(base: base, name: "demo")
         let baseConfig = try BundleConfig(bundle: base)
         #expect(r.id != baseConfig.uuid && Set(r.mac).isDisjoint(with: baseConfig.macAddresses))
         #expect(vm.machines[r.id]?.name == "demo")
@@ -429,7 +427,7 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
         #expect(Names.revision("r1") && !Names.revision("r1\n"))
         #expect(!Names.sha256(String(repeating: "a", count: 64) + "\n") && !Names.commit(String(repeating: "a", count: 40) + "\n"))
         #expect(Names.relativePath("libs/shim") && !Names.relativePath("libs/shim\n"))
-        #expect(throws: UTMError.self) { try Seed(hostname: "demo\n", screenSharing: false, publicKey: Seeds.key) }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo\n", publicKey: Seeds.key) }
     }
     @Test func aWorkspaceInsideTheOutputFolderIsRefused() throws {
         let dir = try Fixture.temporary()
@@ -482,9 +480,9 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
         #expect(shown == ["userknownhostsfile \(file.path)"])
     }
     @Test func aSeedTheGuestWouldRejectIsRefusedOnTheHost() {
-        #expect(throws: UTMError.self) { try Seed(hostname: "demo", screenSharing: false, publicKey: Seeds.key, instanceID: "invalid") }
-        #expect(throws: UTMError.self) { try Seed(hostname: "demo", screenSharing: false, publicKey: Seeds.key, instanceID: UUID().uuidString) }   // upper case
-        #expect((try? Seed(hostname: "demo", screenSharing: false, publicKey: Seeds.key)) != nil)
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", publicKey: Seeds.key, instanceID: "invalid") }
+        #expect(throws: UTMError.self) { try Seed(hostname: "demo", publicKey: Seeds.key, instanceID: UUID().uuidString) }   // upper case
+        #expect((try? Seed(hostname: "demo", publicKey: Seeds.key)) != nil)
         // 68 base64 characters that are not an Ed25519 key in SSH's wire form.
         #expect(Seed.plainKey("ssh-ed25519 " + String(repeating: "A", count: 68)) == nil)
         #expect(Seed.plainKey("ssh-ed25519 AAAAB3NzaC1yc2EAAAAI" + String(repeating: "A", count: 44)) == nil)
@@ -554,20 +552,21 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
     func anInterruptedCreationIsFinishedWithTheSameIdentityStorageAndSeed(at point: String) throws {
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
         m.checkpoint = { if $0 == point { throw CopyManager.Interruption() } }
-        #expect(throws: CopyManager.Interruption.self) { try m.create(base: base, name: "demo", options: withScreenSharing) }
+        #expect(throws: CopyManager.Interruption.self) { try m.create(base: base, name: "demo") }
         // Nothing was cleaned up, and the plan is on disk.
         let planned = try m.load("demo")
-        #expect(planned.state == .creating && planned.plannedMachineIdentifier != nil && planned.screenSharing)
+        #expect(planned.state == .creating && planned.plannedMachineIdentifier != nil)
         let machinesAfterInterruption = vm.machines.count, importsBefore = vm.imports
         #expect(machinesAfterInterruption == (point == "imported" ? 1 : 0))
         let keyBefore = Files.text(m.keyFile("demo").appendingPathExtension("pub"))
-        // An interrupted copy is not usable, and its name is not free for another base or other settings.
+        // An interrupted copy is not usable, and its name is not free for another base.
         #expect(throws: UTMError.self) { try m.start("demo", waitSeconds: 1) }
-        #expect(throws: UTMError.self) { try m.create(base: base, name: "demo") }                   // Screen Sharing off: other settings
+        let otherBase = try Fixture.sealedBase(in: try Fixture.temporary())
+        #expect(throws: UTMError.self) { try m.create(base: otherBase, name: "demo") }
         #expect(try m.load("demo") == planned)
         // The retry finishes it: same identifier, hardware address, machine identifier, instance and key.
         m.checkpoint = { _ in }
-        let done = try m.create(base: base, name: "demo", options: withScreenSharing)
+        let done = try m.create(base: base, name: "demo")
         #expect(done.state == .ready && done.plannedMachineIdentifier == nil)
         #expect(done.id == planned.id && done.mac == planned.mac && done.machineIdentifier == planned.machineIdentifier && done.instanceID == planned.instanceID && done.created == planned.created)
         if point != "planned" { #expect(Files.text(m.keyFile("demo").appendingPathExtension("pub")) == keyBefore) }
@@ -582,7 +581,7 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
         #expect(SystemRunner().run("/usr/bin/hdiutil", ["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", mount.path, image]).ok)
         let document = Files.text(mount.appendingPathComponent(Seed.fileName)) ?? ""
         SystemRunner().run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path])
-        #expect(document.split(separator: "\n").map(String.init) == ["utm-seed-v1", done.instanceID, "demo", "screen-sharing=on", (keyBefore ?? Files.text(m.keyFile("demo").appendingPathExtension("pub")) ?? "").split(separator: " ").prefix(2).joined(separator: " ")])
+        #expect(document.split(separator: "\n").map(String.init) == ["utm-seed-v1", done.instanceID, "demo", (keyBefore ?? Files.text(m.keyFile("demo").appendingPathExtension("pub")) ?? "").split(separator: " ").prefix(2).joined(separator: " ")])
         #expect(!Files.exists(m.directory("demo").appendingPathComponent("staging")))
     }
     @Test func anInterruptedCreationCanBeRemovedAndItsNameUsedAgain() throws {
@@ -595,6 +594,45 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
         m.checkpoint = { _ in }
         let fresh = try m.create(base: base, name: "demo")
         #expect(fresh.id != planned.id)
+    }
+    @Test func screenSharingIsSwitchedOverSSHAndOnlyCountsWhenTheGuestConfirmsIt() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
+        var answer = ProcessResult(status: 0, stdout: "screen_sharing=enabled service=loaded permission=granted allowed=vmuser\n")
+        var commands: [String] = []
+        let m = manager(dir, vm, runner: ScriptedRunner { exe, args in
+            guard exe == "/usr/bin/ssh" else { return nil }
+            commands.append(args.last ?? ""); return answer
+        })
+        var r = try m.create(base: base, name: "demo")
+        #expect(!r.screenSharing)                                                        // off in a new copy
+        #expect(throws: UTMError.self) { try m.setScreenSharing("demo", on: true) }      // not started: no address yet
+        r.address = "192.0.2.1"; try Files.writeJSON(r, to: m.directory("demo").appendingPathComponent("copy.json"))
+        #expect(try m.setScreenSharing("demo", on: true).hasPrefix("screen_sharing=enabled"))
+        #expect(commands.last == "sudo -n /usr/local/libexec/utm-base/utm-base-desktop enable")
+        #expect(try m.load("demo").screenSharing)
+        // The helper recorded the switch but did not start the service (no firewall): that is not "on".
+        answer = ProcessResult(status: 0, stdout: "screen_sharing=enabled service=not-loaded permission=granted\n")
+        #expect(throws: UTMError.self) { try m.setScreenSharing("demo", on: true) }
+        // sudo refuses, or the connection fails: an error, and the record does not change.
+        answer = ProcessResult(status: 1, stderr: "sudo: a password is required")
+        #expect(throws: UTMError.self) { try m.setScreenSharing("demo", on: false) }
+        answer = ProcessResult(status: 255, stderr: "Connection refused")
+        #expect(throws: UTMError.self) { try m.setScreenSharing("demo", on: false) }
+        #expect(try m.load("demo").screenSharing)
+        answer = ProcessResult(status: 0, stdout: "screen_sharing=disabled service=not-loaded permission=granted\n")
+        try m.setScreenSharing("demo", on: false)
+        #expect(commands.last == "sudo -n /usr/local/libexec/utm-base/utm-base-desktop disable")
+        #expect(!(try m.load("demo").screenSharing))
+    }
+    @Test func theGuestsSudoRuleNamesOnlyTheScreenSharingHelper() throws {
+        // The rule prepare.sh writes, as sudo itself reads it.
+        let script = Files.text(Fixture.guestAssets.appendingPathComponent("prepare.sh")) ?? ""
+        let line = try #require(script.split(separator: "\n").first { $0.contains("NOPASSWD") }.map(String.init))
+        #expect(line.contains("%s ALL=(root) NOPASSWD: %s enable, %s disable, %s status") && !line.contains("ALL\\n") && script.contains("visudo -cqf"))
+        let dir = try Fixture.temporary(), file = dir.appendingPathComponent("rule")
+        let helper = "/usr/local/libexec/utm-base/utm-base-desktop"
+        try "vmuser ALL=(root) NOPASSWD: \(helper) enable, \(helper) disable, \(helper) status\n".write(to: file, atomically: true, encoding: .utf8)
+        #expect(SystemRunner().run("/usr/sbin/visudo", ["-cqf", file.path]).ok)
     }
     @Test func aReplacementUnderTheSameNameIsADifferentMac() throws {
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM(), m = manager(dir, vm)
@@ -612,7 +650,7 @@ var withScreenSharing: CopyManager.CreateOptions { var o = CopyManager.CreateOpt
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), vm = FakeUTM()
         let runner = ScriptedRunner { exe, _ in exe == "/usr/bin/nc" ? ProcessResult(status: 0) : nil }
         let m = manager(dir, vm, runner: runner)
-        var r = try m.create(base: base, name: "demo", options: withScreenSharing)
+        var r = try m.create(base: base, name: "demo")
         r.address = "192.0.2.1"; try Files.writeJSON(r, to: m.directory("demo").appendingPathComponent("copy.json"))
         var started: Int32 = 0
         // The state folder cannot be written from the moment the forward runs.

@@ -104,7 +104,7 @@ pkill -x "System Settings" || true
 rm -rf "/Users/$U/Library/Saved Application State"
 
 # Screen Sharing: the permission granted at the build console stays; the switch is off in every copy until its
-# seed asks for it.
+# owner switches it on.
 "$LIB/utm-base-desktop" disable > /dev/null
 
 # From the next boot SSH reads one root-owned key file for vmuser only. The rule is checked against a copy of the

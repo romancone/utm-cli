@@ -269,24 +269,23 @@ public final class BaseBuilder {
         default: throw UTMError("the capability probe could not be run in the guest: \(probe.label)")
         }
 
-        // Self-test: the real first-boot service with a test seed, without and with Screen Sharing, a key login and a
-        // refused password login.
-        for screenSharing in [false, true] {
+        // Self-test: the real first-boot service with a test seed, a key login and a refused password login.
+        do {
             let folder = work.url.appendingPathComponent("utm-selftest")
             try? fm.removeItem(at: folder); try Files.makeDirectory(folder, mode: 0o755)
             let testKey = folder.appendingPathComponent("key")
             try runner.require("making the self-test key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "selftest", "-f", testKey.path])
-            let seed = try Seed(hostname: "selftest", screenSharing: screenSharing, publicKey: Files.text(testKey.appendingPathExtension("pub")) ?? "")
+            let seed = try Seed(hostname: "selftest", publicKey: Files.text(testKey.appendingPathExtension("pub")) ?? "")
             try seed.writeImage(to: folder.appendingPathComponent("seed.iso"), scratch: work.url, runner: runner)
             try fm.copyItem(at: request.guestAssets.appendingPathComponent("selftest.sh"), to: folder.appendingPathComponent("selftest.sh"))
             try ssh.require("clearing the self-test folder", "rm -rf /private/tmp/utm-selftest")
             try ssh.copy(folder, to: "/private/tmp/utm-selftest", recursive: true)
             let r = ssh.sudo(["/bin/bash", "/private/tmp/utm-selftest/selftest.sh", "/private/tmp/utm-selftest"], password: password)
-            try? Files.write(r.output, to: logs.appendingPathComponent("selftest-screen-sharing-\(screenSharing ? "on" : "off").txt"), mode: 0o644)
-            guard r.succeeded, r.output.contains("selftest=passed") else { throw UTMError("the first-boot self-test failed with Screen Sharing \(screenSharing ? "on" : "off"): \(r.output)") }
+            try? Files.write(r.output, to: logs.appendingPathComponent("selftest.txt"), mode: 0o644)
+            guard r.succeeded, r.output.contains("selftest=passed") else { throw UTMError("the first-boot self-test failed: \(r.output)") }
             try? fm.removeItem(at: folder)
         }
-        progress.step("first-boot self-test passed without and with Screen Sharing")
+        progress.step("first-boot self-test passed")
 
         // The one step for a person: macOS grants Screen Sharing its permissions only to someone at the machine.
         var manual: [BaseManifest.ManualAction] = []
@@ -387,7 +386,7 @@ public final class BaseBuilder {
                                                   probe_with_shim: probeRun.output.split(separator: "\n").map(String.init), probe: probe.label,
                                                   host_ForceUnrestrictedDeviceFeatureLevel: override.ok ? override.out : "not set")),
             firewall: .init(ruleset_sha256: rulesetDigest, loaded_rules: rules.count, verified: "the installed ruleset has this digest and pf held its rules in the build machine"),
-            copies: ["account": "standard account, no sudo", "desktop": "automatic login to an unlocked native desktop", "screen_sharing": "off unless the copy is created with it; reached through SSH only",
+            copies: ["account": "standard account, no sudo", "desktop": "automatic login to an unlocked native desktop", "screen_sharing": "off; switched on and off over SSH by the copy's owner, reached through SSH only",
                      "metal_shim": "installed in every copy; utm-metal-shim refuses to start a program without it or when its probe fails"],
             manual_actions: manual,
             hardware: .init(architecture: "aarch64", cpu_cores: request.cpuCores, memory_mib: request.memoryMiB, disk_gib: request.diskGiB, backend: "Apple", network: "shared"),

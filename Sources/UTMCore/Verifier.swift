@@ -35,8 +35,9 @@ public final class Verifier {
     /// What an earlier copy of this run was, kept to show that a later one shares none of it.
     struct Earlier { let name: String, key: URL, hostKey: String, instance: String, credential: String, uuid: String, mac: [String], marker: String, machineIdentifier: String, platformUUID: String, serial: String }
 
-    /// Three copies, one at a time: one without Screen Sharing, one with it, and then a replacement: a new copy
-    /// under the name of the first, after that one was removed. Each must share nothing with any before it.
+    /// Three copies, one at a time: two for isolation, and then a replacement: a new copy under the name of the
+    /// first, after that one was removed. Each must share nothing with any before it. On the second, Screen
+    /// Sharing is switched on over SSH, kept across the restart and switched off again.
     public func verify(base: URL, report: URL) throws -> Bool {
         let manifest = try BaseManifest.load(forBundle: base)
         try Files.makeDirectory(report, mode: 0o755)
@@ -57,14 +58,14 @@ public final class Verifier {
         let run = UUID().uuidString.prefix(6).lowercased()
         let first = "verify-\(run)-a", second = "verify-\(run)-b"
         let plan: [(name: String, screenSharing: Bool, what: String)] = [
-            (first, false, "copy 1, without Screen Sharing"), (second, true, "copy 2, with Screen Sharing"), (first, false, "copy 3, the replacement of copy 1 under its name"),
+            (first, false, "copy 1"), (second, true, "copy 2, with Screen Sharing switched on demand"), (first, false, "copy 3, the replacement of copy 1 under its name"),
         ]
         func runCopies() throws {
             for step in plan {
                 let name = step.name
                 let failuresBefore = failures
                 progress.step("\(step.what): \(name)")
-                var options = CopyManager.CreateOptions(); options.skipBaseCheck = true; options.screenSharing = step.screenSharing
+                var options = CopyManager.CreateOptions(); options.skipBaseCheck = true
                 // Until create has returned, nothing with this name is this run's to clean up.
                 let record: CopyRecord
                 do { record = try copies.create(base: base, name: name, options: options) }
@@ -79,7 +80,7 @@ public final class Verifier {
                     try? copies.remove(name)
                 }
                 do {
-                    earlier.append(try exercise(record, subject: "\(name) (\(step.what))", manifest: manifest, baseConfig: baseConfig, earlier: earlier, report: report, stops: &stops))
+                    earlier.append(try exercise(record, subject: "\(name) (\(step.what))", screenSharing: step.screenSharing, manifest: manifest, baseConfig: baseConfig, earlier: earlier, report: report, stops: &stops))
                 } catch {
                     check(name, "the copy could be exercised to the end", expected: "yes", observed: "no: \(error)")
                     finish(error: true)
@@ -111,7 +112,7 @@ public final class Verifier {
         return n
     }
 
-    func exercise(_ record: CopyRecord, subject name: String, manifest: BaseManifest, baseConfig: BundleConfig, earlier: [Earlier], report: URL, stops: inout [String]) throws -> Earlier {
+    func exercise(_ record: CopyRecord, subject name: String, screenSharing: Bool, manifest: BaseManifest, baseConfig: BundleConfig, earlier: [Earlier], report: URL, stops: inout [String]) throws -> Earlier {
         let copy = record.name
         let file = "\(copy)-\(earlier.count + 1)"
         // The start itself refuses a copy whose registered machine does not have the identity in its record.
@@ -160,11 +161,15 @@ public final class Verifier {
         let credential = remote("shasum -a 256 < /var/db/utm-base/credential | cut -d ' ' -f 1")
         check(name, "the guest was set up from this copy's seed", expected: record.instanceID, observed: instance)
         check(name, "instance record names this copy", expected: copy, observed: remote("sed -n 's/^hostname=//p' /var/db/utm-base/instance"))
-        check(name, "Screen Sharing choice in the instance record", expected: record.screenSharing ? "on" : "off", observed: remote("sed -n 's/^screen_sharing=//p' /var/db/utm-base/instance"))
         check(name, "host name", expected: copy, observed: remote("scutil --get LocalHostName"))
         check(name, "password login refused", expected: "denied", observed: refused(["-o", "PubkeyAuthentication=no"]))
         check(name, "standard account: not an administrator", expected: "no", observed: remote("id -Gn | tr ' ' '\\n' | grep -qx admin && echo yes || echo no"))
         check(name, "standard account: no sudo without a password", expected: "no", observed: answered(ssh.run("sudo -n true")))
+        // Its one rule: the Screen Sharing helper with enable, disable or status. sudo -l asks without running anything.
+        check(name, "sudo rule: the account may switch Screen Sharing", expected: "yes yes yes",
+              observed: ["enable", "disable", "status"].map { answered(ssh.run("sudo -n -l \(CopyManager.screenHelper) \($0) >/dev/null 2>&1")) }.joined(separator: " "))
+        check(name, "sudo rule: nothing else of the helper, and no shell", expected: "no no no",
+              observed: ["\(CopyManager.screenHelper) autologin off", "\(CopyManager.screenHelper)", "/bin/sh"].map { answered(ssh.run("sudo -n -l \($0) >/dev/null 2>&1")) }.joined(separator: " "))
         check(name, "native desktop: console session after automatic login", expected: CopyManager.login, observed: console(remote))
         check(name, "native desktop: the session is not locked", expected: "unlocked",
               observed: remote("ioreg -n Root -d1 -a | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw -o - - 2>/dev/null | grep -qx true && echo locked || echo unlocked"))
@@ -220,16 +225,24 @@ public final class Verifier {
         check(name, "firewall: that port answers on the guest's loopback", expected: "open", observed: loopback)
         check(name, "firewall: SSH is reachable from the Mac", expected: "open", observed: Network.portOpen(address, 22, runner: runner) ? "open" : "closed")
         check(name, "firewall: name service and public HTTPS work", expected: "200", observed: remote("curl -sS -m 20 -o /dev/null -w '%{http_code}' https://www.apple.com/library/test/success.html"))
-        // Screen Sharing: on only where the copy was created with it, and then through the SSH forward only.
-        let inGuest = remote("nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1 && echo open || echo closed")
-        let fromMac = Network.portOpen(address, 5900, runner: runner) ? "open" : "closed"
-        if record.screenSharing {
-            check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: "\(inGuest) \(fromMac)")
+        // Screen Sharing: off in a new copy; an instance setting switched over SSH, reached through the forward only.
+        func listening(_ run: (String) -> String) -> String {
+            "\(run("nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1 && echo open || echo closed")) \(Network.portOpen(address, 5900, runner: runner) ? "open" : "closed")"
+        }
+        func greeting() throws -> String {
             let port = try copies.openScreenTunnel(copy)
-            let banner = runner.run("/usr/bin/nc", ["-w", "5", "127.0.0.1", String(port)], input: Data(), timeout: 15).stdout
-            check(name, "Screen Sharing answers through the SSH forward with its protocol greeting", expected: "RFB", observed: String(banner.prefix(3)))
-        } else {
-            check(name, "Screen Sharing is off: nothing answers in the guest or from the Mac", expected: "closed closed", observed: "\(inGuest) \(fromMac)")
+            return String(runner.run("/usr/bin/nc", ["-w", "5", "127.0.0.1", String(port)], input: Data(), timeout: 15).stdout.prefix(3))
+        }
+        check(name, "Screen Sharing is off in a new copy: nothing answers in the guest or from the Mac", expected: "closed closed", observed: listening(remote))
+        if screenSharing {
+            let on = (try? copies.setScreenSharing(copy, on: true)) ?? "failed"
+            save("screen-sharing-on", on)
+            check(name, "Screen Sharing switched on over SSH", expected: "screen_sharing=enabled service=loaded", observed: on.split(separator: " ").prefix(2).joined(separator: " "))
+            if !manifest.manual_actions.isEmpty {
+                check(name, "Screen Sharing permission from the build is in the copy", expected: "permission=granted", observed: on.split(separator: " ").first { $0.hasPrefix("permission=") }.map(String.init) ?? "")
+            }
+            check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: listening(remote))
+            check(name, "Screen Sharing answers through the SSH forward with its protocol greeting", expected: "RFB", observed: (try? greeting()) ?? "no forward")
         }
 
         // Restart: what the copy keeps, and how it stopped.
@@ -247,6 +260,15 @@ public final class Verifier {
         check(name, "after restart: same serial number", expected: hardware.serial, observed: platform(remote2).serial)
         check(name, "after restart: same instance", expected: instance, observed: remote2("sed -n 's/^instance_id=//p' /var/db/utm-base/instance"))
         check(name, "after restart: the marker is still on its disk", expected: file, observed: remote2("cat ~/\(marker)"))
+        if screenSharing {
+            // The setting is the copy's: it holds across the restart, behind the firewall, and goes when switched off.
+            check(name, "after restart: Screen Sharing is still on, in the guest and not from the Mac", expected: "open closed", observed: listening(remote2))
+            check(name, "after restart: Screen Sharing answers through the SSH forward", expected: "RFB", observed: (try? greeting()) ?? "no forward")
+            let off = (try? copies.setScreenSharing(copy, on: false)) ?? "failed"
+            check(name, "Screen Sharing switched off over SSH", expected: "screen_sharing=disabled service=not-loaded", observed: off.split(separator: " ").prefix(2).joined(separator: " "))
+            check(name, "Screen Sharing is off again: nothing answers in the guest or from the Mac", expected: "closed closed", observed: listening(remote2))
+            check(name, "the forward is closed with it", expected: "none", observed: (try? copies.load(copy).tunnel) == nil ? "none" : "still recorded")
+        }
         let second = ssh2.run("\(ShimBuild.launcher) probe"); save("probe-restart", second.output)
         check(name, "after restart: capability probe through the launcher, as at the build", expected: probeAtBuild, observed: ProbeOutcome.from(second).label)
 

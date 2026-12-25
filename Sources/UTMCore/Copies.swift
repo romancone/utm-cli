@@ -9,7 +9,7 @@ public struct CopyRecord: Codable, Equatable {
     public var state: State
     public var name: String
     public var id: String                  // UTM's identifier of the machine: the identity checked before any cleanup
-    public var screenSharing: Bool
+    public var screenSharing: Bool         // as last switched through this program; the guest holds the truth
     public var base: String                // the sealed bundle it was cloned from
     public var baseDigest: String
     public var mac: [String]
@@ -92,7 +92,6 @@ public final class CopyManager {
     public struct CreateOptions {
         public var publicKey: URL?
         public var skipBaseCheck = false
-        public var screenSharing = false
         public init() {}
     }
     /// Thrown by `checkpoint` to stand for a creation that stops where it is: a killed process, a crash, a power
@@ -140,15 +139,15 @@ public final class CopyManager {
         if reservedNow {
             // The plan: everything that makes this copy a Mac of its own, decided once and written down first.
             let identifier = BundleConfig.newMachineIdentifier()
-            record = CopyRecord(state: .creating, name: name, id: UUID().uuidString, screenSharing: options.screenSharing, base: base.path,
+            record = CopyRecord(state: .creating, name: name, id: UUID().uuidString, screenSharing: false, base: base.path,
                                 baseDigest: manifest.bundle.tree_sha256, mac: (0..<baseConfig.adapterCount).map { _ in BundleConfig.randomMAC() },
                                 machineIdentifier: Digest.sha256(identifier), plannedMachineIdentifier: identifier, instanceID: UUID().uuidString.lowercased(),
                                 baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil)
             do { try save(record) } catch { OwnedDirectory(url: folder).remove(); throw error }
         } else {
             record = try load(name)
-            guard record.base == base.path, record.baseDigest == manifest.bundle.tree_sha256, record.screenSharing == options.screenSharing, record.baseIdentity == baseIdentity else {
-                throw UTMError("the creation of \(name) was interrupted and was for other settings (base \(record.base), Screen Sharing \(record.screenSharing ? "on" : "off")). Run it again with those, or remove it with: utm-cli copy remove \(name)")
+            guard record.base == base.path, record.baseDigest == manifest.bundle.tree_sha256, record.baseIdentity == baseIdentity else {
+                throw UTMError("the creation of \(name) was interrupted and was for another base (\(record.base)). Run it again with that one, or remove it with: utm-cli copy remove \(name)")
             }
             log("finishing the interrupted creation of \(name) with its recorded identity")
         }
@@ -176,7 +175,7 @@ public final class CopyManager {
                     try runner.require("making the copy's SSH key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key.path])
                 }
             }
-            let seed = try Seed(hostname: name, screenSharing: record.screenSharing, publicKey: Files.text(publicKey) ?? "", instanceID: record.instanceID)
+            let seed = try Seed(hostname: name, publicKey: Files.text(publicKey) ?? "", instanceID: record.instanceID)
             // The gate, before UTM sees the copy and so before any boot: nothing inherited from the base, nothing
             // shared with another copy, and no other copy whose identity is unknown.
             if let why = identity.refusal(against: [baseIdentity] + (try records(except: name)).map(\.identity)) { throw UTMError("refused before first boot: \(why)") }
@@ -359,6 +358,24 @@ public final class CopyManager {
 
     // MARK: Screen Sharing through SSH
 
+    static let screenHelper = "\(BaseBuilder.guestLib)/utm-base-desktop"
+    /// Switches Screen Sharing in a running copy, over SSH. The copy's account may run the guest's helper for this
+    /// and nothing else as root. The setting stays across restarts until it is switched off. Returns the helper's
+    /// status line. Switching on fails unless the service is then running: the helper starts it only behind the
+    /// guest firewall.
+    @discardableResult
+    public func setScreenSharing(_ name: String, on: Bool) throws -> String {
+        var r = try ready(name)
+        let session = try ssh(r)
+        if !on { closeTunnel(&r) }
+        let status = try session.require("switching Screen Sharing \(on ? "on" : "off") in \(name)", "sudo -n \(CopyManager.screenHelper) \(on ? "enable" : "disable")")
+        let fields = Set(status.split(separator: "\n").last?.split(separator: " ").map(String.init) ?? [])
+        let wanted: Set<String> = on ? ["screen_sharing=enabled", "service=loaded"] : ["screen_sharing=disabled", "service=not-loaded"]
+        guard wanted.isSubset(of: fields) else { throw UTMError("Screen Sharing was not switched \(on ? "on" : "off") in \(name): \(status)") }
+        r.screenSharing = on; try save(r)
+        return status.split(separator: "\n").last.map(String.init) ?? status
+    }
+
     func closeTunnel(_ r: inout CopyRecord) {
         if let t = r.tunnel { t.process.stop(runner: runner) }
         r.tunnel = nil
@@ -367,7 +384,6 @@ public final class CopyManager {
     /// program starts and records; it is the only way in, because the guest firewall lets only SSH through.
     public func openScreenTunnel(_ name: String, spawn: (String, [String]) throws -> Int32 = CopyManager.spawnDetached) throws -> Int {
         var r = try ready(name)
-        guard r.screenSharing else { throw UTMError("\(name) was created without Screen Sharing") }
         let session = try ssh(r)
         closeTunnel(&r)
         guard let port = Network.freeLoopbackPort(in: 5901...5999) else { throw UTMError("no free local port between 5901 and 5999") }
@@ -378,7 +394,7 @@ public final class CopyManager {
         for _ in 0..<20 { if Network.portOpen("127.0.0.1", port, timeout: 1, runner: runner) { open = true; break }; sleep(0.5) }
         guard open, let process = OwnedProcess.record(pid: pid, runner: runner) else {
             _ = kill(pid, SIGTERM)
-            throw UTMError("the forward to \(name) did not come up; is Screen Sharing on in the copy?")
+            throw UTMError("the forward to \(name) did not come up; switch Screen Sharing on in the copy first")
         }
         // Until the record names the forward, nothing else could close it: a failed save ends it here.
         r.tunnel = .init(process: process, port: port)

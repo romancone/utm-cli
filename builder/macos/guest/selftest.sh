@@ -1,7 +1,7 @@
 #!/bin/bash
 # selftest.sh <staging folder>: build VM only, as root, before the seal. The VM is never marked as sealed here, so
 # launchd's own runs of firstboot keep doing nothing while this runs. Runs the real firstboot with SELFTEST=1
-# against a test seed (Screen Sharing on or off, as the seed says) with the copies' SSH rule in place: the password, keychain,
+# against a test seed with the copies' SSH rule in place: the password, keychain,
 # administrator state and restart of the console account are left alone. Logs in as vmuser through the real sshd
 # with the test key, then removes everything it created. The staging folder holds seed.iso and the test key pair.
 set -euo pipefail
@@ -18,7 +18,6 @@ SS_MEMBERS=$(dscl . -read /Groups/com.apple.access_screensharing GroupMembership
 DEV=""
 cleanup() {
   set +e
-  grep -q '^screen_sharing=on' "$STATE/instance" 2>/dev/null && "$LIB/utm-base-desktop" disable >/dev/null 2>&1
   rm -f "$DROPIN" "$STATE/instance" "$STATE/authorized_keys" "$STATE/credential" "$STATE/rejected" "$STATE/screen-sharing"
   [ -n "$DEV" ] && diskutil eject "$DEV" >/dev/null 2>&1
   for g in com.apple.access_ssh com.apple.access_screensharing; do

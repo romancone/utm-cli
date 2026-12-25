@@ -29,13 +29,14 @@ utm-cli: a local macOS base for stock UTM on Apple Silicon, its copies and their
       --check-source         download and verify the restore image, then stop
       --repository <folder>  the utm-cli checkout with the guest assets (default: found from this executable)
 
-  utm-cli copy create <base.utm> <name> [--screen-sharing] [--key <key.pub>] [--skip-base-check]
+  utm-cli copy create <base.utm> <name> [--key <key.pub>] [--skip-base-check]
                                           a standard account on a native desktop; run again to finish an
                                           interrupted creation
   utm-cli copy start <name> [--show]
   utm-cli copy ssh <name> [command...]
   utm-cli copy credential <name>          the copy's own password, for its console or Screen Sharing
-  utm-cli copy screen <name>              Screen Sharing through an SSH forward (copies created with it)
+  utm-cli copy screen <name> [--off]      switch Screen Sharing on in the copy over SSH and open it through an SSH
+                                          forward; --off closes the forward and switches it off again
   utm-cli copy stop <name>
   utm-cli copy drop-seed <name>           detach the first-boot seed disk of a stopped copy
   utm-cli copy remove <name>
@@ -123,13 +124,13 @@ func copyCommand(_ argv: [String]) throws {
     }
     switch verb {
     case "create":
-        let a = try Arguments(rest, options: ["key"], flags: ["skip-base-check", "screen-sharing"])
-        guard a.positional.count == 2 else { throw UTMError("usage: utm-cli copy create <base.utm> <name> [--screen-sharing] [--key <key.pub>] [--skip-base-check]", code: 2) }
+        let a = try Arguments(rest, options: ["key"], flags: ["skip-base-check"])
+        guard a.positional.count == 2 else { throw UTMError("usage: utm-cli copy create <base.utm> <name> [--key <key.pub>] [--skip-base-check]", code: 2) }
         try requireUTM()
         var o = CopyManager.CreateOptions()
-        o.skipBaseCheck = a.flag("skip-base-check"); o.screenSharing = a.flag("screen-sharing"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
+        o.skipBaseCheck = a.flag("skip-base-check"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
         let r = try copies.create(base: URL(fileURLWithPath: a.positional[0]), name: a.positional[1], options: o)
-        say("created \(r.name) (\(r.id)), Screen Sharing \(r.screenSharing ? "on" : "off"), with its own UTM identifier, hardware address and Apple machine identifier; state in \(copies.directory(r.name).path)")
+        say("created \(r.name) (\(r.id)), with its own UTM identifier, hardware address and Apple machine identifier; state in \(copies.directory(r.name).path)")
     case "start":
         let a = try Arguments(rest, options: [], flags: ["show"])
         let name = try one(a)
@@ -145,7 +146,10 @@ func copyCommand(_ argv: [String]) throws {
         throw UTMError("cannot run ssh: \(String(cString: strerror(errno)))")
     case "credential": print(try copies.credential(try one(try Arguments(rest, options: [], flags: []))))
     case "screen":
-        let name = try one(try Arguments(rest, options: [], flags: []))
+        let a = try Arguments(rest, options: [], flags: ["off"])
+        let name = try one(a)
+        if a.flag("off") { say("\(name): \(try copies.setScreenSharing(name, on: false))"); break }
+        say("\(name): \(try copies.setScreenSharing(name, on: true))")
         let port = try copies.openScreenTunnel(name)
         say("\(name): Screen Sharing on 127.0.0.1:\(port) (user \(CopyManager.login); password: utm-cli copy credential \(name))")
         runner.run("/usr/bin/open", ["vnc://\(CopyManager.login)@127.0.0.1:\(port)"])

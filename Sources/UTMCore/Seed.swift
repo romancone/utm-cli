@@ -1,18 +1,18 @@
 import Foundation
 
-/// The first-boot seed of a copy: five lines of data. The guest reads them and owns every action. Every copy is the
-/// same macOS base with a standard account and a native desktop; the one choice is whether Screen Sharing is on.
+/// The first-boot seed of a copy: four lines of data. The guest reads them and owns every action. Every copy is the
+/// same macOS base with a standard account and a native desktop; the seed only says which copy this is.
 /// The rules are the ones the guest's reader (builder/macos/guest/seed.sh) applies.
 public struct Seed: Equatable {
     public static let volumeName = "UTMSEED"
     public static let fileName = "first-boot.seed"
-    public let instanceID: String, hostname: String, screenSharing: Bool, publicKey: String
+    public let instanceID: String, hostname: String, publicKey: String
 
-    public init(hostname: String, screenSharing: Bool, publicKey: String, instanceID: String = UUID().uuidString.lowercased()) throws {
+    public init(hostname: String, publicKey: String, instanceID: String = UUID().uuidString.lowercased()) throws {
         guard Names.valid(hostname) else { throw UTMError("use a host name of 1 to 63 lower-case letters, digits or hyphens: \(hostname)", code: 2) }
         guard let key = Seed.plainKey(publicKey) else { throw UTMError("a copy needs one plain Ed25519 public key, without options", code: 2) }
         guard Names.uuid(instanceID) else { throw UTMError("an instance identifier is a lower-case UUID: \(instanceID)", code: 2) }
-        self.instanceID = instanceID; self.hostname = hostname; self.screenSharing = screenSharing; self.publicKey = key
+        self.instanceID = instanceID; self.hostname = hostname; self.publicKey = key
     }
     /// "ssh-ed25519 <68 base64 characters>" with an optional comment, which is dropped. The characters must be a
     /// real key in SSH's wire form: the name "ssh-ed25519" and 32 bytes, each behind its length. Anything else is
@@ -27,7 +27,7 @@ public struct Seed: Equatable {
         guard Array(bytes[0..<4]) == [0, 0, 0, 11], Array(bytes[4..<15]) == name, Array(bytes[15..<19]) == [0, 0, 0, 32] else { return nil }
         return fields.prefix(2).joined(separator: " ")
     }
-    public var document: String { "utm-seed-v1\n\(instanceID)\n\(hostname)\nscreen-sharing=\(screenSharing ? "on" : "off")\n\(publicKey)\n" }
+    public var document: String { "utm-seed-v1\n\(instanceID)\n\(hostname)\n\(publicKey)\n" }
 
     /// An ISO 9660 image named UTMSEED holding the one document.
     public func writeImage(to iso: URL, scratch: URL, runner: CommandRunner) throws {

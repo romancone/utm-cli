@@ -1,5 +1,6 @@
 #!/bin/bash
-# utm-base-desktop enable|disable|status|autologin on|autologin off   (root; vmuser runs it through sudo)
+# utm-base-desktop enable|disable|status|autologin on|autologin off   (root)
+# A copy's account may run enable, disable and status through sudo, and nothing else (see prepare.sh).
 #   enable      Screen Sharing on, for the copy's account only. The base was sealed with the macOS permission
 #               already granted, or the person at the guest grants it once (see docs/macos-image-builder.md).
 #               The service is started only while the guest firewall is loaded; otherwise the switch is recorded
