@@ -83,22 +83,25 @@ public struct BundleConfig {
     public mutating func setResources(cpuCores: Int, memoryMiB: Int) {
         var sys = dict("System"); sys["CPUCount"] = cpuCores; sys["MemorySize"] = memoryMiB; plist["System"] = sys
     }
-    /// One entry for every forwarded TCP port of the first adapter: the address and port on the Mac, the port in the guest.
+    /// One entry for every forwarded port of every adapter: the address and port on the Mac, the port in the guest.
     public struct Forward: Equatable {
         public let hostAddress: String, hostPort: Int, guestPort: Int
         public init(hostAddress: String, hostPort: Int, guestPort: Int) { self.hostAddress = hostAddress; self.hostPort = hostPort; self.guestPort = guestPort }
     }
     public var forwards: [Forward] {
-        let first = (plist["Network"] as? [[String: Any]] ?? []).first ?? [:]
-        return (first["PortForward"] as? [[String: Any]] ?? []).map {
-            Forward(hostAddress: $0["HostAddress"] as? String ?? "", hostPort: $0["HostPort"] as? Int ?? 0, guestPort: $0["GuestPort"] as? Int ?? 0)
+        (plist["Network"] as? [[String: Any]] ?? []).flatMap { adapter in
+            (adapter["PortForward"] as? [[String: Any]] ?? []).map {
+                Forward(hostAddress: $0["HostAddress"] as? String ?? "", hostPort: $0["HostPort"] as? Int ?? 0, guestPort: $0["GuestPort"] as? Int ?? 0)
+            }
         }
     }
     /// The one way into an emulated-network guest: its SSH port on a loopback port of the Mac. An empty host
-    /// address would open the port to the network, so the address is always written.
+    /// address would open the port to the network, so the address is always written. Every other forward, on
+    /// any adapter, is removed: nothing a bundle brought along stays open.
     public mutating func setLoopbackSSHForward(hostPort: Int) throws {
         var nets = plist["Network"] as? [[String: Any]] ?? []
         guard !nets.isEmpty, (nets[0]["Mode"] as? String) == "Emulated" else { throw UTMError(.incompatible, "the bundle's first network adapter is not an emulated one; a port cannot be forwarded to it") }
+        for k in nets.indices where nets[k]["PortForward"] != nil || k == 0 { nets[k]["PortForward"] = [[String: Any]]() }
         nets[0]["PortForward"] = [["Protocol": "TCP", "HostAddress": "127.0.0.1", "HostPort": hostPort, "GuestPort": 22]]
         plist["Network"] = nets
     }

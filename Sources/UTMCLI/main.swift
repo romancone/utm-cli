@@ -45,7 +45,8 @@ Instances
 Bases
   utm-cli base get <base>                      download, verify and unpack a published Ubuntu base
   utm-cli base verify <base | bundle.utm> [--quick]
-  utm-cli build macos --base <base> --output <folder> [options]        pins read from the catalog
+  utm-cli build macos --base <base> --output <folder> [options]        pins read from the catalog; the checkout
+                                                                       must be at the builder commit it pins
   utm-cli build macos --restore-url <url> --build <build> --sha256 <hex> --revision <rN> --output <folder> [options]
       --restore-url <url>    macOS restore image (UniversalMac_*_Restore.ipsw) published by Apple
       --build <build>        macOS build of that image, e.g. 26C62; checked against the installed guest
@@ -91,11 +92,11 @@ func buildCommand(_ argv: [String]) throws {
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
     // The inputs are explicit values either way: named on the command line, or read from the catalog's pins
     // for one base and then handed to the same builder. The builder itself never reads a catalog.
-    var pinned: (restore: RestoreSource, config: URL, revision: String)?
+    var pinned: (restore: RestoreSource, config: URL, revision: String, builder: String)?
     if let id = a.value("base") {
         for k in ["restore-url", "build", "sha256", "config", "revision"] where a.value(k) != nil { throw UTMError("--base reads \(k) from the catalog; do not give --\(k) as well", code: 2) }
         let inputs = try Session().catalog(a).macosBuildInputs(id)
-        pinned = (try RestoreSource(url: inputs.source.url, build: inputs.source.build, sha256: inputs.source.sha256), inputs.config, try BasePin(id: id).revision)
+        pinned = (try RestoreSource(url: inputs.source.url, build: inputs.source.build, sha256: inputs.source.sha256), inputs.config, try BasePin(id: id).revision, inputs.source.builder_commit)
         say("\(id): restore image \(inputs.source.build), builder pinned at \(inputs.source.builder_commit)")
     }
     let restore = try pinned?.restore ?? RestoreSource(url: try a.required("restore-url"), build: try a.required("build"), sha256: try a.required("sha256"))
@@ -109,6 +110,14 @@ func buildCommand(_ argv: [String]) throws {
         return
     }
     let repository = try findRepository(a.value("repository"))
+    // A base of the catalog is the product of one exact builder. Another checkout would build a base that the
+    // catalog's pins then do not match, so it is refused before anything is installed.
+    if let pinned {
+        let own = BuilderRevision.read(repository: repository, runner: runner)
+        guard own.commit == pinned.builder, own.uncommitted == 0 else {
+            throw UTMError(.incompatible, "the catalog pins this base to the builder at \(pinned.builder); this checkout is at \(own.commit ?? "no commit")\((own.uncommitted ?? 0) > 0 ? " with uncommitted changes" : ""). Check out that commit of utm-cli and build there, or name the inputs yourself with --restore-url, --build, --sha256 and --revision")
+        }
+    }
     let configFile = pinned?.config ?? a.value("config").map { URL(fileURLWithPath: $0).standardizedFileURL } ?? repository.appendingPathComponent("builder/macos/build.toml")
     func number(_ k: String, _ d: Int) throws -> Int {
         guard let v = a.value(k) else { return d }

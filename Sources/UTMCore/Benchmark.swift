@@ -64,7 +64,8 @@ public enum Statistics {
 }
 
 /// Reads how busy the Mac's GPU is, from the system's own registry. Sampled on the host, because that is where
-/// the work of either guest's GPU path ends up.
+/// the work of either guest's GPU path ends up. It calls the runner from a thread of its own while the caller's
+/// thread uses the same runner, so a runner given to a benchmark must be safe to call from two threads.
 public final class GPUSampler {
     public static let source = "ioreg AGXAccelerator Device Utilization %, every 0.5 s on the host"
     let runner: CommandRunner
@@ -115,8 +116,20 @@ public extension CopyManager {
         guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { throw UTMError(.state, "\(name) is not running; start it first") }
         let session = found.session
         if r.address != found.address { r.address = found.address; try save(r) }
+        // The patterns are read before any work is done in the guest.
+        let patterns: [(String, NSRegularExpression)] = try request.evidence.map {
+            guard let re = try? NSRegularExpression(pattern: $0) else { throw UTMError(.invalidInput, "not a pattern: \($0)", code: 2) }
+            return ($0, re)
+        }
         if let responses { try Files.makeDirectory(responses, mode: 0o755) }
         var failures: [String] = []
+        // What is measured must be what the plan says: settings that were changed and not yet taken by the guest
+        // would be recorded as the workload without having run.
+        if !applicationIsCurrent(r) { failures.append("the instance's settings were changed and its guest has not taken them yet; start it again before measuring") }
+        func keep(_ data: Data, _ file: String) {
+            guard let responses else { return }
+            do { try data.write(to: responses.appendingPathComponent(file)) } catch { failures.append("\(file) could not be written: \(error.localizedDescription)") }
+        }
 
         var artifacts: [String: String] = [:]
         for path in request.artifacts {
@@ -144,7 +157,7 @@ public extension CopyManager {
             guard tail.count == 2, let status = Int(tail[0]), let seconds = Double(tail[1].replacingOccurrences(of: ",", with: ".")) else {
                 failures.append("\(phase) request \(index): the client's status line is not understood"); return nil
             }
-            if let responses { try? body.write(to: responses.appendingPathComponent("\(phase)-\(index).json")) }
+            keep(body, "\(phase)-\(index).json")
             if !(200..<300).contains(status) { failures.append("\(phase) request \(index) was answered with HTTP \(status)") }
             let metrics = CopyManager.numbers(in: body, key: request.metrics)
             if request.metrics != nil, metrics.isEmpty, (200..<300).contains(status) { failures.append("\(phase) request \(index): the answer has no numbers under \"\(request.metrics!)\"") }
@@ -156,6 +169,7 @@ public extension CopyManager {
         sampler.start()
         for i in 1...max(1, request.warmRuns) { if let w = send("warm", i) { runs.append(w) } }
         let gpu = sampler.stop()
+        if gpu == nil { failures.append("the load of the Mac's GPU could not be read during the warm runs") }
 
         let warm = runs.filter { $0.phase == "warm" && (200..<300).contains($0.httpStatus) }
         var medians: [String: Double] = [:]
@@ -165,13 +179,15 @@ public extension CopyManager {
         var evidence: [String: [String]] = [:]
         if !request.evidence.isEmpty {
             let log = session.run(r.kind == .ubuntu ? "cd .local/share/utm-cli/application 2>/dev/null && docker compose logs --no-color 2>&1" : "cat Library/Logs/utm-base-app.log", timeout: 120)
-            let lines = (log.status == nil ? "" : log.output).split(separator: "\n").map(String.init)
-            if let responses { try? Data(lines.joined(separator: "\n").utf8).write(to: responses.appendingPathComponent("application.log")) }
-            for pattern in request.evidence {
-                guard let re = try? NSRegularExpression(pattern: pattern) else { throw UTMError(.invalidInput, "not a pattern: \(pattern)", code: 2) }
-                evidence[pattern] = Array(lines.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }.suffix(20))
-                if evidence[pattern]?.isEmpty == true { failures.append("no line of the application log matches \(pattern)") }
-            }
+            if case .exited(0, let text, _) = log {
+                // Only what the application wrote is evidence: never the words of a command that failed.
+                let lines = text.split(separator: "\n").map(String.init)
+                keep(Data(lines.joined(separator: "\n").utf8), "application.log")
+                for (pattern, re) in patterns {
+                    evidence[pattern] = Array(lines.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }.suffix(20))
+                    if evidence[pattern]?.isEmpty == true { failures.append("no line of the application log matches \(pattern)") }
+                }
+            } else { failures.append("the application log could not be read (\(log.output)); no evidence was taken from it") }
         }
         var memory: [String: String] = [:]
         let facts = r.kind == .ubuntu ? "grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo | tr -s ' '" : "sysctl -n hw.memsize vm.swapusage; vm_stat | sed -n '2,6p' | tr -s ' '"

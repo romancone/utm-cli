@@ -54,7 +54,11 @@ final class MemoryRegistry: IdentityRegistry {
         return b
     }
     func bindings() throws -> [IdentityBinding] { Array(kept.values) }
-    func release(_ name: String) throws { kept.removeValue(forKey: name) }
+    var releaseFails = false
+    func release(_ name: String) throws {
+        if releaseFails { throw UTMError(.other, "the registry is not reachable") }
+        kept.removeValue(forKey: name)
+    }
 }
 
 /// The consumer's command runner. Host tools run for real and are recorded. The guest is a stand-in: `nc` and
@@ -80,7 +84,7 @@ final class GuestRunner: CommandRunner {
             guard let guest = running(port: port), let command = arguments.last else { return ProcessResult(status: 255, stderr: "Connection refused") }
             guestCommands.append(command)
             if command.contains("cloud-init status") { return ProcessResult(status: 0, stdout: "status: done\n") }
-            if command.contains("cloud-init query instance-id") { return ProcessResult(status: 0, stdout: "\(guest.binding.instanceID)\n\(guest.binding.name)\n1\n") }
+            if command.contains("cloud-init query v1.instance_id") { return ProcessResult(status: 0, stdout: "\(guest.binding.instanceID)\n\(guest.binding.name)\n1\n") }
             if command.contains("poweroff") { if guestShutsDown { adapter.machines[guest.id]?.status = "stopped" }; return ProcessResult(status: 0) }
             if command.contains("df -Pk") { return ProcessResult(status: 0, stdout: "/dev/vda1 23284224 2818404 20465820 13% /\n") }
             if command.contains("vulkaninfo") { return ProcessResult(status: 0, stdout: "deviceName = llvmpipe (LLVM 21, 128 bits)\ndeviceType = PHYSICAL_DEVICE_TYPE_CPU\n") }

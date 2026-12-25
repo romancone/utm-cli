@@ -224,10 +224,16 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
     case "list":
         let a = try Arguments(argv, options: [], flags: ["json"])
         guard a.positional.isEmpty else { throw UTMError("usage: utm-cli list [--json]", code: 2) }
-        let names = s.copies.all().map(\.name)
-        let seen = try names.map { try s.copies.observe($0) }
+        // The records are listed whatever UTM says: if it cannot be asked, the power of each is unknown and the
+        // reason is reported once, apart from the list.
+        var unasked: String?
+        let seen: [Observation] = try s.copies.all().map { r in
+            if unasked == nil { do { return try s.copies.observe(r.name) } catch { unasked = "\(error)" } }
+            return try s.copies.recorded(r.name)
+        }
         if a.flag("json") { try printJSON(seen) }
         else { for o in seen { print("\(o.name)\t\(o.guest.rawValue)\t\(o.recorded == "ready" ? o.power : "creation interrupted")\t\(o.base)\t\(o.application ?? "-")\t\(o.id)") } }
+        if let unasked { say("UTM could not be asked, so the power of the instances is unknown: \(unasked)") }
         _ = try s.copies.entries()       // a folder that cannot be listed is an error, not an empty list
         for name in s.copies.unreadable() { say("\(s.copies.directory(name).path): its record cannot be read; nothing is created or started until it is repaired or removed") }
     case "ssh":

@@ -34,6 +34,10 @@ import UTMCore
         // The extracted bundle is sealed and described by a record next to it; verifying it again reads every file.
         let again = try host.verifier.verifyLocal(bundle: host.base.bundleURL, pin: Scratch.pin)
         #expect(again.treeSHA256 == host.base.treeSHA256)
+        // The base found again is the same base: the same pin and so the same plan as right after extraction.
+        #expect(again.pin == host.base.pin)
+        let later = try Planner.plan(name: "demo", base: again, baseResources: host.baseResources, hostCores: 8, hostMemoryMiB: 16384)
+        #expect(later.digest == (try Planner.plan(name: "demo", base: host.base, baseResources: host.baseResources, hostCores: 8, hostMemoryMiB: 16384).digest))
         #expect(FileManager.default.isWritableFile(atPath: host.base.bundleURL.appendingPathComponent("Data/disk.qcow2").path) == false)
     }
     @Test func aBadDigestIsRejectedAndNothingIsExtracted() throws {
@@ -275,6 +279,18 @@ import UTMCore
         #expect(!FileManager.default.fileExists(atPath: host.manager.directory("one").path) && FileManager.default.fileExists(atPath: host.manager.directory("two").path))
         #expect(try Digest.tree(host.base.bundleURL).digest == before)
         #expect(try Data(contentsOf: external) == Data("external data".utf8))
+    }
+    @Test func aRemovalStaysRetryableUntilTheRegistryReleasedTheIdentity() throws {
+        let host = try Host()
+        let record = try host.create("demo")
+        host.registry.releaseFails = true
+        #expect(kind { try host.manager.remove("demo") } == .other)
+        // The machine is gone, but the record and the identity are both still there, so nothing can inherit it.
+        #expect(host.adapter.machines[record.id] == nil && host.registry.kept["demo"] != nil)
+        #expect(try host.manager.load("demo").id == record.id)
+        host.registry.releaseFails = false
+        try host.manager.remove("demo")
+        #expect(host.registry.kept.isEmpty && !FileManager.default.fileExists(atPath: host.manager.directory("demo").path))
     }
     @Test func discoveryAndReconciliationReportAndChangeNothing() throws {
         let host = try Host()

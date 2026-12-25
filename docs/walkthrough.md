@@ -66,13 +66,19 @@ Ubuntu's first boot installs no updates. `--package-update` refreshes the packag
 
 ## 4. A macOS VM
 
-A macOS base is not offered as a download. Build it once on your Mac, about 40 minutes with one step at the VM's window ([details](macos-image-builder.md)):
+A macOS base is not offered as a download. Build it once on your Mac, about 40 minutes with one step at the VM's window. The catalog pins the base to one exact builder commit, so build it with that commit as [the recipes' guide](https://github.com/romancone/utm-recipes/blob/main/docs/build-macos.md) shows, and write it below your data folder, where `create` looks for it:
 
-```bash
-utm-cli build macos --base macos-27-arm64-r1 --output ~/utm-data/images/macos-27-arm64/r1
+```text
+${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/<any folder>/macos-27-arm64-r1.utm
 ```
 
-If Apple no longer lists the pinned restore image, add `--no-publisher-check`. Then:
+When a checkout of utm-cli is at the commit the catalog pins, one command reads the pins and builds. Run it with the program inside that checkout, which is where the builder finds its guest files:
+
+```bash
+.build/release/utm-cli build macos --base macos-27-arm64-r1 --output "${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/r1"
+```
+
+At any other commit it stops and says which commit the catalog wants. If Apple no longer lists the pinned restore image, add `--no-publisher-check`. Then:
 
 ```bash
 utm-cli create mac --base macos-27-arm64-r1
@@ -89,13 +95,14 @@ utm-cli status lab
 utm-cli list
 utm-cli stop lab
 utm-cli restart lab
+utm-cli stop lab
 utm-cli remove lab
 ```
 
 - **`status`** reports seven things, each on its own: power, connectivity, SSH, storage, service, acceleration and benchmark. `untested` means the check could not be made, which is not a failure. Acceleration must name `Virtio-GPU Venus` in Ubuntu and a passing Metal capability probe in macOS.
 - **`stop`** asks the guest to shut down and reports success only once UTM shows it stopped. If the guest does not shut down, `stop` fails and the VM keeps running; `stop --force` may then cut its power.
 - **`restart`** stops, waits for the confirmed stop and starts. A VM keeps its identity, its disk and its data across restarts, and its first boot never runs again.
-- **`start`** on a running VM and **`stop`** on a stopped one succeed and change nothing.
+- **`stop`** on a stopped VM succeeds and changes nothing. **`start`** on a running VM starts nothing; if the VM has an application, it is handed to the guest when that has not happened yet, and in Ubuntu Docker Compose is asked to bring it up again, which can fail like any application start.
 - **`remove`** deletes a stopped VM and its disk. The base, your models on the Mac and other VMs stay.
 - **`create`** again with the same name and the same options finishes a creation that was interrupted, or finds the finished VM. Other options under the same name are refused.
 

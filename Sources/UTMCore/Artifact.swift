@@ -209,6 +209,10 @@ public struct ArtifactVerifier {
         try compatible(pin, config: try BundleConfig(bundle: extracted), bundle: extracted)
         // Moved into place while it is still writable (a read-only folder cannot be moved), then sealed and read.
         guard rename(extracted.path, bundle.path) == 0 else { throw UTMError("cannot move the extracted bundle to \(bundle.path): \(String(cString: strerror(errno)))") }
+        // From here the bundle is in its place without its record. A failure takes it away again, so the next
+        // try finds nothing half made.
+        var sealed = false
+        defer { if !sealed { OwnedDirectory(url: bundle).remove() } }
         Files.setWritable(bundle, false)
         let tree = try Digest.tree(bundle)
         // The record holds what the base is, whatever the caller pinned: the digests of its archive and its inputs.
@@ -218,6 +222,7 @@ public struct ArtifactVerifier {
                                     manifestSHA256: checked.manifestSHA256, builderCommit: checked.manifest.builder.commit, recipeCommit: checked.manifest.recipe.commit,
                                     compared: checked.compared, notCompared: checked.notCompared)
         try Files.writeJSON(verified, to: VerifiedBase.recordURL(forBundle: bundle), mode: 0o444)
+        sealed = true
         return verified
     }
 
@@ -225,7 +230,8 @@ public struct ArtifactVerifier {
 
     /// A local base: an extracted Ubuntu bundle with the record of its verification, or a macOS bundle with the
     /// manifest of its build. With `deep` every file of the bundle is read and compared; without it the records
-    /// and pins are compared and the bundle is taken to be what they describe.
+    /// and pins are compared and the bundle is taken to be what they describe. The pin of the result holds the
+    /// base's own recorded values; `compared` and `notCompared` say what the caller's pin covered.
     public func verifyLocal(bundle: URL, pin: BasePin? = nil, deep: Bool = true) throws -> VerifiedBase {
         let bundle = bundle.standardizedFileURL
         guard Files.exists(bundle.appendingPathComponent("config.plist")) else { throw UTMError(.missingData, "not a UTM bundle: \(bundle.path)") }
@@ -250,11 +256,15 @@ public struct ArtifactVerifier {
                 try equal("source image SHA-256", pin.sourceSHA256, found.pin.sourceSHA256 ?? "", &compared, &missing)
                 try equal("build cloud-init SHA-256", pin.cloudInitSHA256, found.pin.cloudInitSHA256 ?? "", &compared, &missing)
             } else { missing = found.notCompared }
-            verified = VerifiedBase(pin: pin ?? found.pin, origin: .downloadedArchive, bundle: bundle.path, treeSHA256: found.treeSHA256, archiveSHA256: found.archiveSHA256,
+            // The pin of the result is what the base is, as recorded, whatever the caller pinned: the same
+            // base gives the same plan however it was named.
+            verified = VerifiedBase(pin: found.pin, origin: .downloadedArchive, bundle: bundle.path, treeSHA256: found.treeSHA256, archiveSHA256: found.archiveSHA256,
                                     manifestSHA256: found.manifestSHA256, builderCommit: found.builderCommit, recipeCommit: found.recipeCommit, compared: compared, notCompared: missing)
         case .macos:
             let manifest = try BaseManifest.load(forBundle: bundle)
-            let own = BasePin(os: .macos, release: manifest.release, arch: manifest.arch, revision: manifest.revision)
+            var own = BasePin(os: .macos, release: manifest.release, arch: manifest.arch, revision: manifest.revision)
+            own.restoreBuild = manifest.source.build; own.restoreSHA256 = manifest.source.sha256
+            own.builderCommit = manifest.builder.commit; own.buildConfigSHA256 = manifest.config.sha256
             guard manifest.os == "macos", manifest.bundle.name == bundle.lastPathComponent else { throw UTMError(.invalidInput, "the manifest next to \(bundle.lastPathComponent) is not of this bundle") }
             var compared: [String] = [], missing: [String] = []
             if let pin {
@@ -265,7 +275,7 @@ public struct ArtifactVerifier {
                 try equal("build.toml SHA-256", pin.buildConfigSHA256, manifest.config.sha256, &compared, &missing)
             } else { missing = ["restore image build", "restore image SHA-256", "builder commit", "build.toml SHA-256"] }
             let manifestDigest = try Digest.sha256(BaseManifest.url(forBundle: bundle))
-            verified = VerifiedBase(pin: pin ?? own, origin: .localBuild, bundle: bundle.path, treeSHA256: manifest.bundle.tree_sha256, archiveSHA256: nil,
+            verified = VerifiedBase(pin: own, origin: .localBuild, bundle: bundle.path, treeSHA256: manifest.bundle.tree_sha256, archiveSHA256: nil,
                                     manifestSHA256: manifestDigest, builderCommit: manifest.builder.commit, recipeCommit: manifest.config.source_repository_commit,
                                     compared: compared, notCompared: missing)
         }

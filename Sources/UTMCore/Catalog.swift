@@ -13,7 +13,23 @@ public struct EnvFile: Equatable {
         guard !t.hasPrefix("#"), let eq = t.firstIndex(of: "=") else { return nil }
         let key = String(t[..<eq]).trimmingCharacters(in: .whitespaces)
         guard validKey(key) else { return nil }
-        return (key, String(t[t.index(after: eq)...]))
+        return (key, unquoted(String(t[t.index(after: eq)...])))
+    }
+    /// The value an environment line stands for: without the quotes around it, and in double quotes without
+    /// the backslash before a quote, a backslash or a dollar sign.
+    static func unquoted(_ raw: String) -> String {
+        let v = raw.trimmingCharacters(in: .whitespaces)
+        guard v.count >= 2, let q = v.first, q == v.last, q == "\"" || q == "'" else { return v }
+        let inner = String(v.dropFirst().dropLast())
+        guard q == "\"" else { return inner }
+        var out = "", escaped = false
+        for c in inner {
+            if escaped { if !"\"\\$".contains(c) { out.append("\\") }; out.append(c); escaped = false }
+            else if c == "\\" { escaped = true }
+            else { out.append(c) }
+        }
+        if escaped { out.append("\\") }
+        return out
     }
     /// The declared keys with their values, in the order of the file.
     public var entries: [(key: String, value: String)] { text.split(separator: "\n", omittingEmptySubsequences: false).compactMap(EnvFile.assignment) }
@@ -87,7 +103,8 @@ public struct ApplicationRecipe: Codable, Equatable {
     /// The variables a Compose file reads: `${NAME}`, `${NAME:-default}`, `${NAME:?message}` and `$NAME`. `$$` is a literal dollar.
     public static func interpolated(_ compose: String) -> [String] {
         var out: [String] = []
-        let text = compose.replacingOccurrences(of: "$$", with: "")
+        // An escaped dollar becomes a separator, so what stood on its two sides is not read as one name.
+        let text = compose.replacingOccurrences(of: "$$", with: "\u{0}")
         guard let re = try? NSRegularExpression(pattern: "\\$\\{([A-Za-z_][A-Za-z0-9_]*)|\\$([A-Za-z_][A-Za-z0-9_]*)") else { return out }
         for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             for g in 1...2 { if let r = Range(m.range(at: g), in: text), !out.contains(String(text[r])) { out.append(String(text[r])) } }

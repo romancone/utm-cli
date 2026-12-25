@@ -295,7 +295,7 @@ public final class CopyManager {
                                 baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil,
                                 seedDrive: binding.seedDrive, suppliedKey: options.publicKey?.standardizedFileURL.path,
                                 guest: guest, sshPort: binding.sshPort, plan: plan)
-            do { try save(record) } catch { OwnedDirectory(url: folder).remove(); try? registry.release(name); throw error }
+            do { try save(record) } catch { try? registry.release(name); OwnedDirectory(url: folder).remove(); throw error }
         } else {
             record = try load(name)
             try sameInputs(record, plan: plan, base: base, baseIdentity: baseIdentity, key: options.publicKey)
@@ -402,7 +402,7 @@ public final class CopyManager {
             }
             do {
                 if adapterAsked { try discard(record) }
-                else { try OwnedDirectory(url: folder).removeOrThrow(); try registry.release(name) }
+                else { try registry.release(name); try OwnedDirectory(url: folder).removeOrThrow() }
             } catch let cleanup {
                 throw UTMError("\(error). What the creation made could not be removed (\(cleanup)); the record of \(name) is kept in \(folder.path), so it can be removed with: utm-cli copy remove \(name)", code: code, kind: kind)
             }
@@ -426,8 +426,9 @@ public final class CopyManager {
             if earlier.firstBoot != plan.firstBoot { differs.append("first-boot options") }
             throw UTMError(.conflictingInputs, "\(what) was for other inputs (\(differs.isEmpty ? "plan" : differs.joined(separator: ", "))). \(hint)")
         }
-        if let earlier = record.plan, record.state == .ready, earlier.settings != plan.settings {
-            throw UTMError(.conflictingInputs, "\(what) has other application settings; change them with: utm-cli configure \(record.name)")
+        if let earlier = record.plan, earlier.settings != plan.settings {
+            throw UTMError(.conflictingInputs, unfinished ? "\(what) was for other application settings. \(hint)"
+                                                          : "\(what) has other application settings; change them with: utm-cli configure \(record.name)")
         }
         if let given = key?.standardizedFileURL.path, given != record.suppliedKey {
             throw UTMError(.conflictingInputs, "\(what) was started with \(record.suppliedKey.map { "the key \($0)" } ?? "a key of its own"); it is finished with that one")
@@ -449,9 +450,10 @@ public final class CopyManager {
             try vm.delete(r.id)
             guard try ownedMachine(r) == nil else { throw UTMError("UTM still lists the machine \(r.id) of \(r.name) after deleting it") }
         }
-        try OwnedDirectory(url: directory(r.name)).removeOrThrow()
-        // The name is free again, and a replacement gets an identity of its own.
+        // The identity is released while the record still names the instance: if the registry fails, the
+        // removal can be tried again, and a later instance of the name never inherits this identity.
         try registry.release(r.name)
+        try OwnedDirectory(url: directory(r.name)).removeOrThrow()
     }
 
     /// The hardware identity of the machine as UTM holds it, read from the bundle UTM registered, must be the one
@@ -571,7 +573,7 @@ public final class CopyManager {
             // cloud-init reports when the first boot is over; its exit status also says whether it went well.
             let status = session.run("cloud-init status --wait", timeout: 900)
             guard status.stdout.contains("status: done") else { throw UTMError(.guest, "the first boot of \(name) did not finish: \(status.output)") }
-            let facts = try session.require("reading the first-boot result of \(name)", "cloud-init query instance-id; hostname; ls /var/lib/cloud/instances | wc -l").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            let facts = try session.require("reading the first-boot result of \(name)", "cloud-init query v1.instance_id && hostname && ls /var/lib/cloud/instances | wc -l").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
             guard facts.count == 3 else { throw UTMError(.guest, "the first-boot result of \(name) is not understood: \(facts)") }
             guard facts[2] == "1" else { throw UTMError(.identityConflict, "\(name) holds \(facts[2]) first-boot instances; its first boot ran more than once") }
             seen = (facts[0], facts[1])
@@ -661,6 +663,13 @@ public final class CopyManager {
                            base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent,
                            application: r.plan?.application?.id, address: r.address, sshPort: r.sshPort)
     }
+    /// One instance as its record alone shows it, for when the adapter cannot be asked: its power is "unknown".
+    public func recorded(_ name: String) throws -> Observation {
+        let r = try load(name)
+        return Observation(name: r.name, id: r.id, guest: r.kind, recorded: r.state.rawValue, power: "unknown", identity: "unreadable: the adapter was not asked",
+                           base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent,
+                           application: r.plan?.application?.id, address: r.address, sshPort: r.sshPort)
+    }
     /// Every machine the adapter holds, with the instance that owns it where one does. A machine nobody here
     /// made is listed and left alone: finding it says nothing about what it is.
     public func discover() throws -> [(machine: VMInfo, instance: String?)] {
@@ -690,7 +699,7 @@ public final class CopyManager {
     func applyApplication(_ r: inout CopyRecord, session: GuestSSH, force: Bool = false) throws -> String {
         guard let plan = r.plan, let app = plan.application, let env = try plan.environment() else { return "none" }
         let folder = directory(r.name).appendingPathComponent("application")
-        let digest = Digest.sha256(Data((app.files.map { "\($0.sha256)  \($0.name)\n" }.joined() + env.text).utf8))
+        let digest = CopyManager.applicationDigest(app, env)
         let changed = force || r.applied != digest
         let remote = ".local/share/utm-cli/application"
         if changed {
@@ -700,6 +709,9 @@ public final class CopyManager {
                 }
             }
             try Files.write(env.text, to: directory(r.name).appendingPathComponent("application.env"))
+            // What the guest holds is unknown from here until the new files are in place and taken: the mark of
+            // the last hand-over goes first, so a failure in between is never mistaken for that state.
+            if r.applied != nil { r.applied = nil; try save(r) }
             try session.require("making the application folder", "rm -rf \(remote) && mkdir -p \(remote) && chmod 700 \(remote)")
             for f in app.files where f.name != ".env.example" { try session.copy(folder.appendingPathComponent(f.name), to: "\(remote)/\(f.name)") }
             try session.copy(directory(r.name).appendingPathComponent("application.env"), to: "\(remote)/.env")
@@ -714,6 +726,16 @@ public final class CopyManager {
         }
         r.applied = digest; try save(r)
         return changed ? "applied" : "started again, unchanged"
+    }
+    /// One digest for what is handed to a guest: the recipe's files and the environment file.
+    static func applicationDigest(_ app: ApplicationRecipe, _ env: EnvFile) -> String {
+        Digest.sha256(Data((app.files.map { "\($0.sha256)  \($0.name)\n" }.joined() + env.text).utf8))
+    }
+    /// Whether the instance's current settings are the ones its guest was last given.
+    func applicationIsCurrent(_ r: CopyRecord) -> Bool {
+        guard let plan = r.plan, let app = plan.application else { return true }
+        guard let env = try? plan.environment() else { return false }
+        return r.applied == CopyManager.applicationDigest(app, env)
     }
     /// Keeps the files of the plan's application with the instance, so later starts need no catalog.
     public func keepApplication(_ name: String, from folder: URL) throws {
@@ -734,7 +756,14 @@ public final class CopyManager {
     public func configure(_ name: String, set changes: [String: String?]) throws -> (settings: [String: String], applied: String) {
         var r = try ready(name)
         guard var plan = r.plan, let app = plan.application else { throw UTMError(.state, "\(name) has no application: there is nothing to configure") }
-        for (k, v) in changes { if let v { plan.settings[k] = v } else { plan.settings.removeValue(forKey: k) } }
+        for (k, v) in changes {
+            guard EnvFile.validKey(k) else { throw UTMError(.invalidInput, "\(k) is not a variable name", code: 2) }
+            if let v { plan.settings[k] = v }
+            else {
+                guard app.declared.isEmpty || app.declared.contains(k) else { throw UTMError(.invalidInput, "\(k) is not a setting of \(app.id); it declares \(app.declared.joined(separator: ", "))", code: 2) }
+                plan.settings.removeValue(forKey: k)
+            }
+        }
         _ = try app.environment(overrides: plan.settings)
         r.plan = plan; try save(r)
         guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { return (plan.settings, "kept for the next start") }

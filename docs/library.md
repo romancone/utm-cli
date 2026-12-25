@@ -36,7 +36,9 @@ swift test
 | Execution | `VMAdapter` | Ten operations: `version`, `list`, `start`, `stop`, `delete`, `importBundle`, `addresses`, `removeDrive`, `registeredBundle`, `release`. Each is one operation; the core does the sequencing, waiting and checking. `BuildAdapter` adds what only an image build needs. |
 | Identities | `IdentityRegistry` | `reserveOrLoad`, `bindings`, `release`. The registry is the one place an identity is kept first, so a retry or a recovery gets the identity of the first attempt. Without one, files in the data root are used. |
 | Storage | `DataRoot` | The folder for instances' state. |
-| Processes | `CommandRunner` | Every program the core starts (`cp`, `hdiutil`, `ssh`, `ssh-keygen`, `unzip`, `zipinfo`, `nc`) goes through it, with an argument vector and no shell. |
+| Processes | `CommandRunner` | The programs the core starts and waits for (`cp`, `hdiutil`, `ssh`, `ssh-keygen`, `unzip`, `zipinfo`, `nc`) go through it, with an argument vector and no shell. It must be safe to call from two threads: a benchmark samples the GPU while it sends requests. |
+
+One program does not go through the runner: the SSH forward for a macOS copy's Screen Sharing keeps running after the call, so `openScreenTunnel` starts it with its `spawn` argument. A caller that intercepts every process passes its own `spawn` there as well.
 
 The core keeps no policy: who may do what, which instance gets the GPU, when to retry or give up, and how long an operation may take are the caller's.
 
@@ -77,7 +79,15 @@ try instances.remove("lab")
 
 ## Failures
 
-Every failure is a `UTMError` with a `kind`, a message for a person and an exit status. Decide by the kind:
+Every failure the core raises itself is a `UTMError` with a `kind`, a message for a person and an exit status. An error of the system, such as a folder that cannot be created, can pass through as it is, without a kind; treat it like `other`:
+
+```swift
+do { try instances.start("lab") }
+catch let failure as UTMError { react(to: failure.kind) }
+catch { react(to: .other) }
+```
+
+Decide by the kind:
 
 | Kind | Meaning |
 | --- | --- |

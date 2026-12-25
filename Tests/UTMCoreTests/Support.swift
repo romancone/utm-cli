@@ -5,10 +5,14 @@ import Foundation
 final class ScriptedRunner: CommandRunner {
     var handler: (String, [String]) -> ProcessResult?
     private(set) var calls: [(String, [String])] = []
+    private let lock = NSRecursiveLock()        // a benchmark calls the runner from two threads
     init(_ handler: @escaping (String, [String]) -> ProcessResult? = { _, _ in nil }) { self.handler = handler }
     func run(_ executable: String, _ arguments: [String], input: Data?, timeout: TimeInterval?, environment: [String: String]?, directory: String?) -> ProcessResult {
+        lock.lock()
         calls.append((executable, arguments))
-        if let r = handler(executable, arguments) { return r }
+        let scripted = handler(executable, arguments)
+        lock.unlock()
+        if let r = scripted { return r }
         return SystemRunner().run(executable, arguments, input: input, timeout: timeout, environment: environment, directory: directory)
     }
     func called(_ executable: String) -> Int { calls.filter { $0.0 == executable }.count }

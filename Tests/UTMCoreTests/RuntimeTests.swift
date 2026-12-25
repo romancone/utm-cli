@@ -48,6 +48,16 @@ enum Shared {
         #expect(Shared.kind { _ = try EnvFile(text: "").applying(["1BAD": "x"]) } == .invalidInput)
         #expect(Shared.kind { _ = try EnvFile(text: "").applying(["GOOD": "a\nB=c"]) } == .invalidInput)
     }
+    @Test func aQuotedValueIsReadAsWhatItStandsFor() throws {
+        let file = EnvFile(text: "A=\"two words\"\nB='single $quoted'\nC=\"a \\\"quote\\\" and \\$5\"\nD=plain\n")
+        #expect(file.value("A") == "two words" && file.value("B") == "single $quoted" && file.value("C") == "a \"quote\" and $5" && file.value("D") == "plain")
+        // Read from one file and written to another, a value stays the same value.
+        let moved = try EnvFile(text: "A=x\nC=y\n").applying(["A": file.value("A")!, "C": file.value("C")!])
+        #expect(moved.value("A") == "two words" && moved.value("C") == "a \"quote\" and $5")
+    }
+    @Test func anEscapedDollarDoesNotJoinItsNeighbours() {
+        #expect(ApplicationRecipe.interpolated("command: echo $PREFIX$$suffix $${LITERAL} ${REAL}") == ["PREFIX", "REAL"])
+    }
     @Test func composeVariablesAreReadFromInterpolation() {
         let compose = "image: x@sha256:1\nenvironment:\n  A: ${ONE:-1}\n  B: ${TWO:?needed}\n  C: $THREE\n  D: $$NOT_A_VARIABLE ${ONE}\n"
         #expect(ApplicationRecipe.interpolated(compose) == ["ONE", "TWO", "THREE"])
@@ -178,6 +188,34 @@ enum Shared {
         #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, pin: BasePin(os: .ubuntu, release: "26.04", revision: "r1")) } == .incompatible)
         #expect(Shared.kind { _ = try verifier.verifyLocal(bundle: base, pin: BasePin(os: .macos, release: "27", revision: "r2")) } == .incompatible)
     }
+    @Test func theSameBaseGivesTheSamePinHoweverItWasNamed() throws {
+        let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), verifier = ArtifactVerifier(runner: SystemRunner())
+        var partial = BasePin(os: .macos, release: "27", revision: "r1"); partial.restoreBuild = "26C62"
+        let byPath = try verifier.verifyLocal(bundle: base, deep: false), byPin = try verifier.verifyLocal(bundle: base, pin: partial, deep: false)
+        #expect(byPath.pin == byPin.pin && byPath.pin.restoreBuild == "26C62" && byPath.pin.buildConfigSHA256 != nil)
+        let resources = Resources(cpuCores: 4, memoryMiB: 6144)
+        #expect(try Planner.plan(name: "demo", base: byPath, baseResources: resources).digest == (try Planner.plan(name: "demo", base: byPin, baseResources: resources).digest))
+    }
+    @Test func forwardsOfEveryAdapterAreSeenAndOnlyTheLoopbackOneIsLeft() throws {
+        let dir = try Fixture.temporary()
+        let plist: [String: Any] = ["Backend": "QEMU", "Network": [["Mode": "Emulated", "MacAddress": "02:00:00:00:00:01"],
+                                                                 ["Mode": "Emulated", "MacAddress": "02:00:00:00:00:02", "PortForward": [["HostAddress": "", "HostPort": 8080, "GuestPort": 8080]]]]]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: dir.appendingPathComponent("config.plist"))
+        var config = try BundleConfig(bundle: dir)
+        #expect(config.forwards == [BundleConfig.Forward(hostAddress: "", hostPort: 8080, guestPort: 8080)])       // on the second adapter
+        try config.setLoopbackSSHForward(hostPort: 2200)
+        #expect(config.forwards == [BundleConfig.Forward(hostAddress: "127.0.0.1", hostPort: 2200, guestPort: 22)])
+    }
+    @Test func aRegistryFileIsPublishedCompleteAndNeverReplaced() throws {
+        let dir = try Fixture.temporary(), registry = FileIdentityRegistry(directory: dir.appendingPathComponent("ids"))
+        let first = try Identities.generate(name: "demo", guest: .ubuntu, adapters: 1, takenPorts: []), second = try Identities.generate(name: "demo", guest: .ubuntu, adapters: 1, takenPorts: [])
+        #expect(try registry.reserveOrLoad("demo", candidate: first) == first)
+        #expect(try registry.reserveOrLoad("demo", candidate: second) == first)        // the first attempt's identity
+        #expect(try FileManager.default.contentsOfDirectory(atPath: registry.directory.path) == ["demo.json"])    // nothing of the second is left
+        #expect(try registry.bindings() == [first])
+        try registry.release("demo"); try registry.release("demo")
+        #expect(try registry.bindings().isEmpty)
+    }
     @Test func aChangedBundleFailsTheDeepCheckOnly() throws {
         let dir = try Fixture.temporary(), base = try Fixture.sealedBase(in: dir), verifier = ArtifactVerifier(runner: SystemRunner())
         let disk = base.appendingPathComponent("Data/D.img")
@@ -271,6 +309,47 @@ enum Shared {
         #expect(Shared.kind { _ = try s.m.configure("demo", set: ["NOT_DECLARED": "1"]) } == .invalidInput)
         #expect(try s.m.load("demo").plan?.settings == ["ECHO_PORT": "9001"])
     }
+    @Test func aSettingThatIsNotANameChangesNothing() throws {
+        let s = try Setup()
+        _ = try s.create("demo", settings: ["ECHO_PORT": "9000"])
+        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["--json": nil]) } == .invalidInput)
+        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["NOT_DECLARED": nil]) } == .invalidInput)
+        #expect(try s.m.load("demo").plan?.settings == ["ECHO_PORT": "9000"])
+    }
+    @Test func anUnfinishedCreationIsNotFinishedWithOtherSettings() throws {
+        let s = try Setup()
+        s.m.checkpoint = { if $0 == "planned" { throw CopyManager.Interruption() } }
+        #expect(throws: CopyManager.Interruption.self) { _ = try s.create("demo", settings: ["ECHO_TEXT": "first"]) }
+        s.m.checkpoint = { _ in }
+        #expect(Shared.kind { _ = try s.create("demo", settings: ["ECHO_TEXT": "second"]) } == .conflictingInputs)
+        #expect(try s.create("demo", settings: ["ECHO_TEXT": "first"]).plan?.settings == ["ECHO_TEXT": "first"])
+    }
+    @Test func aHandOverThatFailsIsNotRememberedAsDone() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        #expect(try s.m.load("demo").applied != nil)
+        s.guest.answers = [("utm-app-select", ProcessResult(status: 1, stderr: "install failed"))]
+        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["ECHO_PORT": "9003"]) } != nil)
+        #expect(try s.m.load("demo").applied == nil)
+        // Going back to the earlier settings hands the files over again, because what the guest holds is unknown.
+        s.guest.answers = []
+        let before = s.guest.copied.count
+        #expect(try s.m.configure("demo", set: ["ECHO_PORT": nil]).applied == "applied")
+        #expect(s.guest.copied.count == before + 2)
+    }
+    @Test func aProbeThatNeverReachedTheGuestIsUntested() throws {
+        let s = try Setup()
+        _ = try s.create("demo")
+        _ = try s.m.start("demo", waitSeconds: 5)
+        s.guest.answers = [("mktemp", ProcessResult(status: 255, stderr: "Connection closed")), ("launchctl print", ProcessResult(status: 255, stderr: "Connection closed"))]
+        let seen = try s.m.diagnose("demo")
+        #expect(seen.result("storage")?.outcome == .untested && seen.result("service")?.outcome == .untested)
+        #expect(seen.result("ssh")?.outcome == .passed)
+        // A probe that was made and came out wrong still fails.
+        s.guest.answers = [("mktemp", ProcessResult(status: 1, stderr: "Read-only file system"))]
+        #expect(try s.m.diagnose("demo").result("storage")?.outcome == .failed)
+    }
     @Test func aStoppedInstanceTakesItsSettingsAtTheNextStart() throws {
         let s = try Setup()
         _ = try s.create("demo")
@@ -344,6 +423,17 @@ enum Shared {
         // The instance's status now carries the benchmark as a check of its own, failed because a request failed.
         #expect(try s.m.diagnose("demo").result("benchmark")?.outcome == .failed)
         #expect(Shared.kind { _ = try s.m.benchmark("nobody", request: request) } != nil)
+        // A pattern that cannot be read is refused before a single request is sent.
+        let sent = served
+        request.evidence = ["["]
+        #expect(Shared.kind { _ = try s.m.benchmark("demo", request: request) } == .invalidInput)
+        #expect(served == sent)
+        // A log that cannot be read gives no evidence, whatever the pattern; an unreadable GPU is said.
+        request.evidence = [".*"]
+        s.guest.answers.removeAll { $0.0 == "utm-base-app.log" }
+        s.guest.answers.append(("utm-base-app.log", ProcessResult(status: 1, stderr: "cat: No such file or directory")))
+        let noLog = try s.m.benchmark("demo", request: request)
+        #expect(noLog.evidence.isEmpty && noLog.failures.contains { $0.hasPrefix("the application log could not be read") })
     }
 }
 

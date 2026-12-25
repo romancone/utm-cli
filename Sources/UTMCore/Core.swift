@@ -40,6 +40,8 @@ public struct ProcessResult: Equatable {
 
 /// Runs one program with an argument vector. No shell is involved, so no argument is ever interpreted.
 /// Everything the host does outside its own process goes through this, which is what the tests replace.
+/// An implementation must be safe to call from more than one thread: a benchmark samples the GPU on a second
+/// thread while requests are sent on the first.
 public protocol CommandRunner {
     func run(_ executable: String, _ arguments: [String], input: Data?, timeout: TimeInterval?, environment: [String: String]?, directory: String?) -> ProcessResult
 }

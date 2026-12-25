@@ -77,16 +77,20 @@ public struct FileIdentityRegistry: IdentityRegistry {
     public func reserveOrLoad(_ name: String, candidate: IdentityBinding) throws -> IdentityBinding {
         guard Names.valid(name), candidate.name == name else { throw UTMError(.invalidInput, "an identity is kept under its instance's name: \(name)") }
         try Files.makeDirectory(directory)
-        // Creation is exclusive: of two callers only one writes; the other reads what the first one kept.
+        // The binding is written to a file of this caller's own and only then given its name, with a link that
+        // fails if the name is taken. So the named file is always complete, and of two callers only one
+        // publishes; the other reads what the first one kept.
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try e.encode(candidate)
-        let fd = open(file(name).path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-        if fd >= 0 {
-            defer { close(fd) }
-            let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-            guard written == data.count, fsync(fd) == 0 else { unlink(file(name).path); throw UTMError("cannot keep the identity of \(name) in \(directory.path)") }
-            return candidate
-        }
+        let own = directory.appendingPathComponent(".\(name).\(getpid()).\(UInt32.random(in: 0...UInt32.max))")
+        let fd = open(own.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard fd >= 0 else { throw UTMError("cannot keep the identity of \(name) in \(directory.path): \(String(cString: strerror(errno)))") }
+        defer { unlink(own.path) }
+        let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        let synced = fsync(fd) == 0
+        close(fd)
+        guard written == data.count, synced else { throw UTMError("cannot keep the identity of \(name) in \(directory.path)") }
+        if link(own.path, file(name).path) == 0 { return candidate }
         guard errno == EEXIST else { throw UTMError("cannot keep the identity of \(name) in \(directory.path): \(String(cString: strerror(errno)))") }
         guard let kept = try? Files.readJSON(IdentityBinding.self, from: file(name)), kept.name == name else {
             throw UTMError(.identityConflict, "the identity kept for \(name) in \(directory.path) cannot be read; nothing is created or started with a guessed one")

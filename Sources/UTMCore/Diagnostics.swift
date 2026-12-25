@@ -60,15 +60,23 @@ public extension CopyManager {
 
         // Storage: the owner can write to the instance's own disk, and how much of it is free.
         let volume = r.kind == .ubuntu ? "/" : "/System/Volumes/Data"
-        let storage = session.run("t=$HOME/.utm-cli-write-test; date > $t && rm $t && df -Pk \(volume) | tail -1", timeout: 30)
+        // A file of the probe's own, so nothing that is already there is written over or removed.
+        let storage = session.run("t=$(mktemp \"$HOME/.utm-cli-write-test.XXXXXX\") && date > \"$t\" && rm \"$t\" && df -Pk \(volume) | tail -1", timeout: 30)
         let fields = storage.stdout.split(separator: "\n").last?.split(separator: " ").map(String.init) ?? []
-        if storage.succeeded, fields.count >= 4, let free = Int(fields[3]) {
+        if let lost = CopyManager.notAsked("storage", storage) { out.append(lost) }
+        else if storage.succeeded, fields.count >= 4, let free = Int(fields[3]) {
             out.append(ReadinessCheck("storage", .passed, "the disk is writable", values: ["free_kib": String(free), "size_kib": fields[1]]))
         } else { out.append(ReadinessCheck("storage", .failed, "the disk could not be written or read: \(storage.output)")) }
 
         out.append(serviceCheck(r, session: session, url: serviceURL))
         out.append(accelerationCheck(r, session: session))
         return done()
+    }
+
+    /// A probe that never reached the guest says nothing about what it asks: the check is untested, not failed.
+    internal static func notAsked(_ check: String, _ outcome: RemoteOutcome) -> ReadinessCheck? {
+        guard case .transport(let why) = outcome else { return nil }
+        return ReadinessCheck(check, .untested, "the guest could not be asked: \(why)")
     }
 
     /// Whether the selected application runs, as its own runtime reports it, and whether it answers.
@@ -78,17 +86,20 @@ public extension CopyManager {
         var values = ["application": app.id]
         let runs: RemoteOutcome
         switch r.kind {
-        case .ubuntu: runs = session.run("cd .local/share/utm-cli/application && docker compose ps --all --format '{{.Service}} {{.State}}'", timeout: 60)
+        // Every service the declaration names is expected; a service with no container at all is listed as missing.
+        case .ubuntu: runs = session.run("cd .local/share/utm-cli/application && for s in $(docker compose config --services); do echo \"$s $(docker compose ps --all --format '{{.State}}' \"$s\" | head -1 | grep . || echo missing)\"; done", timeout: 60)
         case .macos: runs = session.run("launchctl print gui/$(id -u)/org.utm.base.app | sed -n 's/^[[:space:]]*state = //p' | head -1", timeout: 30)
         }
         let state = runs.stdout
         values["state"] = state.replacingOccurrences(of: "\n", with: "; ")
         let running = r.kind == .ubuntu ? (!state.isEmpty && state.split(separator: "\n").allSatisfy { $0.hasSuffix(" running") }) : state == "running"
+        if let lost = CopyManager.notAsked("service", runs) { return lost }
         guard runs.succeeded, running else { return ReadinessCheck("service", .failed, "\(app.id) is not running: \(runs.output)", values: values) }
         guard let url else { return ReadinessCheck("service", .passed, "\(app.id) runs; no address was given to ask", values: values) }
         values["url"] = url
         let answer = session.run("curl -sS -m 10 -o /dev/null -w '%{http_code}' \(ShellQuote.quote(url))", timeout: 30)
         values["http_status"] = answer.stdout
+        if let lost = CopyManager.notAsked("service", answer) { return lost }
         return answer.succeeded && answer.stdout.hasPrefix("2")
             ? ReadinessCheck("service", .passed, "\(app.id) runs and answers", values: values)
             : ReadinessCheck("service", .failed, "\(app.id) runs but \(url) does not answer (\(answer.output))", values: values)
@@ -101,6 +112,7 @@ public extension CopyManager {
         switch r.kind {
         case .ubuntu:
             let v = session.run("vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|deviceType|driverName'", timeout: 60)
+            if let lost = CopyManager.notAsked("acceleration", v) { return lost }
             var values: [String: String] = ["backend": r.kind.computeBackend]
             for line in v.stdout.split(separator: "\n") {
                 let kv = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -113,6 +125,7 @@ public extension CopyManager {
             return ReadinessCheck("acceleration", .passed, "Vulkan reaches the Mac's GPU: \(device)", values: values)
         case .macos:
             let p = session.run("utm-metal-shim probe", timeout: 60)
+            if let lost = CopyManager.notAsked("acceleration", p) { return lost }
             let values = ["backend": r.kind.computeBackend, "probe": p.output.replacingOccurrences(of: "\n", with: "; ")]
             return p.succeeded ? ReadinessCheck("acceleration", .passed, "the Metal capability probe passes through the shim", values: values)
                                : ReadinessCheck("acceleration", .failed, "the Metal capability probe fails (exit \(p.status.map(String.init) ?? "none"))", values: values)
