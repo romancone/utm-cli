@@ -125,7 +125,9 @@ extension CopyManager {
     static func publisher(of endpoint: GuestEndpoint, in listing: String) -> Publisher {
         func reaches(_ bound: String) -> Bool {
             let a = bound.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            let v4 = a == "0.0.0.0" || a.hasPrefix("127."), v6 = a == "::" || a == "::1"
+            // Exactly the address asked, or every address of its family. Another loopback address, such as
+            // 127.0.0.2, is another endpoint.
+            let v4 = a == "0.0.0.0" || a == "127.0.0.1", v6 = a == "::" || a == "::1"
             switch endpoint.address {
             case .v4: return v4
             case .v6: return v6

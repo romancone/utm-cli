@@ -592,6 +592,11 @@ enum Shared {
         // A binding to another address of the guest is never what a loopback request reaches.
         #expect(Self.on(.v4, 8080, "lanlanlanlan|192.0.2.10:8080->8000/tcp|/lan\n") == .none)
         #expect(Self.on(.v6, 8080, "loop4loop4lo|127.0.0.1:8080->8000/tcp|/x\n") == .none && Self.on(.v4, 8080, "anyv6anyv6an|[::]:8080->8000/tcp|/x\n") == .none)
+        // Another address of the loopback network is another endpoint: it is neither chosen nor a second candidate.
+        #expect(Self.on(.v4, 8080, "otherloopxxx|127.0.0.2:8080->8000/tcp|\(Self.project)\n") == .none)
+        #expect(Self.on(.either, 8080, "otherloopxxx|127.0.0.2:8080->8000/tcp|\(Self.project)\n") == .none)
+        #expect(Self.on(.v4, 8080, "otherloopxxx|127.0.0.2:8080->9000/tcp|/other\nloop4loop4lo|127.0.0.1:8080->8000/tcp|\(Self.project)\n") == .one(id: "loop4loop4lo", project: Self.project))
+        #expect(Self.on(.v4, 8080, "far127far127|127.1.2.3:8080->8000/tcp|/x\nnot127not127|12.7.0.0:8080->8000/tcp|/y\n") == .none)
         // Two containers that both count for one address are ambiguous too, however that came about.
         #expect(Self.on(.v4, 8080, "oneoneoneone|127.0.0.1:8080->8000/tcp|/a\ntwotwotwotwo|0.0.0.0:8080->9000/tcp|/b\n") == .ambiguous(["oneoneoneone", "twotwotwotwo"]))
     }
