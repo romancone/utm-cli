@@ -279,7 +279,7 @@ extension CopyManager {
             let command = "l=\(pid); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
                 + "a=no; p=$l; for i in 1 2 3 4 5 6; do [ -n \"$p\" ] || break; [ \"$p\" = \"$j\" ] && a=yes; p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d ' '); done; "
                 + "s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; "
-                + "c=unknown; d=\"$HOME/.local/share/utm-base/current\"; if [ -d \"$d\" ] && [ -r \"$d\" ]; then if [ -e \"$d/start-command\" ]; then c=yes; else c=no; fi; fi; "
+                + "c=unknown; d=\"$HOME/.local/share/utm-base/current\"; if [ -d \"$d\" ] && [ -r \"$d\" ] && [ -x \"$d\" ]; then if [ -e \"$d/start-command\" ]; then c=yes; else c=no; fi; fi; "
                 + "echo application=$a shim=$s startcommand=$c started=$(ps -o lstart= -p \"$l\" 2>/dev/null | tr -s ' ' '_')"
             guard case .exited(0, let out, _) = session.run(command, timeout: 60) else { return ServingProcess() }
             let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
@@ -293,8 +293,9 @@ extension CopyManager {
                 // A selection with a start command is started without `mise run start`, so its start writes no
                 // line of its own into the log: the lines after the last such line would be an earlier start's.
                 guard fields.contains("startcommand=no") else {
-                    // Only a selection that was seen to have no start command is read. One that has it, and one
-                    // that could not be looked at, are both left unread.
+                    // Only a selection that was seen to have no start command is read: its folder is there and
+                    // can be listed and searched. One that has it, and one that could not be looked at, are both
+                    // left unread.
                     let why = fields.contains("startcommand=yes")
                         ? "the application is started through a start command, which writes no start line into its log, so what the current start wrote cannot be told from an earlier start's"
                         : "the application's current selection could not be looked at, so it is not known whether its start writes a start line into its log"

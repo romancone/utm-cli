@@ -557,7 +557,9 @@ enum Shared {
         // Without an identity its log is not read and nothing is verified.
         for missingFrom in [2, 1] {
             lookups = 0
-            let logReads = s.guest.commands.filter { $0.contains("utm-base-app.log") }.count
+            // Every command the runner was asked to run is counted, before any handler answers it.
+            func logReads() -> Int { s.guest.runner.calls.filter { $0.1.last?.contains("utm-base-app.log") == true }.count }
+            let readsBefore = logReads()
             s.guest.runner.handler = { exe, args in
                 if exe == "/usr/bin/ssh", let c = args.last, c.hasPrefix("l=772;") { lookups += 1; startedAt = lookups >= missingFrom ? "" : "Fri_Dec_25_23:00:00_2026" }
                 return stable(exe, args)
@@ -565,9 +567,14 @@ enum Shared {
             let nameless = try s.m.benchmark("demo", request: request)
             #expect(nameless.backend.observed == "unverified", "missing from lookup \(missingFrom)")
             #expect(nameless.backend.basis.last?.contains("could not be read, so this run of it cannot be identified") == true || nameless.backend.basis.last?.contains("was not found after it") == true, "missing from lookup \(missingFrom): \(nameless.backend.basis.last ?? "")")
-            #expect(s.guest.commands.filter { $0.contains("utm-base-app.log") }.count == logReads, "missing from lookup \(missingFrom)")
+            #expect(logReads() == readsBefore, "missing from lookup \(missingFrom): the application log was read")
         }
         startedAt = "Fri_Dec_25_23:00:00_2026"
+        // The same count does move when the log is read, so the assertion above can fail.
+        s.guest.runner.handler = stable
+        let counted = s.guest.runner.calls.filter { $0.1.last?.contains("utm-base-app.log") == true }.count
+        #expect(try s.m.benchmark("demo", request: request).backend.observed == "metal-shim")
+        #expect(s.guest.runner.calls.filter { $0.1.last?.contains("utm-base-app.log") == true }.count == counted + 1)
         // Nothing listened before and the application does afterwards: it appeared.
         lookups = 0
         s.guest.runner.handler = { exe, args in
