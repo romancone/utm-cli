@@ -1,23 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 895" width="1060" height="895" role="img">
   <title>utm-cli · Remote VM control and guest access</title>
-  <desc>A restricted endpoint controls one assigned VM through stock UTM. A second SSH session reaches the guest shell, model and desktop. The physical Mac desktop stays private.</desc>
+  <desc>A restricted endpoint controls one assigned VM through stock UTM. A second SSH session reaches the guest shell, application and desktop. The physical Mac desktop stays private.</desc>
   <rect x="0" y="0" width="1060" height="895" rx="12" fill="#FAFCFD" stroke="none" />
   <text x="32" y="44" font-family="Arial, sans-serif" font-size="31" font-weight="bold" fill="#132E46" text-anchor="start">utm-cli   /   Remote VM access</text>
-  <text x="1027" y="42" font-family="Arial, sans-serif" font-size="16" font-weight="bold" fill="#42566A" text-anchor="end">DESIGN DRAFT</text>
+  <text x="1027" y="42" font-family="Arial, sans-serif" font-size="16" font-weight="bold" fill="#42566A" text-anchor="end"></text>
   <rect x="28" y="78" width="1004" height="164" rx="12" fill="#E6EFFD" stroke="none" />
   <text x="50" y="108" font-family="Arial, sans-serif" font-size="17" font-weight="bold" fill="#2153A0" text-anchor="start">01     REMOTE COMPUTER</text>
   <rect x="48" y="122" width="300" height="100" rx="12" fill="#FFFFFF" stroke="#C6D6DF" />
   <text x="198.0" y="151" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#2153A0" text-anchor="middle">OpenSSH</text>
-  <text x="198.0" y="178" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Control and guest keys</text>
-  <text x="198.0" y="202" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Optional utm-cli shortcuts</text>
+  <text x="198.0" y="178" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">One key, two pinned hosts</text>
+  <text x="198.0" y="202" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Profile: ssh_config, known_hosts</text>
   <rect x="371" y="122" width="318" height="100" rx="12" fill="#FFFFFF" stroke="#C6D6DF" />
   <text x="530.0" y="151" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#04685E" text-anchor="middle">Desktop viewer</text>
   <text x="530.0" y="178" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Ubuntu · RDP client</text>
   <text x="530.0" y="202" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">macOS · Screen Sharing</text>
   <rect x="712" y="122" width="300" height="100" rx="12" fill="#FFFFFF" stroke="#C6D6DF" />
-  <text x="862.0" y="151" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#04685E" text-anchor="middle">Model client</text>
+  <text x="862.0" y="151" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#04685E" text-anchor="middle">Application client</text>
   <text x="862.0" y="178" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Local browser or API</text>
-  <text x="862.0" y="202" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">127.0.0.1:18080</text>
+  <text x="862.0" y="202" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">A local port you choose</text>
   <polyline points="530,222 530,263 365,263 365,312" fill="none" stroke="#04685E" stroke-width="3" />
   <polygon points="365,312 371,301 359,301" fill="#04685E" />
   <polyline points="862,222 862,263 530,263" fill="none" stroke="#04685E" stroke-width="3" />
@@ -29,7 +29,7 @@
   <text x="50" y="342" font-family="Arial, sans-serif" font-size="17" font-weight="bold" fill="#04685E" text-anchor="start">02     OWNER’S MAC    /    ONLINE WITH AN AUTHORIZED UTM SESSION</text>
   <rect x="48" y="358" width="964" height="76" rx="12" fill="#FFFFFF" stroke="#C6D6DF" />
   <text x="530.0" y="387" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#132E46" text-anchor="middle">Restricted SSH endpoint  ·  one forwarded port</text>
-  <text x="530.0" y="414" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">One key per person  /  assigned VM  /  permissions  /  expiry  /  session revocation</text>
+  <text x="530.0" y="414" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">One key per person  /  one VM per key  /  optional expiry  /  revocation closes sessions</text>
   <polyline points="230,434 230,478" fill="none" stroke="#2153A0" stroke-width="3" />
   <polygon points="230,478 236,467 224,467" fill="#2153A0" />
   <polyline points="758,434 758,576" fill="none" stroke="#04685E" stroke-width="3" />
@@ -39,7 +39,7 @@
   <text x="772" y="498" font-family="Arial, sans-serif" font-size="16" font-weight="normal" fill="#04685E" text-anchor="start">Inner SSH stream</text>
   <rect x="48" y="478" width="375" height="100" rx="12" fill="#FFFFFF" stroke="#C6D6DF" />
   <text x="235.5" y="507" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#2153A0" text-anchor="middle">utm-cli on the Mac</text>
-  <text x="235.5" y="534" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Owner manages grants locally</text>
+  <text x="235.5" y="534" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">utm-cli access: grants, service</text>
   <text x="235.5" y="558" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Remote start, status, restart, stop</text>
   <polyline points="235,578 235,619" fill="none" stroke="#2153A0" stroke-width="3" />
   <polygon points="235,619 241,608 229,608" fill="#2153A0" />
@@ -63,9 +63,9 @@
   <text x="623.5" y="756" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">RDP · 3389</text>
   <text x="623.5" y="780" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Screen Sharing · 5900</text>
   <rect x="753" y="700" width="239" height="100" rx="12" fill="#FFFFFF" stroke="#C6D6DF" />
-  <text x="872.5" y="729" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#04685E" text-anchor="middle">llama.cpp</text>
+  <text x="872.5" y="729" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#04685E" text-anchor="middle">Application</text>
   <text x="872.5" y="756" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Guest loopback</text>
-  <text x="872.5" y="780" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">HTTP · 8080</text>
+  <text x="872.5" y="780" font-family="Arial, sans-serif" font-size="17" font-weight="normal" fill="#42566A" text-anchor="middle">Any port, by tunnel</text>
   <text x="236" y="762" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#2153A0" text-anchor="middle">The control endpoint stays up</text>
   <text x="236" y="787" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#2153A0" text-anchor="middle">while the guest is stopped.</text>
   <text x="530" y="877" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#132E46" text-anchor="middle">The physical Mac shell and desktop stay private. Only the assigned guest is shared.</text>
