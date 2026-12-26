@@ -51,6 +51,8 @@ What must be true while people use it:
   session. After a logout or a restart of the Mac nothing is reachable until you log in again.
 - macOS has allowed the program to control UTM. The first request shows the question once; `diagnose` reports it.
 - The Mac is awake. The service holds it awake while it runs.
+- macOS may ask once whether `utm-cli` may find devices on your local network. Allow it: a macOS guest is
+  reached at an address of UTM's shared network. An Ubuntu guest is reached on the Mac's loopback and needs none.
 - UTM opens a window for a VM it starts. The service minimizes it; UTM offers no start without one.
 
 ### Routes
@@ -102,6 +104,7 @@ outside the guest.
 - **macOS guest, Screen Sharing.** In the guest shell: `sudo /usr/local/libexec/utm-base/utm-base-desktop enable`.
   Then `ssh -F ssh_config -N -L 127.0.0.1:15900:127.0.0.1:5900 lab` and open `vnc://127.0.0.1:15900`. Sign in as
   `vmuser` with the guest's own password, which its administrator reads with `cat /var/db/utm-base/credential`.
+  A typed character can show only with the next key or click; the input itself arrives.
 - **Ubuntu guest, RDP.** The published base has no desktop. Its administrator installs one, for example
   `sudo apt-get install xrdp xorgxrdp xfce4 dbus-x11`, sets `port=tcp://127.0.0.1:3389` in `/etc/xrdp/xrdp.ini`,
   writes `xfce4-session` to `~/.xsession`, restarts `xrdp` and sets a password with `sudo passwd ubuntu`. Then
