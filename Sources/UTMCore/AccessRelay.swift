@@ -10,6 +10,7 @@ public final class Relay {
     private var listener: Int32 = -1
     private let lock = NSLock()
     private var open: [Int: (client: Int32, guest: Int32, since: Date)] = [:]
+    private var pending: [Int: Int32] = [:]
     private var next = 1, stopped = false
 
     public init(port: Int, target: @escaping () -> (host: String, port: Int)?) { self.port = port; self.target = target }
@@ -36,28 +37,36 @@ public final class Relay {
             while true {
                 let c = accept(s, nil, nil)
                 if c < 0 { if errno == EINTR { continue }; return }
-                Thread.detachNewThread { self?.serve(c) ?? { close(c) }() }
+                // A connection that slipped in while the relay was being stopped is closed unanswered, and no other is taken.
+                guard let self, !self.isStopped else { close(c); return }
+                Thread.detachNewThread { self.serve(c) }
             }
         }
     }
 
     private func serve(_ c: Int32) {
         Relay.quiet(c)
-        // The guest's side is tried a few times: a forwarded port that is handed two connections in the same
-        // moment can refuse one of them.
+        // Known to `stop` from the first moment: a connection still waiting for the guest is cut like an open one.
+        lock.lock()
+        if stopped { lock.unlock(); close(c); return }
+        let id = next; next += 1
+        pending[id] = c
+        lock.unlock()
+        // The guest's side is tried a few times, each with a deadline: a forwarded port that is handed two
+        // connections in the same moment can refuse one of them, and a guest that is gone must not hold a thread.
         var u: Int32 = -1
         if let t = target() {
-            for attempt in 0..<5 where u < 0 {
+            for attempt in 0..<5 where u < 0 && !isStopped {
                 if attempt > 0 { usleep(200_000) }
                 let s = socket(AF_INET, SOCK_STREAM, 0)
+                var seconds: Int32 = 5; setsockopt(s, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &seconds, socklen_t(MemoryLayout<Int32>.size))
                 if s >= 0, Relay.with(Relay.address(t.host, t.port), { connect(s, $0, $1) }) == 0 { u = s } else if s >= 0 { close(s) }
             }
         }
-        guard u >= 0 else { close(c); return }
-        Relay.quiet(u)
         lock.lock()
-        if stopped { lock.unlock(); close(c); close(u); return }
-        let id = next; next += 1
+        pending[id] = nil
+        guard u >= 0, !stopped else { lock.unlock(); close(c); if u >= 0 { close(u) }; return }
+        Relay.quiet(u)
         open[id] = (c, u, Date())
         lock.unlock()
         let both = DispatchGroup()
@@ -75,19 +84,24 @@ public final class Relay {
             }
         }
         both.wait()
+        // Out of the table first, closed second: a descriptor `stop` still sees is always this relay's own.
         lock.lock(); open[id] = nil; lock.unlock()
         close(c); close(u)
     }
+    private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 
     /// When each open connection was opened, oldest first.
     public var connections: [Date] { lock.lock(); defer { lock.unlock() }; return open.values.map(\.since).sorted() }
 
-    /// Closes the listener and cuts every open connection. Returns how many were cut.
+    /// Closes the listener and cuts every open and every pending connection. Returns how many open ones were cut.
     @discardableResult public func stop() -> Int {
-        lock.lock(); stopped = true; let cut = Array(open.values); lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
         if listener >= 0 { shutdown(listener, SHUT_RDWR); close(listener); listener = -1 }
-        for c in cut { shutdown(c.client, SHUT_RDWR); shutdown(c.guest, SHUT_RDWR) }
-        return cut.count
+        // Under the lock: none of these descriptors can have been closed, and so reused, before this line.
+        for c in open.values { shutdown(c.client, SHUT_RDWR); shutdown(c.guest, SHUT_RDWR) }
+        for c in pending.values { shutdown(c, SHUT_RDWR) }
+        return open.count
     }
 }
 
@@ -157,51 +171,64 @@ public final class AccessController {
     let control: InstanceControl
     let gate: String, data: String
     public var log: (String) -> Void = { _ in }
-    private var relays: [String: Relay] = [:]       // by fingerprint
+    /// One relay for each valid grant, by the grant's place in the history: a later grant of the same key or the
+    /// same instance is another entry and gets a relay of its own.
+    private var relays: [Int: (relay: Relay, grant: Grant)] = [:]
     private let lock = NSLock()
     private let guests = DispatchQueue(label: "utm-cli.access.guest-keys")
     private var lastGuestPass = Date.distantPast
+    private var passQueued = false
 
     public init(store: AccessStore, control: InstanceControl, gate: String, data: String) { self.store = store; self.control = control; self.gate = gate; self.data = data }
 
     /// One pass: expired grants end, the endpoint's key list and the relays follow the grants, and every ended
-    /// grant is reported once. Returns the report lines.
+    /// grant is reported once. Ending a grant never waits for a guest: the guest's key list is cleared afterwards,
+    /// at once when the owner asked (`guestsNow`), otherwise on the guests' own queue. Returns the report lines.
     @discardableResult public func sync(now: Date = Date(), guestsNow: Bool = false) -> [String] {
         var report: [String] = []
         _ = try? store.expire(now)
-        let all = store.grants(), active = all.filter { $0.active(now) }
-        let keys = AccessPolicy.endpointKeys(active, gate: gate, data: data, now: now)
+        let all = store.grants()
+        let active = all.indices.filter { all[$0].active(now) }
+        let keys = AccessPolicy.endpointKeys(active.map { all[$0] }, gate: gate, data: data, now: now)
         if Files.text(store.authorizedKeys) != keys { try? Files.write(keys, to: store.authorizedKeys) }
         lock.lock()
-        for g in active where relays[g.fingerprint] == nil {
-            let name = g.instance, id = g.instanceID, fingerprint = g.fingerprint
-            let r = Relay(port: g.relayPort) { [weak self] in
-                guard let self, self.store.active().contains(where: { $0.fingerprint == fingerprint && $0.instanceID == id }), self.control.machine(name) == id else { return nil }
-                return self.control.guestSSH(name)
-            }
-            do { try r.start(); relays[fingerprint] = r } catch { report.append("\(name): \(error)") }
+        // Ended first, so a new grant that reuses a pair's port finds it free.
+        var ended: [(Grant, Int)] = []
+        for (i, r) in relays where !(active.contains(i) && all[i] == r.grant) {
+            ended.append((i < all.count && all[i].fingerprint == r.grant.fingerprint ? all[i] : r.grant, r.relay.stop())); relays[i] = nil
         }
-        var ended: [(Grant?, Int)] = []
-        for (fingerprint, r) in relays where !active.contains(where: { $0.fingerprint == fingerprint }) {
-            ended.append((all.last { $0.fingerprint == fingerprint }, r.stop())); relays[fingerprint] = nil
+        for i in active where relays[i] == nil {
+            let g = all[i]
+            let r = Relay(port: g.relayPort) { [weak self] in
+                guard let self, self.store.active().contains(g), self.control.machine(g.instance)?.lowercased() == g.instanceID.lowercased() else { return nil }
+                return self.control.guestSSH(g.instance)
+            }
+            do { try r.start(); relays[i] = (r, g) } catch { report.append("\(g.instance): \(error)") }
         }
         lock.unlock()
         for (g, cut) in ended {
-            guard let g else { continue }
-            let keys = guests.sync { control.setGuestKeys(g.instance, grant: nil) }
+            var keys = "cleared when the guest next answers"
+            if guestsNow { keys = guests.sync { control.setGuestKeys(g.instance, grant: nil) }.map { $0 == "written" ? "cleared" : "already clear" } ?? "not reachable now, cleared when the guest next answers" }
             report.append("\(g.instance): access of \(g.fingerprint) (\(g.label)) \(g.reason ?? "ended"): new connections are refused, \(cut) open connection(s) closed, "
-                + "guest key list \(keys.map { $0 == "written" ? "cleared" : "already clear" } ?? "not reachable now, cleared when the guest next answers"), power \(control.power(g.instance)) (unchanged)")
+                + "guest key list \(keys), power \(control.power(g.instance)) (unchanged)")
         }
         for l in report { log(l) }
-        // The guests are looked at every ten seconds, and at once when the owner has just changed a grant.
-        if guestsNow { lastGuestPass = now; report += guests.sync { guestPass(all, now) } }
-        else if now.timeIntervalSince(lastGuestPass) >= 10 { lastGuestPass = now; guests.async { [weak self] in _ = self?.guestPass(all, now) } }
+        // The guests are looked at every ten seconds, at once when a grant has just ended, and before the answer
+        // when the owner has just changed a grant. Only one pass waits at a time.
+        if guestsNow { lastGuestPass = now; report += guests.sync { guestPass() } }
+        else if !ended.isEmpty || now.timeIntervalSince(lastGuestPass) >= 10 {
+            lastGuestPass = now
+            lock.lock(); let queue = !passQueued; passQueued = true; lock.unlock()
+            if queue { guests.async { [weak self] in guard let self else { return }; self.lock.lock(); self.passQueued = false; self.lock.unlock(); _ = self.guestPass() } }
+        }
         return report
     }
-    /// Brings the key list of every running guest that was ever assigned in line: the assigned user's key where
-    /// there is one, none where the assignment has ended. Runs on the one queue that writes them.
-    func guestPass(_ all: [Grant], _ now: Date) -> [String] {
-        Set(all.map(\.instance)).sorted().filter { control.power($0) == "started" }.compactMap { name in
+    /// Brings the key list of every running guest that was ever assigned in line with the grants as they are
+    /// when it runs: the assigned user's key where there is one, none where the assignment has ended. Runs on the
+    /// one queue that writes them.
+    func guestPass() -> [String] {
+        let all = store.grants(), now = Date()
+        return Set(all.map(\.instance)).sorted().filter { control.power($0) == "started" }.compactMap { name in
             let g = all.first { $0.instance == name && $0.active(now) }
             guard let r = control.setGuestKeys(name, grant: g) else { return g == nil ? nil : "\(name): the guest does not answer yet; its key list is written when it does" }
             if r == "written" { log("\(name): guest key list \(g.map { "written for \($0.fingerprint)" } ?? "cleared")") }
@@ -210,7 +237,10 @@ public final class AccessController {
     }
 
     /// Open connections per fingerprint, with the time each was opened.
-    public func sessions() -> [String: [Date]] { lock.lock(); defer { lock.unlock() }; return relays.mapValues(\.connections) }
+    public func sessions() -> [String: [Date]] {
+        lock.lock(); defer { lock.unlock() }
+        return Dictionary(relays.values.map { ($0.grant.fingerprint, $0.relay.connections) }, uniquingKeysWith: +)
+    }
 
     /// One request of the gate. Returns the exit status of the remote user's command.
     public func handle(fingerprint: String, command: String, client: String, reply: (String) -> Void) -> Int32 {
@@ -234,9 +264,10 @@ public final class AccessController {
             return 0
         } catch { log("\(g.instance): \(request.action) failed: \(error)"); reply("failed: \(error)"); return 1 }
     }
+    /// After a start: the key of this very grant, if it is still the valid one for its instance.
     func writeGuestKeys(_ g: Grant, _ reply: (String) -> Void) {
-        let r = guests.sync { control.setGuestKeys(g.instance, grant: store.active().first { $0.fingerprint == g.fingerprint }) }
+        let r = guests.sync { control.setGuestKeys(g.instance, grant: store.active().first { $0 == g }) }
         reply("guest SSH: \(r == nil ? "your key is not in place yet; try again in a moment" : "your key is in place")")
     }
-    public func stop() { lock.lock(); for r in relays.values { r.stop() }; relays = [:]; lock.unlock() }
+    public func stop() { lock.lock(); for r in relays.values { r.relay.stop() }; relays = [:]; lock.unlock() }
 }

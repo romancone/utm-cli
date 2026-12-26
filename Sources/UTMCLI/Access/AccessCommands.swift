@@ -64,7 +64,7 @@ struct Access {
             let a = try Arguments(rest, options: ["endpoint", "port", "listen"], flags: [])
             let port = try a.number("port") ?? 7777, listen = a.value("listen") ?? "0.0.0.0"
             guard (1024...65535).contains(port) else { throw UTMError("--port is a number from 1024 to 65535", code: 2) }
-            guard listen.range(of: "^[0-9]{1,3}(\\.[0-9]{1,3}){3}\\z", options: .regularExpression) != nil else { throw UTMError("--listen is an IPv4 address of this Mac, or 0.0.0.0", code: 2) }
+            guard listen.split(separator: ".", omittingEmptySubsequences: false).count == 4, listen.split(separator: ".").allSatisfy({ $0.count <= 3 && $0.allSatisfy(\.isASCII) && UInt8($0) != nil }) else { throw UTMError("--listen is an IPv4 address of this Mac, or 0.0.0.0", code: 2) }
             let endpoint = try a.required("endpoint")
             guard let route = AccessConfig.route(endpoint, defaultPort: port) else { throw UTMError("--endpoint is <address> or <address>:<port>", code: 2) }
             try Files.makeDirectory(store.directory)
@@ -89,7 +89,9 @@ struct Access {
             say("enabled: \(plist.path) runs utm-cli access serve now and at every login. The first request to UTM may ask once whether utm-cli may control UTM: allow it.")
         case "disable":
             _ = launchctl("bootout", "\(domain)/\(agentLabel)"); _ = launchctl("disable", "\(domain)/\(agentLabel)")
-            say("disabled: the service is stopped and stays off at login; the grants are kept. utm-cli access enable starts it again")
+            Thread.sleep(forTimeInterval: 1)
+            if service("ping", line: { _ in }) == 0 { say("the LaunchAgent is off and stays off at login, but a control service still answers: one started with utm-cli access serve in a terminal. Stop it there with Ctrl-C; until then remote access is open") }
+            else { say("disabled: the service is stopped and stays off at login; the grants are kept. utm-cli access enable starts it again") }
         case "remove":
             _ = launchctl("bootout", "\(domain)/\(agentLabel)"); _ = launchctl("enable", "\(domain)/\(agentLabel)")
             try? FileManager.default.removeItem(at: plist)

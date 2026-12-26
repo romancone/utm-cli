@@ -74,11 +74,11 @@ utm-cli start lab && utm-cli stop lab                 # once, so the guest's hos
 utm-cli access grant lab --key alex.pub --label Alex --expires 7d
 utm-cli access profile lab --output lab-for-alex
 utm-cli access list                                   # VMs, assigned users, open connections and since when
-utm-cli access revoke lab                             # or: revoke <fingerprint>
 ```
 
 Compare the key's fingerprint with its holder first (`ssh-keygen -lf alex.pub`). Send the profile folder and read
-the endpoint's and the guest's fingerprints to the user over another channel. `revoke` and an expiry report what
+the endpoint's and the guest's fingerprints to the user over another channel. To end it, `utm-cli access revoke lab`
+(or `revoke <fingerprint>`). `revoke` and an expiry report what
 happened: how many connections were closed, that the guest no longer lists the key, and the VM's power state.
 The same key granted the same VM again keeps its profile.
 
@@ -108,7 +108,7 @@ outside the guest.
   that alternates one corner pixel while Screen Sharing is on: without it Screen Sharing shows a typed character
   only with the next key or click.
 - **Ubuntu guest, RDP.** The published base has no desktop. Its administrator installs one, for example
-  `sudo apt-get install xrdp xorgxrdp xfce4 dbus-x11`, sets `port=tcp://127.0.0.1:3389` in `/etc/xrdp/xrdp.ini`,
+  `sudo apt-get update && sudo apt-get install xrdp xorgxrdp xfce4 dbus-x11`, sets `port=tcp://127.0.0.1:3389` in `/etc/xrdp/xrdp.ini`,
   writes `xfce4-session` to `~/.xsession`, restarts `xrdp` and sets a password with `sudo passwd ubuntu`. Then
   `ssh -F ssh_config -N -L 127.0.0.1:13389:127.0.0.1:3389 lab` and an RDP client at `127.0.0.1:13389`.
 
@@ -117,8 +117,9 @@ outside the guest.
 - One user per VM. Sharing one VM among several people is not offered.
 - In a guest's SSH key list the service adds, replaces and removes one entry, marked `utm-cli-access`. Every
   other entry, with its options, stays as its administrator left it.
-- A guest administrator can leave processes or accounts behind. Nothing of that is reachable once the grant has
-  ended, because every path into the guest goes through the grant's stream. Do not hand a used VM to someone else.
+- Ending a grant closes the path this service gave: the grant's stream. A guest administrator can have left
+  processes or accounts behind, or opened a connection of their own from inside the guest to somewhere else;
+  ending the grant does not stop those. Do not hand a used VM to someone else.
 - The endpoint's host key and each guest's host key are pinned apart in the profile. The guest's was learned on
   the Mac itself at the VM's first start.
 - Nothing runs after you log out or before you log in.

@@ -102,7 +102,12 @@ public struct AccessStore {
         let fd = open(file(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0, flock(fd, LOCK_EX) == 0 else { if fd >= 0 { close(fd) }; throw UTMError("cannot lock \(directory.path)") }
         defer { flock(fd, LOCK_UN); close(fd) }
-        var all = grants()
+        // A history that is there and cannot be read is never replaced: the change is refused.
+        var all: [Grant] = []
+        if Files.exists(grantsFile) {
+            do { all = try Files.readJSON([Grant].self, from: grantsFile) }
+            catch { throw UTMError(.missingData, "the grants in \(grantsFile.path) cannot be read (\(error.localizedDescription)); nothing was changed") }
+        }
         let before = all, result = try body(&all)
         if all != before { try Files.writeJSON(all, to: grantsFile) }
         return result
@@ -132,7 +137,9 @@ public struct AccessStore {
     /// Ends the active grant of an instance or of a fingerprint. Returns it, or nil when there was none.
     public func end(_ which: String, reason: String, now: Date = Date()) throws -> Grant? {
         try change { all in
-            guard let i = all.firstIndex(where: { $0.ended == nil && ($0.instance == which || $0.fingerprint == which) }) else { return nil }
+            // What has expired is marked first, so the entry found is the one that is valid now.
+            for i in all.indices where all[i].ended == nil && !all[i].active(now) { all[i].ended = Stamp.iso(now); all[i].reason = "expired" }
+            guard let i = all.firstIndex(where: { $0.active(now) && ($0.instance == which || $0.fingerprint == which) }) else { return nil }
             all[i].ended = Stamp.iso(now); all[i].reason = reason
             return all[i]
         }
@@ -333,6 +340,8 @@ extension CopyManager: InstanceControl {
     public func setGuestKeys(_ name: String, grant: Grant?) -> String? {
         guard let r = try? load(name), r.state == .ready, power(name) == "started", var s = try? ssh(r) else { return nil }
         s.acceptNewHostKey = false
+        // A grant is written only into the machine it names: another machine of the same name gets no entry.
+        let grant = grant.flatMap { $0.instance == name && $0.instanceID.lowercased() == r.id.lowercased() ? $0 : nil }
         // An Ubuntu guest keeps the list in its account; a macOS guest in a root-owned file its SSH server names.
         let file = r.kind == .ubuntu ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys"
         guard case .exited(0, let have, _) = s.run("cat \(file)", timeout: 20) else { return nil }

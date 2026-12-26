@@ -19,7 +19,8 @@ final class FakeControl: InstanceControl {
     func setGuestKeys(_ name: String, grant: Grant?) -> String? { guard power(name) == "started" else { return nil }; guestKeys.updateValue(grant?.fingerprint, forKey: name); return "written" }
 }
 
-@Suite final class AccessTests {
+// One after another: the tests take stream ports from the same loopback range.
+@Suite(.serialized) final class AccessTests {
     let keyA = AccessKey(line: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA a")!
     let keyB = AccessKey(line: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER b")!
     let root: URL
@@ -167,6 +168,8 @@ final class FakeControl: InstanceControl {
         let c = socket(AF_INET, SOCK_STREAM, 0)
         return Relay.with(Relay.address("127.0.0.1", port)) { Darwin.connect(c, $0, $1) } == 0 ? c : -1
     }
+    /// Whether a new connection to the port gets nothing: refused, or closed at once without a byte.
+    func refused(_ port: Int) -> Bool { let c = connect(port); if c < 0 { return true }; defer { close(c) }; var b: UInt8 = 0; return read(c, &b, 1) <= 0 }
     func line(_ fd: Int32) -> String { var out = [UInt8](), b: UInt8 = 0; while read(fd, &b, 1) == 1, b != 10 { out.append(b) }; return String(decoding: out, as: UTF8.self) }
 
     @Test func endingAGrantCutsItsOpenConnectionsAndLeavesTheOtherPair() throws {
@@ -181,13 +184,13 @@ final class FakeControl: InstanceControl {
         #expect(Files.text(store.authorizedKeys)?.split(separator: "\n").count == 2)
 
         _ = try store.end("one", reason: "revoked")
-        let report = c.sync()
+        let report = c.sync(guestsNow: true).filter { $0.contains("access of") }
         #expect(report.count == 1)
         #expect(report[0].contains("revoked") && report[0].contains("1 open connection(s) closed") && report[0].contains("power started (unchanged)"), "\(report[0])")
         var byte: UInt8 = 0
         let got = read(first, &byte, 1)
         #expect(got == 0)                       // the revoked user's connection is closed
-        #expect(connect(a.relayPort) == -1)                         // and nothing listens for a new one
+        #expect(refused(a.relayPort))                                // and a new one gets nothing
         #expect(control.guestKeys.keys.contains("one") && control.guestKeys["one"]! == nil)            // the guest's list holds the owner's key only
         #expect(control.powers["one"] == "started")
         #expect(c.sessions()["SHA256:B"]?.count == 1)               // the other pair is untouched
@@ -230,6 +233,49 @@ final class FakeControl: InstanceControl {
         #expect(lines == ["got ping", "two", "lines"])
         #expect((try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int).map { $0 & 0o077 } == 0)
         #expect(ControlSocket.call(path: root.appendingPathComponent("none.sock").path, ["op": "ping"]) { _ in } == nil)
+    }
+
+    @Test func revokingEndsTheValidGrantNotAnExpiredEntry() throws {
+        let now = Date()
+        try grant(keyA, "SHA256:A", "one", expires: now.addingTimeInterval(-1) + 2)
+        // Nobody marked the expiry yet (the service was not running); the instance goes to another key.
+        let later = now.addingTimeInterval(10)
+        let second = try store.grant(key: keyB, fingerprint: "SHA256:B", label: "who", instance: "one", instanceID: "ID-ONE", expires: nil, now: later)
+        let ended = try store.end("one", reason: "revoked", now: later)
+        #expect(ended?.fingerprint == second.fingerprint)
+        #expect(store.active(later).isEmpty)
+        #expect(store.grants().map(\.reason) == ["expired", "revoked"])
+    }
+
+    @Test func aHistoryThatCannotBeReadIsNeverReplaced() throws {
+        try grant(keyA, "SHA256:A", "one")
+        try Files.write("{ not the grants", to: store.grantsFile)
+        #expect(kind { try grant(keyB, "SHA256:B", "two") } == .missingData)
+        #expect(kind { _ = try store.end("one", reason: "revoked") } == .missingData)
+        #expect(Files.text(store.grantsFile) == "{ not the grants")
+    }
+
+    @Test func aKeyThatMovesToAnotherInstanceGetsANewStreamAndLosesTheOldOne() throws {
+        let guest = greeter(); defer { guest.close() }
+        let control = FakeControl(); control.target = ("127.0.0.1", guest.port); control.powers = ["one": "started", "two": "started"]
+        let now = Date()
+        let first = try grant(keyA, "SHA256:A", "one", expires: now.addingTimeInterval(60))
+        let c = controller(control); defer { c.stop() }
+        c.sync(now: now)
+        let held = connect(first.relayPort)
+        #expect(line(held) == "hello")
+        // The grant expires and the same key is assigned another instance before the service looks again.
+        let later = now.addingTimeInterval(61)
+        let second = try store.grant(key: keyA, fingerprint: "SHA256:A", label: "who", instance: "two", instanceID: "ID-TWO", expires: nil, now: later)
+        let report = c.sync(now: later)
+        #expect(report.count == 1 && report[0].contains("one: access of SHA256:A") && report[0].contains("expired"), "\(report)")
+        var byte: UInt8 = 0
+        let got = read(held, &byte, 1)
+        #expect(got == 0)                                                // the stream to the first instance is cut
+        #expect(refused(first.relayPort))
+        let fresh = connect(second.relayPort)                            // and the new grant has its own
+        #expect(line(fresh) == "hello")
+        close(held); close(fresh)
     }
 
     @Test func theScreenRefreshAgentIsWellFormedAndInstalledOnlyWhenItDiffers() throws {

@@ -58,6 +58,11 @@ final class AccessService {
         try Files.write(AccessPolicy.sshdConfig(config, store), to: store.sshdConfig)
         controller.sync()
         try session.runner.require("checking the SSH server's settings", "/usr/sbin/sshd", ["-t", "-f", store.sshdConfig.path])
+        // The socket first: if it cannot be opened, no SSH server was started that would be left behind.
+        try ControlSocket.serve(path: store.socket.path) { [unowned self] request, reply in
+            guard let fingerprint = request["gate"] else { return self.owner(request, reply) }
+            return self.controller.handle(fingerprint: fingerprint, command: request["command"] ?? "", client: request["client"] ?? "?", reply: reply)
+        }
         if !Files.exists(store.sshdLog) { FileManager.default.createFile(atPath: store.sshdLog.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
         let sshd = Process(), sshdLog = FileHandle(forWritingAtPath: store.sshdLog.path)
         _ = try? sshdLog?.seekToEnd()
@@ -70,10 +75,6 @@ final class AccessService {
         awake.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate"); awake.arguments = ["-i", "-s", "-w", String(getpid())]
         try? awake.run()
         children = [sshd, awake]
-        try ControlSocket.serve(path: store.socket.path) { [unowned self] request, reply in
-            guard let fingerprint = request["gate"] else { return self.owner(request, reply) }
-            return self.controller.handle(fingerprint: fingerprint, command: request["command"] ?? "", client: request["client"] ?? "?", reply: reply)
-        }
         for s in [SIGTERM, SIGINT, SIGHUP] {
             signal(s, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: s, queue: .global())
