@@ -2,7 +2,7 @@
 
 Build, run and remotely access AI virtual machines on your Mac.
 
-**What works today.** The local commands: build or download a base, create Ubuntu and macOS VMs from it, start, stop, restart, inspect, benchmark and remove them ([section 6](#6-run-vms-locally)), and the same logic as a Swift library ([section 7](#7-use-the-library)). **Interface preview.** Remote sharing in sections 2 and 3 is a design: `share`, `access`, `remote` and `doctor` do not exist yet, and desktop access in the diagram is a draft.
+**What works today.** The local commands: build or download a base, create Ubuntu and macOS VMs from it, start, stop, restart, inspect, benchmark and remove them ([section 6](#6-run-vms-locally)); the same logic as a Swift library ([section 7](#7-use-the-library)); and remote access for one person per VM through `utm-cli access` ([section 3](#3-share-a-vm-with-one-person)).
 
 ## 1. Project and licensing
 
@@ -14,99 +14,64 @@ Check both host and guest terms. Under the [macOS 27 agreement](https://www.appl
 
 ## 2. How it works
 
-![Proposed architecture for remote VM control and guest access](utm-cli.svg)
+![Remote VM control and guest access](utm-cli.svg)
 
 | Location | Required | Optional |
 | --- | --- | --- |
-| Owner's Apple Silicon Mac | Stock UTM, utm-cli, an active authorized host session and restricted SSH control | Existing private network |
-| Remote computer | OpenSSH, a locally generated key and verified connection details | utm-cli shortcuts, RDP viewer for Ubuntu or Screen Sharing on a second Mac |
-| Guest | Guest SSH, a distinct host key and the chosen workload | Desktop service, enabled inside this VM only |
+| Owner's Apple Silicon Mac | Stock UTM, utm-cli, the owner logged in, `utm-cli access` running in that session | A router port forward, or an existing private network |
+| Remote computer | OpenSSH, a key made there, the profile folder from the owner | An RDP client for Ubuntu or Screen Sharing on a Mac |
+| Guest | Its own SSH server and host key | A desktop service and an application, on the guest's loopback |
 
-Use a trusted owner and disposable data. The owner can open the VM. Administrators sharing a guest can see each other's files. This guide uses Ubuntu for sharing with a friend. The proposed macOS use case is personal access by the same owner from another Mac. Confirm applicable permissions before starting.
+One SSH public key is one remote user. A key has one VM and a VM has one key at a time. That user can ask for `status`, `start`, `stop` and `restart` of the VM and is its administrator inside; the Mac itself gives them no shell, no file transfer and no other forward. The owner of the Mac is trusted: the owner can open the VM in UTM at any time, and nothing here hides a guest from its owner. Use disposable data.
 
-## 3. Share an Ubuntu VM with a friend
+## 3. Share a VM with one person
 
-### Remote computer · create a key
+The steps are the same for an Ubuntu and a macOS guest. [docs/remote-access.md](docs/remote-access.md) has the whole procedure, the routes and the limits.
 
-Use a fresh filename. Keep the private key and its passphrase on this computer. Send only the public key to the owner.
-
-```sh
-ssh-keygen -t ed25519 -f ~/.ssh/lab_friend
-cat ~/.ssh/lab_friend.pub
-```
-
-### Owner's Mac · prepare once
-
-Install stock UTM and the CLI. Keep the Mac online and awake. Authorize the CLI to control UTM in the current login session. Start with a verified local recipe. Prepare the guest and supply a model separately. Verify the guest key from its console. The example uses a proposed CLI contract.
+**Remote computer.** Make a key and send the public half to the owner. The private key stays there.
 
 ```sh
-utm-cli doctor
-utm-cli catalog list
-utm-cli create lab --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --set LLAMA_MODEL=/models/model.gguf
-utm-cli start lab
-utm-cli share lab --key ./lab_friend.pub --expires 24h --allow status,start,stop,restart,ssh,api
-utm-cli access list lab
-utm-cli stop lab
+ssh-keygen -t ed25519 -f ~/.ssh/lab_key
+cat ~/.ssh/lab_key.pub
 ```
 
-Forward one external TCP port, for example 28142, to the restricted SSH endpoint reported by the CLI. Never forward the Mac's normal login, screen sharing, RDP, VNC or model service. If inbound connections are unavailable, both people can evaluate their own existing Tailscale network. Record that route separately.
-
-Give the user the address, port, restricted login name, grant ID, expiry, guest username and both public host keys. Confirm fingerprints over a separate trusted channel.
-
-### Remote computer · start and connect
-
-Example for a Unix OpenSSH client. The endpoint and names below are placeholders. The profile uses a local OpenSSH command to request a fixed stream to this VM. Review and enter it yourself. Never execute commands supplied in an untrusted profile. The restricted endpoint binds the key to one VM. It only accepts the documented verbs and cannot forward to arbitrary destinations.
-
-Save the confirmed public host keys in `~/.ssh/known_hosts` under the aliases `lab-control` and `lab-guest`. Add these entries to `~/.ssh/config`.
-
-```sshconfig
-Host lab-control lab-guest
-    IdentityFile ~/.ssh/lab_friend
-    IdentitiesOnly yes
-    StrictHostKeyChecking yes
-    ForwardAgent no
-
-Host lab-control
-    HostName owner.example.org
-    Port 28142
-    User vm-access
-    HostKeyAlias lab-control
-
-Host lab-guest
-    HostName lab-guest
-    User llama
-    HostKeyAlias lab-guest
-    ProxyCommand ssh -T lab-control connect
-```
-
-The owner endpoint stays available when the guest is off. Start the assigned guest, wait for SSH readiness, then open a shell.
+**Owner's Mac, once.** Choose the address the user will dial: this Mac's LAN address, or your router's public address with one TCP port forwarded to this Mac. Never forward the Mac's own Remote Login, Screen Sharing or a guest port.
 
 ```sh
-ssh -T lab-control start
-ssh -T lab-control status
-ssh lab-guest
+utm-cli access init --endpoint owner.example.org:7777
+utm-cli access enable        # a LaunchAgent in your login session; utm-cli access serve runs it in a terminal instead
+utm-cli access diagnose
 ```
 
-Only the last command opens a shell, inside the VM. No downloaded client scripts are required. If a fingerprint changes, stop and confirm it with the owner. Optional CLI wrappers can expose the same actions as `utm-cli remote start lab` and `utm-cli remote status lab`.
-
-### Use the model and stop
-
-Forward the model service separately. Open `http://127.0.0.1:18080` on this computer. If SSH works but inference fails, check model availability and guest service health.
+**Owner's Mac, per person.** The VM exists and has been started once (section 6), so its host key is known.
 
 ```sh
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 lab-guest
+utm-cli access grant lab --key ./lab_key.pub --label Alex --expires 24h
+utm-cli access profile lab --output ./lab-for-alex
+utm-cli access list
 ```
 
-Close the shell and tunnels, then stop the VM with `ssh -T lab-control stop`. Stopping affects every connected user.
+Send the folder: three text files with OpenSSH settings and two public host keys, no secret and nothing that runs. Read the two fingerprints `profile` printed to the user over another channel.
 
-### Owner's Mac · withdraw access
+**Remote computer.** Put the key's path in `IdentityFile` of `ssh_config`, compare `ssh-keygen -lf known_hosts` with what the owner read out, then, inside the folder:
 
 ```sh
-utm-cli access sessions lab
-utm-cli access revoke lab GRANT_ID
+ssh -F ssh_config lab-control status     # works while the VM is off
+ssh -F ssh_config lab-control start
+ssh -F ssh_config lab                    # a shell in the guest, as its administrator
+ssh -F ssh_config -N -L 127.0.0.1:18080:127.0.0.1:8080 lab     # a tunnel to a port of the guest's loopback
+ssh -F ssh_config lab-control stop
 ```
 
-Verify that managed sessions close and that the revoked key cannot reconnect or restart the VM. Check a second valid grant independently. Remove temporary router rules when sharing ends. Revocation cannot recover copied data or undo changes made inside the guest.
+The desktop goes through the same kind of tunnel, to port 3389 (RDP, Ubuntu) or 5900 (Screen Sharing, macOS), once the user has switched it on inside the guest.
+
+**Owner's Mac, to end it.**
+
+```sh
+utm-cli access revoke lab
+```
+
+Open connections close within a second and new ones are refused; the VM keeps the power state it had, and other people's VMs are not touched. An expiry does the same by itself. Revocation cannot recover copied data or undo changes made inside the guest.
 
 ## 4. Build an Ubuntu image
 

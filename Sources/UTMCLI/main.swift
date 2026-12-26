@@ -2,7 +2,7 @@ import Foundation
 import UTMCore
 import StockUTM
 
-let version = "0.2.0"
+let version = "0.3.0"
 
 // During a build ssh starts this executable once to be told the build password: started with the variable set,
 // it prints the file the variable names and exits. Nothing else is done in that role.
@@ -82,6 +82,10 @@ macOS copies (the same instances, by their earlier commands)
   utm-cli copy screen <name> [--off]      switch Screen Sharing on in the copy over SSH and open it through an SSH
                                           forward; --off closes the forward and switches it off again
   utm-cli copy drop-seed <name>           detach the first-boot seed disk of a stopped copy
+
+Remote access (utm-cli access help lists the commands)
+  utm-cli access init|enable|disable|remove|status|diagnose     the optional control service on this Mac
+  utm-cli access grant|revoke|list|profile                      who may start, use and stop which instance
 
   utm-cli version
 
@@ -226,6 +230,7 @@ do {
     case "build": try buildCommand(rest)
     case "copy": try copyCommand(rest)
     case "verify": try verifyCommand(rest)
+    case "access": try Access().run(rest)
     case "version", "--version": print("utm-cli \(version)")
     case "-h", "--help", "help": print(usage)
     default: say(usage); exit(2)
