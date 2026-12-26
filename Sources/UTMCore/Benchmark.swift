@@ -186,12 +186,23 @@ public extension CopyManager {
         // Which process answered: the instance's application, or something else. Only an address inside the
         // guest can be tied to one of its processes at all.
         var serving = local.map { servingProcess(r, session: session, endpoint: $0) } ?? ServingProcess()
-        // A server that was replaced while it was measured: the log found now is the replacement's and says
-        // nothing certain about the requests that were answered before.
-        if let was = before?.identity, was != serving.identity {
-            serving = ServingProcess(unknown: "the process that serves the measured address changed during the measurement (before: \(was); after: \(serving.identity ?? "none found")), so its log cannot be tied to the measured requests")
-        } else if before?.application == false, let now = serving.identity {
-            serving = ServingProcess(unknown: "the process that serves the measured address appeared during the measurement (after: \(now)), so its log cannot be tied to the measured requests")
+        // The log counts only for a process that was identified before the first request, is the same run
+        // afterwards, and is still that run once its log was read. Anything else leaves it open whose log it is.
+        if let local, let now = serving.identity {
+            func refuse(_ why: String) { serving = ServingProcess(unknown: "\(why), so its log cannot be tied to the measured requests") }
+            if let was = before?.identity {
+                if was != now { refuse("the process that serves the measured address changed during the measurement (before: \(was); after: \(now))") }
+                else if serving.log != nil, servingProcess(r, session: session, endpoint: local, readLog: false).identity != now {
+                    refuse("the process that serves the measured address changed while its log was read (\(now))")
+                }
+            } else if before?.application == false {
+                // Nothing of the guest's own answered there before, or nothing that could be named.
+                refuse("the process that serves the measured address appeared during the measurement (after: \(now))")
+            } else {
+                refuse(before?.unknown ?? "the process that serves the measured address could not be identified before the measurement (after: \(now))")
+            }
+        } else if let was = before?.identity {
+            serving = ServingProcess(unknown: "the process that served the measured address before the measurement (\(was)) was not found after it, so no log can be tied to the measured requests")
         }
         // The application's own log, for the lines the caller asked for.
         var evidence: [String: [String]] = [:]

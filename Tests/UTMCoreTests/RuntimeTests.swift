@@ -506,7 +506,7 @@ enum Shared {
             if exe == "/usr/bin/ssh", let c = args.last {
                 if c.hasPrefix("curl -sS -m 30 ") { return ProcessResult(status: 0, stdout: "{\"timings\":{\"predicted_per_second\":60}}\n200 1.0") }
                 if c.contains("lsof -nP -iTCP:8081") { return ProcessResult(status: 0, stdout: serving.isEmpty ? "" : "p772\nf3\ntIPv4\nn127.0.0.1:8081\n") }
-                if c.hasPrefix("l=772;") { return ProcessResult(status: 0, stdout: serving + " started=\(startedAt)\n") }
+                if c.hasPrefix("l=772;") { return ProcessResult(status: 0, stdout: serving + " startcommand=no started=\(startedAt)\n") }
                 if c.contains("utm-base-app.log") { return ProcessResult(status: 0, stdout: shimLog) }
             }
             return original(exe, args)
@@ -537,6 +537,36 @@ enum Shared {
         #expect(replaced.backend.observed == "unverified" && replaced.backend.basis.last?.contains("changed during the measurement") == true)
         s.guest.runner.handler = stable; startedAt = "Fri_Dec_25_23:00:00_2026"
         #expect(try s.m.benchmark("demo", request: request).backend.observed == "metal-shim")
+        // Replaced between the lookup after the requests and the reading of its log: the third lookup differs.
+        lookups = 0
+        s.guest.runner.handler = { exe, args in
+            if exe == "/usr/bin/ssh", let c = args.last, c.hasPrefix("l=772;") { lookups += 1; startedAt = lookups <= 2 ? "Fri_Dec_25_23:00:00_2026" : "Fri_Dec_25_23:11:00_2026" }
+            return stable(exe, args)
+        }
+        let late = try s.m.benchmark("demo", request: request)
+        #expect(lookups == 3 && late.backend.observed == "unverified" && late.backend.basis.last?.contains("changed while its log was read") == true)
+        // The first lookup fails and the second succeeds: the server that answered was never identified.
+        lookups = 0; startedAt = "Fri_Dec_25_23:00:00_2026"
+        s.guest.runner.handler = { exe, args in
+            if exe == "/usr/bin/ssh", let c = args.last, c.contains("lsof -nP -iTCP:8081") { lookups += 1; if lookups == 1 { return ProcessResult(status: 255, stderr: "Connection closed") } }
+            return stable(exe, args)
+        }
+        let unidentified = try s.m.benchmark("demo", request: request)
+        #expect(unidentified.backend.observed == "unverified" && unidentified.backend.basis.last?.contains("could not be identified before the measurement") == true)
+        // Nothing listened before and the application does afterwards: it appeared.
+        lookups = 0
+        s.guest.runner.handler = { exe, args in
+            if exe == "/usr/bin/ssh", let c = args.last, c.contains("lsof -nP -iTCP:8081") { lookups += 1; if lookups == 1 { return ProcessResult(status: 1, stdout: "") } }
+            return stable(exe, args)
+        }
+        #expect(try s.m.benchmark("demo", request: request).backend.basis.last?.contains("appeared during the measurement") == true)
+        // A stable server that is not the application: the same process before and after, and the reason
+        // stays that it is not the application, not that anything appeared or changed.
+        s.guest.runner.handler = stable
+        serving = "application=no shim=no"
+        let foreign = try s.m.benchmark("demo", request: request)
+        #expect(foreign.backend.observed == "unverified" && foreign.backend.basis.last?.contains("is not served by the instance's application") == true)
+        serving = "application=yes shim=yes"
         // An address on another host is not the guest's to describe, whatever runs locally on that port.
         serving = "application=yes shim=yes"
         request.url = "http://other-host:8081/completion"
@@ -685,8 +715,8 @@ enum Shared {
         // The application's server on 127.0.0.1 and a server started by hand on ::1, listed first.
         let listing = "p650\nf7\ntIPv6\nn[::1]:8080\np772\nf3\ntIPv4\nn127.0.0.1:8080\n"
         guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 0, stdout: listing)),
-                         ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes started=Fri_Dec_25_23:00:00_2026\n")),
-                         ("l=650;", ProcessResult(status: 0, stdout: "application=no shim=no started=Fri_Dec_25_23:05:00_2026\n")),
+                         ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes startcommand=no started=Fri_Dec_25_23:00:00_2026\n")),
+                         ("l=650;", ProcessResult(status: 0, stdout: "application=no shim=no startcommand=no started=Fri_Dec_25_23:05:00_2026\n")),
                          ("utm-base-app.log", ProcessResult(status: 0, stdout: shimLog))]
         func endpoint(_ url: String) throws -> CopyManager.GuestEndpoint { try #require(CopyManager.guestLocal(url)) }
         // By its exact address the application's process is found, though another process is listed first.
@@ -704,6 +734,12 @@ enum Shared {
         let seen = ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: byName.application, shimLoaded: byName.shim, log: byName.log ?? [], gpuMean: 95, servingUnknown: byName.unknown))
         #expect(seen.observed == "unverified" && seen.basis.last?.contains("process 650, 772") == true)
         #expect(v4.identity == "process 772 started Fri_Dec_25_23:00:00_2026")
+        // The same process started through the base's start command: its start writes no line of its own, so an
+        // earlier start's lines, which are in the log, are not taken for it.
+        guest.answers[1] = ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes startcommand=yes started=Fri_Dec_25_23:00:00_2026\n"))
+        let commanded = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/completion"))
+        #expect(commanded.application == nil && commanded.log == nil && commanded.unknown?.contains("started through a start command") == true && commanded.identity == v4.identity)
+        #expect(ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: commanded.application, shimLoaded: commanded.shim, log: commanded.log ?? [], gpuMean: 95, servingUnknown: commanded.unknown)).observed == "unverified")
         // Nothing listens: lsof ends with status 1 and says nothing. That is an absent listener.
         guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 1, stdout: ""))]
         #expect(m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/")).application == false)
