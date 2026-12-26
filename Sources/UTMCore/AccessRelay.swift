@@ -43,8 +43,17 @@ public final class Relay {
 
     private func serve(_ c: Int32) {
         Relay.quiet(c)
-        let u = socket(AF_INET, SOCK_STREAM, 0)
-        guard u >= 0, let t = target(), Relay.with(Relay.address(t.host, t.port), { connect(u, $0, $1) }) == 0 else { close(c); if u >= 0 { close(u) }; return }
+        // The guest's side is tried a few times: a forwarded port that is handed two connections in the same
+        // moment can refuse one of them.
+        var u: Int32 = -1
+        if let t = target() {
+            for attempt in 0..<5 where u < 0 {
+                if attempt > 0 { usleep(200_000) }
+                let s = socket(AF_INET, SOCK_STREAM, 0)
+                if s >= 0, Relay.with(Relay.address(t.host, t.port), { connect(s, $0, $1) }) == 0 { u = s } else if s >= 0 { close(s) }
+            }
+        }
+        guard u >= 0 else { close(c); return }
         Relay.quiet(u)
         lock.lock()
         if stopped { lock.unlock(); close(c); close(u); return }
