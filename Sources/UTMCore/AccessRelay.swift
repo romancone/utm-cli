@@ -185,16 +185,18 @@ public final class AccessController {
         }
         for l in report { log(l) }
         // The guests are looked at every ten seconds, and at once when the owner has just changed a grant.
-        if guestsNow { lastGuestPass = now; report += guests.sync { guestPass(active) } }
-        else if now.timeIntervalSince(lastGuestPass) >= 10 { lastGuestPass = now; guests.async { [weak self] in _ = self?.guestPass(active) } }
+        if guestsNow { lastGuestPass = now; report += guests.sync { guestPass(all, now) } }
+        else if now.timeIntervalSince(lastGuestPass) >= 10 { lastGuestPass = now; guests.async { [weak self] in _ = self?.guestPass(all, now) } }
         return report
     }
-    /// Brings the key list of every running assigned guest in line. Runs on the one queue that writes them.
-    func guestPass(_ active: [Grant]) -> [String] {
-        active.filter { control.power($0.instance) == "started" }.compactMap { g in
-            guard let r = control.setGuestKeys(g.instance, grant: g) else { return "\(g.instance): the guest does not answer yet; its key list is written when it does" }
-            if r == "written" { log("\(g.instance): guest key list written for \(g.fingerprint)") }
-            return "\(g.instance): guest key list \(r)"
+    /// Brings the key list of every running guest that was ever assigned in line: the assigned user's key where
+    /// there is one, none where the assignment has ended. Runs on the one queue that writes them.
+    func guestPass(_ all: [Grant], _ now: Date) -> [String] {
+        Set(all.map(\.instance)).sorted().filter { control.power($0) == "started" }.compactMap { name in
+            let g = all.first { $0.instance == name && $0.active(now) }
+            guard let r = control.setGuestKeys(name, grant: g) else { return g == nil ? nil : "\(name): the guest does not answer yet; its key list is written when it does" }
+            if r == "written" { log("\(name): guest key list \(g.map { "written for \($0.fingerprint)" } ?? "cleared")") }
+            return g == nil ? nil : "\(name): guest key list \(r)"
         }
     }
 

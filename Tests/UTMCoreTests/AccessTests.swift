@@ -196,7 +196,13 @@ final class FakeControl: InstanceControl {
         #expect(c.handle(fingerprint: "SHA256:A", command: "start two", client: "c") { _ in } == 77)
         #expect(c.handle(fingerprint: "SHA256:A", command: "status; id", client: "c") { _ in } == 2)
         #expect(c.handle(fingerprint: "SHA256:Z", command: "start", client: "c") { _ in } == 77)
+        // Revoked while the instance is off: the key leaves the guest's list when the guest next runs.
         _ = try store.end("one", reason: "revoked")
+        _ = c.sync(guestsNow: true)
+        #expect(control.guestKeys["one"]! == "SHA256:A")
+        control.powers["one"] = "started"
+        _ = c.sync(guestsNow: true)
+        #expect(control.guestKeys["one"]! == nil)
         #expect(c.handle(fingerprint: "SHA256:A", command: "status", client: "c") { _ in } == 77)
         #expect(control.calls == ["status one", "start one", "stop one"])
     }
