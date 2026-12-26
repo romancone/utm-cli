@@ -68,8 +68,9 @@ Bases
       --no-publisher-check   do not require Apple's restore catalog to list the same image for virtual Macs
       --no-screen-sharing    skip the one step a person does at the build machine
       --check-source         download and verify the restore image, then stop
-      --check-inputs         check the arguments, the paths and, with --base, the builder commit, then stop;
-                             nothing is downloaded or installed
+      --check-inputs         check the arguments, the paths and, with --base, the builder commit, then stop:
+                             no restore image is downloaded and nothing is installed. With --base the catalog
+                             itself is fetched first if it is not in the cache. Not together with --check-source
       --repository <folder>  the utm-cli checkout with the guest assets (default: found from this executable)
   utm-cli verify macos --base <base.utm> [--report <folder>] [--keep-failed]
   An Ubuntu base is rebuilt with builder/ubuntu/build of the checkout (docs/ubuntu-image-builder.md).
@@ -94,6 +95,9 @@ func buildCommand(_ argv: [String]) throws {
     let a = try Arguments(Array(argv.dropFirst()), options: catalogOptions.union(["base", "restore-url", "build", "sha256", "config", "revision", "output", "work", "disk-gib", "memory-mib", "cpu-cores", "source-commit", "repository"]),
                           flags: ["keep-work", "keep-failed", "no-publisher-check", "no-screen-sharing", "check-source", "check-inputs"])
     guard a.positional.isEmpty else { throw UTMError("unexpected argument: \(a.positional[0])", code: 2) }
+    guard !(a.flag("check-inputs") && a.flag("check-source")) else {
+        throw UTMError("--check-inputs checks without touching the restore image and --check-source downloads and verifies it; give one of them", code: 2)
+    }
     // The inputs are explicit values either way: named on the command line, or read from the catalog's pins
     // for one base and then handed to the same builder. The builder itself never reads a catalog.
     let runner = SystemRunner(), data = DataRoot(), progress = StepLog(emit: say)

@@ -36,9 +36,17 @@ swift test
 | Execution | `VMAdapter` | Ten operations: `version`, `list`, `start`, `stop`, `delete`, `importBundle`, `addresses`, `removeDrive`, `registeredBundle`, `release`. Each is one operation; the core does the sequencing, waiting and checking. `BuildAdapter` adds what only an image build needs. |
 | Identities | `IdentityRegistry` | `reserveOrLoad`, `bindings`, `release`. The registry is the one place an identity is kept first, so a retry or a recovery gets the identity of the first attempt. Without one, files in the data root are used. |
 | Storage | `DataRoot` | The folder for instances' state. |
-| Processes | `CommandRunner` | The programs the core starts and waits for (`cp`, `hdiutil`, `ssh`, `ssh-keygen`, `unzip`, `zipinfo`, `nc`) go through it, with an argument vector and no shell. It must be safe to call from two threads: a benchmark samples the GPU while it sends requests. |
+| Processes | `CommandRunner` | The programs the core starts and waits for go through it, each with an argument vector that no shell interprets. It must be safe to call from two threads: a benchmark samples the GPU while it sends requests. |
 
-One program does not go through the runner: the SSH forward for a macOS copy's Screen Sharing keeps running after the call, so `openScreenTunnel` starts it with its `spawn` argument. A caller that intercepts every process passes its own `spawn` there as well.
+Which programs those are depends on what is called:
+
+| Part of the core | Programs |
+| --- | --- |
+| Instances: verification, creation, lifecycle, readiness | `zipinfo`, `unzip`, `cp`, `hdiutil`, `ssh-keygen`, `ssh`, `scp`, `nc`, `ps` |
+| Benchmark | `ssh`, and `ioreg` for the GPU's load. A runner that does not run `ioreg` gets a benchmark with a recorded failure, and no GPU backend can be verified in it; a workload whose log places no layer on a GPU is still reported as `cpu` |
+| macOS image build and `Verifier` | also `curl`, `git`, `sw_vers`, `sysctl`, `defaults`, `xcrun`, `xattr`, `diskutil`, `pfctl`, and `/bin/sh` and `/bin/bash`, which run the upstream shim's own build and check scripts and the guest scripts: those are explicit shell invocations of script files, not command lines assembled by the core |
+
+One program does not go through the runner: the SSH forward for a macOS copy's Screen Sharing keeps running after the call, so `openScreenTunnel` starts it with its `spawn` argument. A caller that intercepts every process passes its own `spawn` when it calls `openScreenTunnel` itself. `Verifier` opens that forward on its own and takes no such argument: a verification run starts one real `ssh` for it.
 
 The core keeps no policy: who may do what, which instance gets the GPU, when to retry or give up, and how long an operation may take are the caller's.
 
@@ -73,7 +81,7 @@ try instances.remove("lab")
 | `restart` | `stop`, the confirmed stop, then `start`. |
 | `shutdownAndRelease` | `stop`, the confirmed stop, then the adapter's `release`. The instance and its identity stay. |
 | `observe`, `discover`, `reconcile` | Read only. A machine the adapter holds that no instance owns is reported and left alone. Nothing is repaired or deleted. |
-| `remove` | Only a stopped instance, and only once the machine under its identifier was read and seen to have its name and its identity. A configuration that cannot be read or holds another identity fails with `identityConflict`: the adapter gets no delete request, and the record and the registry entry stay for another try. Deletes the machine, the registry entry and the instance's folder, in that order; never the base or anything outside the instance. |
+| `remove` | Only a stopped instance, and only once the machine under its identifier was read and seen to have its name and its identity. A configuration that cannot be read or holds another identity fails with `identityConflict`: the adapter gets no delete request, and the record and the registry entry stay for another try. Deletes the machine, the registry entry and the instance's folder, in that order; never the base or anything outside the instance. If the adapter no longer lists a machine under the recorded identifier, there is nothing to verify and nothing to delete there: the registry entry and the folder are removed and the adapter is not asked. A listing that fails is an error, never "absent". |
 | `diagnose` | Seven checks, each on its own: `boot`, `connectivity`, `ssh`, `storage`, `service`, `acceleration`, `benchmark`. A check that could not be made is `untested`, not `failed`. Which checks make an instance ready is the caller's decision. |
 | `benchmark` | One declared request, once cold and several times warm, with the workload's identity and the Mac's GPU load. A failed request is a failure in the report; the workload is never changed. The report's `backend` is what the workload was seen to run on, see below. |
 
@@ -86,10 +94,10 @@ try instances.remove("lab")
 | `cpu` | The server's log places no layer on a GPU device |
 | `vulkan-venus` | Layers placed on the Venus device, and the Mac's GPU busy during the warm requests |
 | `metal-shim` | Layers placed on a Metal device, the serving process started with the shim, and the Mac's GPU busy |
-| `metal` | Layers placed on a Metal device by a process without the shim: stock Metal |
-| `unverified` | Anything less: the measured address is served by another process than the instance's application, the log says nothing about placement, the shim or the GPU load could not be read, or the GPU was idle |
+| `metal` | Layers placed on a Metal device by a process without the shim, and the Mac's GPU busy: stock Metal |
+| `unverified` | Anything less: the address is not one inside the guest, it is served by another process than the instance's application, the log says nothing about placement, the shim or the GPU load could not be read, or the GPU was idle |
 
-The log is read for what a llama.cpp server says when it loads a model (`offloaded N/M layers`, `using device …`); a service that says nothing of the kind is reported as `unverified`, never guessed.
+The evidence comes only from the process that answers the measured address: the one container (Ubuntu) or process (macOS) with a TCP listener on that port and loopback address. It must be the same run before the requests, after them and after its log was read, and only what its current start logged counts. The log is read for what a llama.cpp server says when it loads a model (`offloaded N/M layers`, `using device …`). If that process cannot be singled out or identified, or its log says nothing of the kind, the result is `unverified`, never a guess.
 
 ## Failures
 

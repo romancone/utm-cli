@@ -169,6 +169,9 @@ public extension CopyManager {
             return BenchmarkReport.Run(phase: phase, index: index, httpStatus: status, seconds: seconds, metrics: metrics, responseSHA256: Digest.sha256(body))
         }
         var runs: [BenchmarkReport.Run] = []
+        // Which process serves the address before anything is sent: it must still be the same one afterwards.
+        let local = CopyManager.guestLocal(request.url)
+        let before = local.map { servingProcess(r, session: session, endpoint: $0, readLog: false) }
         if let cold = send("cold", 1) { runs.append(cold) }
         let sampler = GPUSampler(runner: runner)
         sampler.start()
@@ -180,23 +183,43 @@ public extension CopyManager {
         var medians: [String: Double] = [:]
         for key in Set(warm.flatMap { $0.metrics.keys }) { medians[key] = Statistics.median(warm.compactMap { $0.metrics[key] }) }
 
-        // Which process answered: the instance's application, or something else on that port.
-        let serving = servingProcess(r, session: session, port: URLComponents(string: request.url)?.port ?? 80)
-        // The application's own log, for the lines the caller asked for and for what the workload ran on.
+        // Which process answered: the instance's application, or something else. Only an address inside the
+        // guest can be tied to one of its processes at all.
+        var serving = local.map { servingProcess(r, session: session, endpoint: $0) } ?? ServingProcess()
+        // The log counts only for a process that was identified before the first request, is the same run
+        // afterwards, and is still that run once its log was read. Anything else leaves it open whose log it is.
+        if let local, let now = serving.identity {
+            func refuse(_ why: String) { serving = ServingProcess(unknown: "\(why), so its log cannot be tied to the measured requests") }
+            if let was = before?.identity {
+                if was != now { refuse("the process that serves the measured address changed during the measurement (before: \(was); after: \(now))") }
+                else if serving.log != nil, servingProcess(r, session: session, endpoint: local, readLog: false).identity != now {
+                    refuse("the process that serves the measured address changed while its log was read (\(now))")
+                }
+            } else if before?.application == false {
+                // Nothing of the guest's own answered there before, or nothing that could be named.
+                refuse("the process that serves the measured address appeared during the measurement (after: \(now))")
+            } else {
+                refuse(before?.unknown ?? "the process that serves the measured address could not be identified before the measurement (after: \(now))")
+            }
+        } else if let was = before?.identity {
+            serving = ServingProcess(unknown: "the process that served the measured address before the measurement (\(was)) was not found after it, so no log can be tied to the measured requests")
+        } else if serving.application == true {
+            // Evidence without an identity is never accepted, whatever a lookup returned.
+            serving = ServingProcess(unknown: serving.unknown ?? "the process that serves the measured address could not be identified, so its log cannot be tied to the measured requests")
+        }
+        // The application's own log, for the lines the caller asked for.
         var evidence: [String: [String]] = [:]
-        var applicationLog: [String] = []
-        if !request.evidence.isEmpty || serving.application == true {
+        if !request.evidence.isEmpty {
             let log = session.run(r.kind == .ubuntu ? "cd .local/share/utm-cli/application 2>/dev/null && docker compose logs --no-color 2>&1" : "cat Library/Logs/utm-base-app.log", timeout: 120)
             if case .exited(0, let text, _) = log {
                 // Only what the application wrote is evidence: never the words of a command that failed.
                 let lines = text.split(separator: "\n").map(String.init)
-                applicationLog = lines
                 keep(Data(lines.joined(separator: "\n").utf8), "application.log")
                 for (pattern, re) in patterns {
                     evidence[pattern] = Array(lines.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }.suffix(20))
                     if evidence[pattern]?.isEmpty == true { failures.append("no line of the application log matches \(pattern)") }
                 }
-            } else if !request.evidence.isEmpty { failures.append("the application log could not be read (\(log.output)); no evidence was taken from it") }
+            } else { failures.append("the application log could not be read (\(log.output)); no evidence was taken from it") }
         }
         var memory: [String: String] = [:]
         let facts = r.kind == .ubuntu ? "grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo | tr -s ' '" : "sysctl -n hw.memsize vm.swapusage; vm_stat | sed -n '2,6p' | tr -s ' '"
@@ -205,8 +228,10 @@ public extension CopyManager {
 
         let report = BenchmarkReport(name: name, guest: r.kind, taken: Stamp.iso(), workload: workload, runs: runs,
                                      warmMedianSeconds: Statistics.median(warm.map(\.seconds)), warmMedians: medians, acceleration: accelerationCheck(r, session: session),
-                                     backend: ObservedBackend.classify(BackendEvidence(guest: r.kind, servedByApplication: serving.application, shimLoaded: serving.shim,
-                                                                                         log: applicationLog, gpuMean: gpu?.mean)),
+                                     backend: local == nil
+                                        ? ObservedBackend(observed: ObservedBackend.unverified, basis: ["not verified: \(request.url) is not an address inside the guest, so no process of the guest can be tied to it"])
+                                        : ObservedBackend.classify(BackendEvidence(guest: r.kind, servedByApplication: serving.application, shimLoaded: serving.shim,
+                                                                                    log: serving.log ?? [], gpuMean: gpu?.mean, servingUnknown: serving.unknown)),
                                      gpu: gpu, evidence: evidence, memory: memory, failures: failures)
         try Files.writeJSON(report, to: benchmarkFile(name), mode: 0o644)
         if let responses { try Files.writeJSON(report, to: responses.appendingPathComponent("report.json"), mode: 0o644) }

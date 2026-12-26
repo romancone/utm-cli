@@ -95,6 +95,8 @@ public extension CopyManager {
     internal func serviceCheck(_ r: CopyRecord, session: GuestSSH, url: String?) -> ReadinessCheck {
         guard let app = r.plan?.application else { return ReadinessCheck("service", .untested, "a bare guest: no application was selected") }
         guard r.applied != nil else { return ReadinessCheck("service", .failed, "\(app.id) was selected but has not been handed to the guest yet") }
+        // What runs in the guest must be what the instance's settings say now, not what they said before a change.
+        guard applicationIsCurrent(r) else { return ReadinessCheck("service", .failed, "the settings of \(app.id) were changed and the guest has not taken them yet; start the instance again") }
         var values = ["application": app.id]
         let runs: RemoteOutcome
         switch r.kind {

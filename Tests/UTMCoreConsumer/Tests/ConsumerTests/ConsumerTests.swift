@@ -318,6 +318,28 @@ import UTMCore
         #expect(host.registry.kept.isEmpty && host.adapter.count("delete") == 0)
         #expect(kind { try host.manager.remove("ghost") } == .other)          // and then there is no such copy
     }
+    @Test func aCreationThatCanNeitherWriteItsRecordNorReleaseItsIdentitySaysSoAndIsRecoverable() throws {
+        let host = try Host()
+        // Both failures at once: the record's place is taken by a folder, so it cannot be written, and the
+        // registry refuses the release.
+        let record = host.manager.directory("demo").appendingPathComponent("copy.json")
+        host.registry.answer = { candidate in
+            try? FileManager.default.createDirectory(at: record.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+            return candidate
+        }
+        host.registry.releaseFails = true
+        do { try host.create("demo"); Issue.record("a creation that could not write its record succeeded") }
+        catch let e as UTMError { #expect(e.message.contains("Its identity could not be released") && e.message.contains("stays kept for demo")) }
+        // Nothing was made but the kept identity: no machine, no folder.
+        #expect(host.adapter.count("import") == 0 && !FileManager.default.fileExists(atPath: host.manager.directory("demo").path))
+        let kept = try #require(host.registry.kept["demo"])
+        // Removal releases it once the registry answers again, and a new creation then gets another identity.
+        #expect(kind { try host.manager.remove("demo") } == .other && host.registry.kept["demo"] != nil)
+        host.registry.releaseFails = false; host.registry.answer = nil
+        try host.manager.remove("demo")
+        #expect(host.registry.kept.isEmpty)
+        #expect(try host.create("demo").id != kept.hardware.uuid)
+    }
     @Test func aSecondOperationOnTheSameInstanceIsRefused() throws {
         let host = try Host()
         _ = try host.create("demo")
