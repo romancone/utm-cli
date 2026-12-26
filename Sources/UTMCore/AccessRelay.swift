@@ -74,13 +74,17 @@ public final class Relay {
             both.enter()
             Thread.detachNewThread {
                 var buffer = [UInt8](repeating: 0, count: 65536)
+                var finished = false        // this side said it has no more to send, and all it sent was passed on
                 copy: while true {
                     let n = read(from, &buffer, buffer.count)
-                    if n <= 0 { break }
+                    if n <= 0 { finished = n == 0; break }
                     var sent = 0
                     while sent < n { let w = buffer.withUnsafeBytes { write(to, $0.baseAddress! + sent, n - sent) }; if w <= 0 { break copy }; sent += w }
                 }
-                shutdown(from, SHUT_RDWR); shutdown(to, SHUT_RDWR); both.leave()
+                // A side that only stopped sending is passed on as that: the answer still on its way gets through.
+                // Anything else ends both directions.
+                if finished { shutdown(to, SHUT_WR) } else { shutdown(from, SHUT_RDWR); shutdown(to, SHUT_RDWR) }
+                both.leave()
             }
         }
         both.wait()
@@ -178,6 +182,8 @@ public final class AccessController {
     private let guests = DispatchQueue(label: "utm-cli.access.guest-keys")
     private var lastGuestPass = Date.distantPast
     private var passQueued = false
+    private let passes = NSLock()                   // one `sync` at a time, whoever asks
+    private var outcomes: [(at: Date, line: String)] = []      // what became of grants that ended, for the owner who asks next
 
     public init(store: AccessStore, control: InstanceControl, gate: String, data: String) { self.store = store; self.control = control; self.gate = gate; self.data = data }
 
@@ -185,6 +191,7 @@ public final class AccessController {
     /// grant is reported once. Ending a grant never waits for a guest: the guest's key list is cleared afterwards,
     /// at once when the owner asked (`guestsNow`), otherwise on the guests' own queue. Returns the report lines.
     @discardableResult public func sync(now: Date = Date(), guestsNow: Bool = false) -> [String] {
+        passes.lock(); defer { passes.unlock() }
         var report: [String] = []
         _ = try? store.expire(now)
         let all = store.grants()
@@ -213,6 +220,10 @@ public final class AccessController {
                 + "guest key list \(keys), power \(control.power(g.instance)) (unchanged)")
         }
         for l in report { log(l) }
+        // An owner who has just ended a grant is told what became of it even when the service's own pass was
+        // there first: outcomes of the last seconds are kept for the next owner request.
+        if guestsNow { report = outcomes.filter { now.timeIntervalSince($0.at) < 5 }.map(\.line) + report; outcomes = [] }
+        else { outcomes = (outcomes + report.filter { $0.contains(": access of ") }.map { (now, $0) }).suffix(20) }
         // The guests are looked at every ten seconds, at once when a grant has just ended, and before the answer
         // when the owner has just changed a grant. Only one pass waits at a time.
         if guestsNow { lastGuestPass = now; report += guests.sync { guestPass() } }

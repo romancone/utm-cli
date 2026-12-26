@@ -14,7 +14,8 @@ public struct Grant: Codable, Equatable {
     public var reason: String?           // revoked, expired
     public var relayPort: Int            // loopback port of the Mac that carries this grant's stream to guest SSH
 
-    public func active(_ now: Date = Date()) -> Bool { ended == nil && (expiry.map { now < $0 } ?? true) }
+    /// A recorded expiry that cannot be read counts as passed: a grant is never valid for longer than was written.
+    public func active(_ now: Date = Date()) -> Bool { ended == nil && (expires == nil || (expiry.map { now < $0 } ?? false)) }
     public var expiry: Date? { expires.flatMap(Grant.time) }
     public func state(_ now: Date = Date()) -> String { active(now) ? "active" : (reason ?? "expired") }
     public var until: String { expires ?? "revoked" }
@@ -23,8 +24,9 @@ public struct Grant: Codable, Equatable {
     /// "30m", "2h", "7d" from now, or an ISO 8601 time. Only a time that is still ahead.
     public static func expiry(_ s: String, now: Date = Date()) -> Date? {
         let unit: [Character: Double] = ["m": 60, "h": 3600, "d": 86400]
-        if let u = s.last, let seconds = unit[u], let n = Double(s.dropLast()), n > 0 { return now.addingTimeInterval(n * seconds) }
-        return time(s).flatMap { $0 > now ? $0 : nil }
+        let limit = now.addingTimeInterval(3660 * 86400)      // ten years: beyond that the stamp could not be read back
+        if let u = s.last, let seconds = unit[u], let n = Double(s.dropLast()), n > 0, n.isFinite, n * seconds < limit.timeIntervalSince(now) { return now.addingTimeInterval(n * seconds) }
+        return time(s).flatMap { $0 > now && $0 < limit ? $0 : nil }
     }
 }
 
@@ -194,7 +196,7 @@ public enum AccessPolicy {
         Port \(c.port)
         ListenAddress \(c.listen)
         HostKey \(s.hostKey.path)
-        PidFile none
+        PidFile \(s.file("sshd.pid").path)
         AuthorizedKeysFile \(s.authorizedKeys.path)
         AllowUsers \(c.user)
         StrictModes yes
@@ -344,11 +346,16 @@ extension CopyManager: InstanceControl {
         let grant = grant.flatMap { $0.instance == name && $0.instanceID.lowercased() == r.id.lowercased() ? $0 : nil }
         // An Ubuntu guest keeps the list in its account; a macOS guest in a root-owned file its SSH server names.
         let file = r.kind == .ubuntu ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys"
-        guard case .exited(0, let have, _) = s.run("cat \(file)", timeout: 20) else { return nil }
-        let want = AccessPolicy.guestKeys(current: have, grant: grant)
-        if have == want { return "in place" }
-        let install = r.kind == .ubuntu ? "install -m 600 \"$T\" \(file)"
-            : "if sudo -n true 2>/dev/null; then sudo -n install -o root -g wheel -m 644 \"$T\" \(file); else sudo -S -p '' install -o root -g wheel -m 644 \"$T\" \(file) < /var/db/utm-base/credential; fi"
-        return s.run("T=$(mktemp) && cat > \"$T\" && \(install); e=$?; rm -f \"$T\"; exit $e", input: Data(want.utf8), timeout: 30).succeeded ? "written" : nil
+        // One command inside the guest, so nothing an administrator writes meanwhile is replaced by an older copy
+        // read on the host: every line but the service's own is kept, the wanted line is added, and the list is
+        // put in place by a rename only if it differs.
+        let root = "if sudo -n true 2>/dev/null; then sudo -n \"$@\"; else sudo -S -p '' \"$@\" < /var/db/utm-base/credential; fi"
+        let place = r.kind == .ubuntu ? "N=$(mktemp \(file).XXXXXX) && cat \"$T\" > \"$N\" && chmod 600 \"$N\" && mv -f \"$N\" \(file)"
+            : "as() { \(root); }; as install -o root -g wheel -m 644 \"$T\" \(file).new && as mv -f \(file).new \(file)"
+        let command = "L=$(cat); T=$(mktemp) || exit 1; { grep -v ' \(AccessPolicy.guestMark)$' \(file) || true; [ -z \"$L\" ] || printf '%s\\n' \"$L\"; } > \"$T\"; "
+            + "if cmp -s \"$T\" \(file); then echo 'in place'; else \(place) && echo written; fi; e=$?; rm -f \"$T\"; exit $e"
+        let wanted = grant.map { "\($0.key) \(AccessPolicy.guestMark)" } ?? ""
+        guard case .exited(0, let out, _) = s.run(command, input: Data(wanted.utf8), timeout: 30) else { return nil }
+        return out.contains("written") ? "written" : out.contains("in place") ? "in place" : nil
     }
 }

@@ -81,6 +81,8 @@ struct Access {
             try Files.makeDirectory(plist.deletingLastPathComponent(), mode: 0o755)
             try PropertyListSerialization.data(fromPropertyList: agent, format: .xml, options: 0).write(to: plist)
             _ = launchctl("bootout", "\(domain)/\(agentLabel)"); _ = launchctl("enable", "\(domain)/\(agentLabel)")
+            // bootout returns before the old job has gone; loading the label again has to wait for that.
+            for _ in 0..<50 where agentLoaded { Thread.sleep(forTimeInterval: 0.2) }
             let r = launchctl("bootstrap", domain, plist.path)
             guard r.ok else { throw UTMError("launchctl could not load \(plist.path): \(r.err)") }
             var up = false

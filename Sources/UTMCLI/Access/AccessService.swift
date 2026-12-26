@@ -63,6 +63,15 @@ final class AccessService {
             guard let fingerprint = request["gate"] else { return self.owner(request, reply) }
             return self.controller.handle(fingerprint: fingerprint, command: request["command"] ?? "", client: request["client"] ?? "?", reply: reply)
         }
+        // An SSH server left by a service that ended without stopping it still holds the port: it is ended first.
+        // It is recognised by its recorded process and by running with this endpoint's settings file.
+        let pidFile = store.directory.appendingPathComponent("sshd.pid")
+        if let old = Files.text(pidFile).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }),
+           session.runner.run("/bin/ps", ["-o", "command=", "-p", String(old)]).out.contains("sshd") && session.runner.run("/bin/ps", ["-o", "command=", "-p", String(old)]).out.contains(store.sshdConfig.path) {
+            log("an SSH server of an earlier run (process \(old)) still held the endpoint; it is ended")
+            kill(old, SIGTERM)
+            for _ in 0..<30 where kill(old, 0) == 0 { Thread.sleep(forTimeInterval: 0.1) }
+        }
         if !Files.exists(store.sshdLog) { FileManager.default.createFile(atPath: store.sshdLog.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
         let sshd = Process(), sshdLog = FileHandle(forWritingAtPath: store.sshdLog.path)
         _ = try? sshdLog?.seekToEnd()

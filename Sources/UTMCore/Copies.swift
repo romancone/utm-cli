@@ -634,9 +634,12 @@ public final class CopyManager {
     /// Stopping a stopped instance succeeds.
     @discardableResult
     public func stop(_ name: String, allowForce: Bool = false, graceSeconds: Int = 120) throws -> StopOutcome {
-        let how = try exclusively(name) { try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds) }
-        afterStop(name)
-        return how
+        // The hook runs while the name is still held: nothing can have started the instance again before it.
+        try exclusively(name) {
+            let how = try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds)
+            afterStop(name)
+            return how
+        }
     }
     func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)

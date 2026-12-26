@@ -278,6 +278,47 @@ final class FakeControl: InstanceControl {
         close(held); close(fresh)
     }
 
+    @Test func anExpiryThatCannotBeReadBackIsNeverNoExpiry() throws {
+        for refused in ["99999999d", "infd", "nanh", "1e30m", "9999-01-01T00:00:00Z"] { #expect(Grant.expiry(refused) == nil, "\(refused)") }
+        #expect(Grant.expiry("3650d") != nil)
+        var g = try grant(keyA, "SHA256:A", "one")
+        #expect(g.active())
+        g.expires = "2027-13-45 soon"                                // a stamp the reader does not take
+        #expect(!g.active() && g.state() == "expired")
+        g.expires = ""
+        #expect(!g.active())
+    }
+
+    @Test func aSideThatOnlyStopsSendingStillGetsItsAnswer() throws {
+        let guest = greeter(); defer { guest.close() }
+        let control = FakeControl(); control.target = ("127.0.0.1", guest.port); control.powers = ["one": "started"]
+        let g = try grant(keyA, "SHA256:A", "one")
+        let c = controller(control); defer { c.stop() }
+        c.sync()
+        let client = connect(g.relayPort)
+        #expect(line(client) == "hello")
+        _ = "last\n".withCString { write(client, $0, 5) }
+        shutdown(client, SHUT_WR)                                    // nothing more to send; the answer is still to come
+        #expect(line(client) == "last")
+        var byte: UInt8 = 0
+        let end = read(client, &byte, 1)
+        #expect(end == 0)                                            // then the guest's side closes too and the stream ends
+        close(client)
+    }
+
+    @Test func theOwnerIsToldWhatBecameOfAGrantEvenWhenTheServicesOwnPassWasFirst() throws {
+        let control = FakeControl(); control.powers = ["one": "started"]
+        try grant(keyA, "SHA256:A", "one")
+        let c = controller(control); defer { c.stop() }
+        c.sync()
+        _ = try store.end("one", reason: "revoked")
+        #expect(c.sync().count == 1)                                 // the service's own pass ends the stream
+        let told = c.sync(guestsNow: true)                           // the owner's request, a moment later
+        #expect(told.filter { $0.contains("one: access of SHA256:A") && $0.contains("revoked") }.count == 1, "\(told)")
+        #expect(control.guestKeys["one"]! == nil)                    // and the guest's list is cleared before the answer
+        #expect(c.sync(guestsNow: true).filter { $0.contains("access of") }.isEmpty)       // told once
+    }
+
     @Test func theScreenRefreshAgentIsWellFormedAndInstalledOnlyWhenItDiffers() throws {
         let dir = root.appendingPathComponent("refresh"); try Files.makeDirectory(dir)
         try Files.write(ScreenRefresh.agent(login: "vmuser"), to: dir.appendingPathComponent("a.plist"))
