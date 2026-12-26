@@ -203,6 +203,11 @@ extension CopyManager {
         }
     }
 
+    /// A serving process whose start time could not be read: it is not identified, and no log is used for it.
+    static func unidentified(_ what: String) -> ServingProcess {
+        ServingProcess(unknown: "the start time of \(what) could not be read, so this run of it cannot be identified and its log cannot be tied to the measured requests")
+    }
+
     /// The part of a macOS guest's application log that the current start wrote. The log is one file across
     /// every start, and the base starts an application with `mise run start`, which announces each run with a
     /// line "[start] $ …": what follows the last such line is the current start. A log without that line does
@@ -240,14 +245,14 @@ extension CopyManager {
             guard container.project.hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
             // When this run of the container started: with its identifier, that names one run of one process.
             guard container.id.range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
-                  case .exited(0, let since, _) = session.run("docker inspect -f '{{.State.StartedAt}}' \(container.id)", timeout: 60) else { return ServingProcess(application: true) }
+                  case .exited(0, let since, _) = session.run("docker inspect -f '{{.State.StartedAt}}' \(container.id)", timeout: 60) else { return CopyManager.unidentified("container \(container.id)") }
             let started = since.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard started.range(of: "^[0-9][0-9T:.Z+-]+\\z", options: .regularExpression) != nil else { return ServingProcess(application: true) }
+            guard started.range(of: "^[0-9][0-9T:.Z+-]+\\z", options: .regularExpression) != nil else { return CopyManager.unidentified("container \(container.id)") }
             let identity = "container \(container.id) started \(started)"
             guard readLog else { return ServingProcess(application: true, identity: identity) }
             // A container's log is its standard output and its standard error. They are merged in the guest, in
             // the order they were written, so the last statement of the log is the server's latest.
-            guard case .exited(0, let log, _) = session.run("docker logs --since \(started) \(container.id) 2>&1", timeout: 120) else { return ServingProcess(application: true, identity: identity) }
+            guard case .exited(0, let log, _) = session.run("docker logs --since \(started) \(container.id) 2>&1", timeout: 120) else { return ServingProcess(application: true, log: nil, identity: identity) }
             return ServingProcess(application: true, log: log.split(separator: "\n").map(String.init), identity: identity)
         case .macos:
             // Every TCP listener on the port, with the address each listens on. lsof ends with status 1 and
@@ -274,18 +279,26 @@ extension CopyManager {
             let command = "l=\(pid); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
                 + "a=no; p=$l; for i in 1 2 3 4 5 6; do [ -n \"$p\" ] || break; [ \"$p\" = \"$j\" ] && a=yes; p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d ' '); done; "
                 + "s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; "
-                + "c=no; [ -e \"$HOME/.local/share/utm-base/current/start-command\" ] && c=yes; "
+                + "c=unknown; d=\"$HOME/.local/share/utm-base/current\"; if [ -d \"$d\" ] && [ -r \"$d\" ]; then if [ -e \"$d/start-command\" ]; then c=yes; else c=no; fi; fi; "
                 + "echo application=$a shim=$s startcommand=$c started=$(ps -o lstart= -p \"$l\" 2>/dev/null | tr -s ' ' '_')"
             guard case .exited(0, let out, _) = session.run(command, timeout: 60) else { return ServingProcess() }
             let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
             let started = fields.first { $0.hasPrefix("started=") }.map { String($0.dropFirst("started=".count)) } ?? ""
             let identity = started.isEmpty ? nil : "process \(pid) started \(started)"
             if fields.contains("application=yes") {
+                // Without its start time this run of the process cannot be told from another one under the
+                // same identifier, so nothing is read for it.
+                guard identity != nil else { return CopyManager.unidentified("process \(pid)") }
                 guard readLog else { return ServingProcess(application: true, shim: fields.contains("shim=yes"), identity: identity) }
                 // A selection with a start command is started without `mise run start`, so its start writes no
                 // line of its own into the log: the lines after the last such line would be an earlier start's.
                 guard fields.contains("startcommand=no") else {
-                    return ServingProcess(unknown: "the application is started through a start command, which writes no start line into its log, so what the current start wrote cannot be told from an earlier start's", identity: identity)
+                    // Only a selection that was seen to have no start command is read. One that has it, and one
+                    // that could not be looked at, are both left unread.
+                    let why = fields.contains("startcommand=yes")
+                        ? "the application is started through a start command, which writes no start line into its log, so what the current start wrote cannot be told from an earlier start's"
+                        : "the application's current selection could not be looked at, so it is not known whether its start writes a start line into its log"
+                    return ServingProcess(unknown: why, identity: identity)
                 }
                 let log = session.run("cat Library/Logs/utm-base-app.log", timeout: 120)
                 var lines: [String]?

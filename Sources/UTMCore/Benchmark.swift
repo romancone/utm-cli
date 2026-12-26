@@ -203,6 +203,9 @@ public extension CopyManager {
             }
         } else if let was = before?.identity {
             serving = ServingProcess(unknown: "the process that served the measured address before the measurement (\(was)) was not found after it, so no log can be tied to the measured requests")
+        } else if serving.application == true {
+            // Evidence without an identity is never accepted, whatever a lookup returned.
+            serving = ServingProcess(unknown: serving.unknown ?? "the process that serves the measured address could not be identified, so its log cannot be tied to the measured requests")
         }
         // The application's own log, for the lines the caller asked for.
         var evidence: [String: [String]] = [:]

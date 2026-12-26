@@ -553,6 +553,21 @@ enum Shared {
         }
         let unidentified = try s.m.benchmark("demo", request: request)
         #expect(unidentified.backend.observed == "unverified" && unidentified.backend.basis.last?.contains("could not be identified before the measurement") == true)
+        // The guest reports no start time for the serving process: in the second lookup only, and in every lookup.
+        // Without an identity its log is not read and nothing is verified.
+        for missingFrom in [2, 1] {
+            lookups = 0
+            let logReads = s.guest.commands.filter { $0.contains("utm-base-app.log") }.count
+            s.guest.runner.handler = { exe, args in
+                if exe == "/usr/bin/ssh", let c = args.last, c.hasPrefix("l=772;") { lookups += 1; startedAt = lookups >= missingFrom ? "" : "Fri_Dec_25_23:00:00_2026" }
+                return stable(exe, args)
+            }
+            let nameless = try s.m.benchmark("demo", request: request)
+            #expect(nameless.backend.observed == "unverified", "missing from lookup \(missingFrom)")
+            #expect(nameless.backend.basis.last?.contains("could not be read, so this run of it cannot be identified") == true || nameless.backend.basis.last?.contains("was not found after it") == true, "missing from lookup \(missingFrom): \(nameless.backend.basis.last ?? "")")
+            #expect(s.guest.commands.filter { $0.contains("utm-base-app.log") }.count == logReads, "missing from lookup \(missingFrom)")
+        }
+        startedAt = "Fri_Dec_25_23:00:00_2026"
         // Nothing listened before and the application does afterwards: it appeared.
         lookups = 0
         s.guest.runner.handler = { exe, args in
@@ -595,6 +610,14 @@ enum Shared {
         #expect(served.application == true && served.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
         // Its own log since its current start, with both streams merged in the guest in the order written.
         #expect(guest.commands.contains { $0 == "docker logs --since 2026-12-25T23:00:00.123456789Z 84fa05beefb3 2>&1" })
+        // No start time for the container: it is not identified, and its log is not read.
+        let venusReads = guest.commands.filter { $0.contains("docker logs") }.count
+        guest.answers[1] = ("docker inspect -f", ProcessResult(status: 0, stdout: "\n"))
+        let nameless = m.servingProcess(record, session: session, endpoint: v4)
+        #expect(nameless.application == nil && nameless.identity == nil && nameless.log == nil && nameless.unknown?.contains("the start time of container 84fa05beefb3 could not be read") == true)
+        guest.answers[1] = ("docker inspect -f", ProcessResult(status: 1, stderr: "Error: No such object"))
+        #expect(m.servingProcess(record, session: session, endpoint: v4).unknown?.contains("could not be read") == true)
+        #expect(guest.commands.filter { $0.contains("docker logs") }.count == venusReads)
         // A container of another project on that port, and no container at all.
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "0123456789ab|127.0.0.1:8080->8080/tcp|/home/ubuntu/other\n"))]
         #expect(m.servingProcess(record, session: session, endpoint: v4).application == false)
@@ -740,6 +763,18 @@ enum Shared {
         let commanded = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/completion"))
         #expect(commanded.application == nil && commanded.log == nil && commanded.unknown?.contains("started through a start command") == true && commanded.identity == v4.identity)
         #expect(ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: commanded.application, shimLoaded: commanded.shim, log: commanded.log ?? [], gpuMean: 95, servingUnknown: commanded.unknown)).observed == "unverified")
+        // The selection could not be looked at: that is not "no start command", and the log stays unread.
+        let readsBefore = guest.commands.filter { $0.contains("utm-base-app.log") }.count
+        guest.answers[1] = ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes startcommand=unknown started=Fri_Dec_25_23:00:00_2026\n"))
+        let unseen = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/completion"))
+        #expect(unseen.application == nil && unseen.log == nil && unseen.unknown?.contains("could not be looked at") == true)
+        // No start time: the process is not identified, so it is neither the application for certain nor read.
+        guest.answers[1] = ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes startcommand=no started=\n"))
+        let nameless = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/completion"))
+        #expect(nameless.application == nil && nameless.identity == nil && nameless.log == nil && nameless.unknown?.contains("the start time of process 772 could not be read") == true)
+        #expect(guest.commands.filter { $0.contains("utm-base-app.log") }.count == readsBefore)
+        #expect(ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: nameless.application, shimLoaded: true, log: try Self.log("macos-shim"), gpuMean: 95, servingUnknown: nameless.unknown)).observed == "unverified")
+        guest.answers[1] = ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes startcommand=no started=Fri_Dec_25_23:00:00_2026\n"))
         // Nothing listens: lsof ends with status 1 and says nothing. That is an absent listener.
         guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 1, stdout: ""))]
         #expect(m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/")).application == false)
