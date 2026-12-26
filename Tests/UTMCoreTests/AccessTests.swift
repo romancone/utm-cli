@@ -127,10 +127,23 @@ final class FakeControl: InstanceControl {
         #expect(AccessConfig.route("bad host", defaultPort: 7777) == nil); #expect(AccessConfig.route("h:0", defaultPort: 7777) == nil)
     }
 
-    @Test func theGuestKeyListIsTheOwnersKeyAndTheAssignedOne() throws {
+    @Test func onlyTheServicesOwnEntryInAGuestKeyListIsManaged() throws {
         let g = try grant(keyA, "SHA256:A", "one")
-        #expect(AccessPolicy.guestKeys(owner: "ssh-ed25519 OWNER\n", grant: nil) == "ssh-ed25519 OWNER\n")
-        #expect(AccessPolicy.guestKeys(owner: "ssh-ed25519 OWNER", grant: g) == "ssh-ed25519 OWNER\n\(keyA.line) utm-cli-access\n")
+        // Entries an administrator keeps, with their options, comments and order, are never touched.
+        let own = "ssh-ed25519 OWNER\nfrom=\"10.0.0.0/8\",command=\"/bin/date\" ssh-rsa ADMIN admin@laptop\n# a note\n\nssh-ed25519 OTHER utm-cli-access-not-ours\n"
+        #expect(AccessPolicy.guestKeys(current: own, grant: nil) == own)
+        let granted = AccessPolicy.guestKeys(current: own, grant: g)
+        #expect(granted == own + "\(keyA.line) utm-cli-access\n")
+        #expect(AccessPolicy.guestKeys(current: granted, grant: g) == granted)                 // synchronizing again changes nothing
+        // Another user's grant replaces the service's entry and nothing else; revocation and expiry remove it alone.
+        var other = g; other.key = keyB.line
+        #expect(AccessPolicy.guestKeys(current: granted, grant: other) == own + "\(keyB.line) utm-cli-access\n")
+        #expect(AccessPolicy.guestKeys(current: granted, grant: nil) == own)
+        // The same key added by an administrator is the administrator's entry and stays after a revocation.
+        let both = "\(keyA.line) mine\n\(keyA.line) utm-cli-access\n"
+        #expect(AccessPolicy.guestKeys(current: both, grant: nil) == "\(keyA.line) mine\n")
+        #expect(AccessPolicy.guestKeys(current: "", grant: g) == "\(keyA.line) utm-cli-access\n")
+        #expect(AccessPolicy.guestKeys(current: "ssh-ed25519 OWNER", grant: g) == "ssh-ed25519 OWNER\n\(keyA.line) utm-cli-access\n")
     }
 
     @Test func theGrantFixtureIsWhatTheStoreReads() throws {
@@ -140,14 +153,14 @@ final class FakeControl: InstanceControl {
         #expect(AccessKey(line: grants[0].key) != nil)
     }
 
-    /// A listener that sends one greeting and then waits for the other side to close.
+    /// A listener that sends one greeting and then sends back every byte it gets, until the other side closes.
     func greeter() -> (port: Int, close: () -> Void) {
         let s = socket(AF_INET, SOCK_STREAM, 0)
         let bound = Relay.with(Relay.address("127.0.0.1", 0)) { bind(s, $0, $1) }
         #expect(bound == 0); listen(s, 4)
         var a = sockaddr_in(); var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = getsockname(s, $0, &len) } }
-        Thread.detachNewThread { while true { let c = accept(s, nil, nil); if c < 0 { return }; _ = "hello\n".withCString { write(c, $0, 6) }; Thread.detachNewThread { var b: UInt8 = 0; while read(c, &b, 1) > 0 {}; close(c) } } }
+        Thread.detachNewThread { while true { let c = accept(s, nil, nil); if c < 0 { return }; _ = "hello\n".withCString { write(c, $0, 6) }; Thread.detachNewThread { var b: UInt8 = 0; while read(c, &b, 1) > 0 { _ = write(c, &b, 1) }; close(c) } } }
         return (Int(UInt16(bigEndian: a.sin_port)), { close(s) })
     }
     func connect(_ port: Int) -> Int32 {
@@ -178,7 +191,8 @@ final class FakeControl: InstanceControl {
         #expect(control.guestKeys.keys.contains("one") && control.guestKeys["one"]! == nil)            // the guest's list holds the owner's key only
         #expect(control.powers["one"] == "started")
         #expect(c.sessions()["SHA256:B"]?.count == 1)               // the other pair is untouched
-        _ = "x".withCString { write(second, $0, 1) }
+        _ = "still\n".withCString { write(second, $0, 6) }
+        #expect(line(second) == "still")                                 // and still carries data both ways, without reconnecting
         #expect(Files.text(store.authorizedKeys)?.split(separator: "\n").count == 1)
         #expect(c.sessions()["SHA256:A"] == nil)
         close(first); close(second)

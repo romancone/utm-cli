@@ -113,8 +113,8 @@ outside the guest.
 ## Limits
 
 - One user per VM. Sharing one VM among several people is not offered.
-- The service writes each guest's SSH key list: the VM's own key and the assigned user's. Keys an administrator
-  adds to that list by hand are removed at the next pass.
+- In a guest's SSH key list the service adds, replaces and removes one entry, marked `utm-cli-access`. Every
+  other entry, with its options, stays as its administrator left it.
 - A guest administrator can leave processes or accounts behind. Nothing of that is reachable once the grant has
   ended, because every path into the guest goes through the grant's stream. Do not hand a used VM to someone else.
 - The endpoint's host key and each guest's host key are pinned apart in the profile. The guest's was learned on

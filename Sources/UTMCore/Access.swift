@@ -167,10 +167,18 @@ public enum AccessPolicy {
             return "\(o.joined(separator: ",")) \(g.key) \(g.instance)\n"
         }.joined()
     }
-    /// The guest's key list: the instance's own key and the assigned user's. The guest authenticates the user
-    /// again, with its own host key; inside the guest that user is its administrator.
-    public static func guestKeys(owner: String, grant: Grant?) -> String {
-        owner.trimmingCharacters(in: .whitespacesAndNewlines) + "\n" + (grant.map { "\($0.key) utm-cli-access\n" } ?? "")
+    /// The mark of an entry the access service made in a guest's key list. Only entries that end with it are the
+    /// service's to add, replace or remove.
+    public static let guestMark = "utm-cli-access"
+    /// A guest's key list after a grant change: every entry the service did not make stays as it is, options and
+    /// order included; the service's own entries are replaced by the assigned user's, or by nothing. The guest
+    /// authenticates that user again, with its own host key; inside the guest the user is its administrator.
+    public static func guestKeys(current: String, grant: Grant?) -> String {
+        var lines = current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" { lines.removeLast() }
+        lines.removeAll { $0.split(separator: " ").last.map(String.init) == guestMark }
+        if let g = grant { lines.append("\(g.key) \(guestMark)") }
+        return lines.map { $0 + "\n" }.joined()
     }
 
     public static func sshdConfig(_ c: AccessConfig, _ s: AccessStore) -> String {
@@ -294,8 +302,8 @@ public protocol InstanceControl {
     func restartInstance(_ name: String) throws -> String
     /// Where the guest's SSH answers on the Mac's side right now.
     func guestSSH(_ name: String) -> (host: String, port: Int)?
-    /// Brings the guest's key list in line with `grant`. Returns "in place", "written", or nil when the guest
-    /// does not answer.
+    /// Brings the access service's own entry in the guest's key list in line with `grant` and leaves every other
+    /// entry alone. Returns "in place", "written", or nil when the guest does not answer.
     func setGuestKeys(_ name: String, grant: Grant?) -> String?
 }
 
@@ -323,13 +331,12 @@ extension CopyManager: InstanceControl {
         return (s.host, s.port)
     }
     public func setGuestKeys(_ name: String, grant: Grant?) -> String? {
-        guard let r = try? load(name), r.state == .ready, power(name) == "started", var s = try? ssh(r), let owner = Files.text(keyFile(name).appendingPathExtension("pub")),
-              AccessKey(line: owner) != nil else { return nil }
+        guard let r = try? load(name), r.state == .ready, power(name) == "started", var s = try? ssh(r) else { return nil }
         s.acceptNewHostKey = false
-        let want = AccessPolicy.guestKeys(owner: owner, grant: grant)
         // An Ubuntu guest keeps the list in its account; a macOS guest in a root-owned file its SSH server names.
         let file = r.kind == .ubuntu ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys"
         guard case .exited(0, let have, _) = s.run("cat \(file)", timeout: 20) else { return nil }
+        let want = AccessPolicy.guestKeys(current: have, grant: grant)
         if have == want { return "in place" }
         let install = r.kind == .ubuntu ? "install -m 600 \"$T\" \(file)"
             : "if sudo -n true 2>/dev/null; then sudo -n install -o root -g wheel -m 644 \"$T\" \(file); else sudo -S -p '' install -o root -g wheel -m 644 \"$T\" \(file) < /var/db/utm-base/credential; fi"
