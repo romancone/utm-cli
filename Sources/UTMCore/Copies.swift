@@ -127,6 +127,9 @@ public final class CopyManager {
     /// Called once an instance that this call started answers on SSH. The core shows nothing itself; a front end
     /// with windows may tidy them here.
     public var afterStart: (String) -> Void = { _ in }
+    /// Called once an instance is confirmed stopped by `stop` or `shutdownAndRelease` (not between the two halves
+    /// of a restart). A front end with windows may put the stopped machine's away here.
+    public var afterStop: (String) -> Void = { _ in }
 
     /// The adapter runs the machines, the data root holds the instances' state and the registry their
     /// identities. All three are the caller's; without a registry the identities are kept in the data root.
@@ -631,7 +634,9 @@ public final class CopyManager {
     /// Stopping a stopped instance succeeds.
     @discardableResult
     public func stop(_ name: String, allowForce: Bool = false, graceSeconds: Int = 120) throws -> StopOutcome {
-        try exclusively(name) { try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds) }
+        let how = try exclusively(name) { try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds) }
+        afterStop(name)
+        return how
     }
     func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
@@ -675,6 +680,7 @@ public final class CopyManager {
             let r = try ready(name)
             guard try vm.status(r.id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; nothing is released") }
             do { try vm.release(r.id) } catch { throw UTMError(.adapter, "\(name) is stopped, but the adapter did not release its resources: \(error)") }
+            afterStop(name)
             return (how, try observe(name))
         }
     }

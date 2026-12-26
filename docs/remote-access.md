@@ -53,7 +53,8 @@ What must be true while people use it:
 - The Mac is awake. The service holds it awake while it runs.
 - macOS may ask once whether `utm-cli` may find devices on your local network. Allow it: a macOS guest is
   reached at an address of UTM's shared network. An Ubuntu guest is reached on the Mac's loopback and needs none.
-- UTM opens a window for a VM it starts. The service minimizes it; UTM offers no start without one.
+- UTM opens a window for a VM it starts. `utm-cli` minimizes it once the guest answers and closes it when the VM
+  has stopped; UTM offers no start without one.
 
 ### Routes
 
