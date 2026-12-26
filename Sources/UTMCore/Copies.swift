@@ -574,6 +574,9 @@ public final class CopyManager {
         r.address = address; try save(r)
         let firstBoot = r.firstBoot == nil
         if firstBoot { try confirmFirstBoot(&r, session: session) }
+        // A macOS guest's desktop gets the agent that keeps Screen Sharing's picture current; a guest that does not
+        // take it is still started.
+        if r.kind == .macos, let agent = ScreenRefresh.ensure(session, login: r.kind.login), agent.hasPrefix("installed") { log("\(name): screen refresh agent \(agent)") }
         if !alreadyRunning && !show { afterStart(name) }
         var application: String?
         if r.plan?.application != nil {

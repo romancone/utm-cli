@@ -231,4 +231,21 @@ final class FakeControl: InstanceControl {
         #expect((try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int).map { $0 & 0o077 } == 0)
         #expect(ControlSocket.call(path: root.appendingPathComponent("none.sock").path, ["op": "ping"]) { _ in } == nil)
     }
+
+    @Test func theScreenRefreshAgentIsWellFormedAndInstalledOnlyWhenItDiffers() throws {
+        let dir = root.appendingPathComponent("refresh"); try Files.makeDirectory(dir)
+        try Files.write(ScreenRefresh.agent(login: "vmuser"), to: dir.appendingPathComponent("a.plist"))
+        try Files.write(ScreenRefresh.script, to: dir.appendingPathComponent("a.js"))
+        let runner = SystemRunner()
+        #expect(runner.run("/usr/bin/plutil", ["-lint", dir.appendingPathComponent("a.plist").path]).ok)
+        #expect(runner.run("/usr/bin/osacompile", ["-l", "JavaScript", "-o", dir.appendingPathComponent("a.scpt").path, dir.appendingPathComponent("a.js").path]).ok)     // it parses
+        #expect(ScreenRefresh.script.contains("/var/db/utm-base/screen-sharing"))          // idle while Screen Sharing is off
+        // The command, run in a home folder of its own: the first run writes both files, the second finds them current.
+        let home = dir.appendingPathComponent("home"); try Files.makeDirectory(home)
+        func run() -> String { runner.run("/bin/sh", ["-c", ScreenRefresh.command(login: "vmuser").replacingOccurrences(of: "launchctl", with: "false")], input: nil, timeout: 30, environment: ["HOME": home.path, "PATH": "/usr/bin:/bin"], directory: nil).out }
+        #expect(run().hasPrefix("installed"))
+        #expect(run().hasPrefix("current"))
+        #expect(Files.text(home.appendingPathComponent("Library/utm-cli/screen-refresh.js")) == ScreenRefresh.script)
+        #expect(Files.text(home.appendingPathComponent("Library/LaunchAgents/utm-cli.screen-refresh.plist")) == ScreenRefresh.agent(login: "vmuser"))
+    }
 }
