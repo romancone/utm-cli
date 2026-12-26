@@ -183,9 +183,10 @@ public enum AccessPolicy {
     /// order included; the service's own entries are replaced by the assigned user's, or by nothing. The guest
     /// authenticates that user again, with its own host key; inside the guest the user is its administrator.
     public static func guestKeys(current: String, grant: Grant?) -> String {
-        var lines = current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        // Lines end at any newline, a carriage return with a line feed included: an entry never swallows the next.
+        var lines = current.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         if lines.last == "" { lines.removeLast() }
-        lines.removeAll { $0.split(separator: " ").last.map(String.init) == guestMark }
+        lines.removeAll { $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).last.map(String.init) == guestMark }
         if let g = grant { lines.append("\(g.key) \(guestMark)") }
         return lines.map { $0 + "\n" }.joined()
     }

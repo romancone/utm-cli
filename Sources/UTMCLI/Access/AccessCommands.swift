@@ -64,7 +64,8 @@ struct Access {
             let a = try Arguments(rest, options: ["endpoint", "port", "listen"], flags: [])
             let port = try a.number("port") ?? 7777, listen = a.value("listen") ?? "0.0.0.0"
             guard (1024...65535).contains(port) else { throw UTMError("--port is a number from 1024 to 65535", code: 2) }
-            guard listen.split(separator: ".", omittingEmptySubsequences: false).count == 4, listen.split(separator: ".").allSatisfy({ $0.count <= 3 && $0.allSatisfy(\.isASCII) && UInt8($0) != nil }) else { throw UTMError("--listen is an IPv4 address of this Mac, or 0.0.0.0", code: 2) }
+            let octets = listen.split(separator: ".", omittingEmptySubsequences: false)
+            guard octets.count == 4, octets.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy { $0.isASCII && $0.isNumber } && UInt8($0) != nil }) else { throw UTMError("--listen is an IPv4 address of this Mac, or 0.0.0.0", code: 2) }
             let endpoint = try a.required("endpoint")
             guard let route = AccessConfig.route(endpoint, defaultPort: port) else { throw UTMError("--endpoint is <address> or <address>:<port>", code: 2) }
             try Files.makeDirectory(store.directory)

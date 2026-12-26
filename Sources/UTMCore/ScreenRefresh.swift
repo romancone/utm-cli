@@ -47,8 +47,9 @@ public enum ScreenRefresh {
     public static func command(login: String) -> String {
         let files = [("\(folder)/screen-refresh.js", script), ("Library/LaunchAgents/\(label).plist", agent(login: login))]
         let digest = Digest.sha256(Data(files.map(\.1).joined().utf8))
-        var c = "cd && mkdir -p \(folder) Library/LaunchAgents && if [ \"$(cat \(files.map(\.0).joined(separator: " ")) 2>/dev/null | shasum -a 256 | cut -c1-64)\" = \(digest) ]; then echo current; else "
-        for (path, text) in files { c += "echo \(Data(text.utf8).base64EncodedString()) | base64 -D > \(path) && " }
+        var c = "cd && mkdir -p \(folder) Library/LaunchAgents || exit 1; if [ \"$(cat \(files.map(\.0).joined(separator: " ")) 2>/dev/null | shasum -a 256 | cut -c1-64)\" = \(digest) ]; then echo current; else "
+        // Both files or nothing: a write that fails ends the command with a failure and reports no installation.
+        c += files.map { "echo \(Data($0.1.utf8).base64EncodedString()) | base64 -D > \($0.0)" }.joined(separator: " && ") + " || exit 1; "
         c += "launchctl bootout gui/$(id -u)/\(label) 2>/dev/null; echo installed; fi; "
         c += "launchctl print gui/$(id -u)/\(label) >/dev/null 2>&1 || launchctl bootstrap gui/$(id -u) Library/LaunchAgents/\(label).plist 2>/dev/null; "
         c += "launchctl print gui/$(id -u)/\(label) >/dev/null 2>&1 && echo running || echo 'waits for a desktop session'"

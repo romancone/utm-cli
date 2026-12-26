@@ -10,9 +10,11 @@ final class FakeControl: InstanceControl {
     var guestKeys: [String: String?] = [:]
     var target: (host: String, port: Int)?
     func machine(_ name: String) -> String? { machines[name] }
-    func power(_ name: String) -> String { powers[name] ?? "absent" }
+    var powerGate: DispatchSemaphore?          // when set, a power query waits here, like an adapter that does not answer
+    var onStart: () -> Void = {}
+    func power(_ name: String) -> String { if let g = powerGate { g.wait(); g.signal() }; return powers[name] ?? "absent" }
     func report(_ name: String) throws -> [String] { calls.append("status \(name)"); return ["power: \(power(name))", "guest: not checked", "application: not checked"] }
-    func startInstance(_ name: String) throws -> String { calls.append("start \(name)"); powers[name] = "started"; return "started" }
+    func startInstance(_ name: String) throws -> String { calls.append("start \(name)"); powers[name] = "started"; onStart(); return "started" }
     func stopInstance(_ name: String) throws -> String { calls.append("stop \(name)"); powers[name] = "stopped"; return "shut down" }
     func restartInstance(_ name: String) throws -> String { calls.append("restart \(name)"); return "restarted" }
     func guestSSH(_ name: String) -> (host: String, port: Int)? { target }
@@ -267,7 +269,8 @@ final class FakeControl: InstanceControl {
         // The grant expires and the same key is assigned another instance before the service looks again.
         let later = now.addingTimeInterval(61)
         let second = try store.grant(key: keyA, fingerprint: "SHA256:A", label: "who", instance: "two", instanceID: "ID-TWO", expires: nil, now: later)
-        let report = c.sync(now: later)
+        c.sync(now: later)
+        let report = c.sync(now: later, guestsNow: true).filter { $0.contains("access of") }
         #expect(report.count == 1 && report[0].contains("one: access of SHA256:A") && report[0].contains("expired"), "\(report)")
         var byte: UInt8 = 0
         let got = read(held, &byte, 1)
@@ -312,11 +315,57 @@ final class FakeControl: InstanceControl {
         let c = controller(control); defer { c.stop() }
         c.sync()
         _ = try store.end("one", reason: "revoked")
-        #expect(c.sync().count == 1)                                 // the service's own pass ends the stream
+        c.sync()                                                     // the service's own pass ends the stream
         let told = c.sync(guestsNow: true)                           // the owner's request, a moment later
         #expect(told.filter { $0.contains("one: access of SHA256:A") && $0.contains("revoked") }.count == 1, "\(told)")
         #expect(control.guestKeys["one"]! == nil)                    // and the guest's list is cleared before the answer
         #expect(c.sync(guestsNow: true).filter { $0.contains("access of") }.isEmpty)       // told once
+    }
+
+    @Test func anAdapterThatDoesNotAnswerNeverKeepsAnotherGrantsStreamOpenPastItsExpiry() throws {
+        let guest = greeter(); defer { guest.close() }
+        let control = FakeControl(); control.target = ("127.0.0.1", guest.port); control.powers = ["one": "started", "two": "started"]
+        let now = Date()
+        try grant(keyA, "SHA256:A", "one")
+        let b = try grant(keyB, "SHA256:B", "two", expires: now.addingTimeInterval(30))
+        let c = controller(control); defer { c.stop() }
+        c.sync(now: now)
+        let held = connect(b.relayPort)
+        #expect(line(held) == "hello")
+        // The first grant ends while the adapter has stopped answering: finding out the machine's power would wait.
+        let stuck = DispatchSemaphore(value: 0); control.powerGate = stuck
+        _ = try store.end("one", reason: "revoked")
+        let began = Date()
+        c.sync(now: now.addingTimeInterval(1))
+        // The second grant expires meanwhile; its stream is cut by the next pass all the same.
+        c.sync(now: now.addingTimeInterval(31))
+        var byte: UInt8 = 0
+        let got = read(held, &byte, 1)
+        #expect(got == 0 && Date().timeIntervalSince(began) < 5)
+        stuck.signal(); close(held)
+    }
+
+    @Test func aStartNeverRemovesTheKeyOfAGrantThatReplacedItsOwn() throws {
+        let control = FakeControl(), c = controller(control); defer { c.stop() }
+        try grant(keyA, "SHA256:A", "one")
+        // While the machine starts, the owner revokes and assigns the same key again: another entry of the history.
+        let keyA = self.keyA
+        control.onStart = { [store] in
+            _ = try? store.end("one", reason: "revoked")
+            _ = try? store.grant(key: keyA, fingerprint: "SHA256:A", label: "again", instance: "one", instanceID: "ID-ONE", expires: nil, now: Date().addingTimeInterval(2))
+            control.guestKeys.updateValue("SHA256:A", forKey: "one")       // the pass after that change put the new grant's key in place
+        }
+        var said: [String] = []
+        #expect(c.handle(fingerprint: "SHA256:A", command: "start", client: "c") { said.append($0) } == 0)
+        #expect(control.guestKeys["one"]! == "SHA256:A")             // still there: the start wrote and removed nothing
+        #expect(said.last?.contains("not in place yet") == true)
+    }
+
+    @Test func aKeyListWithCarriageReturnsKeepsEveryOtherEntry() throws {
+        let g = try grant(keyA, "SHA256:A", "one")
+        let list = "ssh-ed25519 OWNER me\r\n\(keyA.line) utm-cli-access"
+        #expect(AccessPolicy.guestKeys(current: list, grant: nil) == "ssh-ed25519 OWNER me\n")
+        #expect(AccessPolicy.guestKeys(current: "\(keyA.line) utm-cli-access\r\nssh-ed25519 OWNER me\r\n", grant: g) == "ssh-ed25519 OWNER me\n\(keyA.line) utm-cli-access\n")
     }
 
     @Test func theScreenRefreshAgentIsWellFormedAndInstalledOnlyWhenItDiffers() throws {
@@ -332,6 +381,13 @@ final class FakeControl: InstanceControl {
         func run() -> String { runner.run("/bin/sh", ["-c", ScreenRefresh.command(login: "vmuser").replacingOccurrences(of: "launchctl", with: "false")], input: nil, timeout: 30, environment: ["HOME": home.path, "PATH": "/usr/bin:/bin"], directory: nil).out }
         #expect(run().hasPrefix("installed"))
         #expect(run().hasPrefix("current"))
+        // A file that cannot be written is a failure, not an installation.
+        try FileManager.default.removeItem(at: home.appendingPathComponent("Library/utm-cli/screen-refresh.js"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: home.appendingPathComponent("Library/utm-cli").path)
+        let failed = runner.run("/bin/sh", ["-c", ScreenRefresh.command(login: "vmuser").replacingOccurrences(of: "launchctl", with: "false")], input: nil, timeout: 30, environment: ["HOME": home.path, "PATH": "/usr/bin:/bin"], directory: nil)
+        #expect(!failed.ok && !failed.out.contains("installed"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.appendingPathComponent("Library/utm-cli").path)
+        #expect(run().hasPrefix("installed"))
         #expect(Files.text(home.appendingPathComponent("Library/utm-cli/screen-refresh.js")) == ScreenRefresh.script)
         #expect(Files.text(home.appendingPathComponent("Library/LaunchAgents/utm-cli.screen-refresh.plist")) == ScreenRefresh.agent(login: "vmuser"))
     }
