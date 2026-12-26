@@ -169,6 +169,9 @@ public extension CopyManager {
             return BenchmarkReport.Run(phase: phase, index: index, httpStatus: status, seconds: seconds, metrics: metrics, responseSHA256: Digest.sha256(body))
         }
         var runs: [BenchmarkReport.Run] = []
+        // Which process serves the address before anything is sent: it must still be the same one afterwards.
+        let local = CopyManager.guestLocal(request.url)
+        let before = local.map { servingProcess(r, session: session, endpoint: $0, readLog: false) }
         if let cold = send("cold", 1) { runs.append(cold) }
         let sampler = GPUSampler(runner: runner)
         sampler.start()
@@ -182,8 +185,14 @@ public extension CopyManager {
 
         // Which process answered: the instance's application, or something else. Only an address inside the
         // guest can be tied to one of its processes at all.
-        let local = CopyManager.guestLocal(request.url)
-        let serving = local.map { servingProcess(r, session: session, endpoint: $0) } ?? ServingProcess()
+        var serving = local.map { servingProcess(r, session: session, endpoint: $0) } ?? ServingProcess()
+        // A server that was replaced while it was measured: the log found now is the replacement's and says
+        // nothing certain about the requests that were answered before.
+        if let was = before?.identity, was != serving.identity {
+            serving = ServingProcess(unknown: "the process that serves the measured address changed during the measurement (before: \(was); after: \(serving.identity ?? "none found")), so its log cannot be tied to the measured requests")
+        } else if before?.application == false, let now = serving.identity {
+            serving = ServingProcess(unknown: "the process that serves the measured address appeared during the measurement (after: \(now)), so its log cannot be tied to the measured requests")
+        }
         // The application's own log, for the lines the caller asked for.
         var evidence: [String: [String]] = [:]
         if !request.evidence.isEmpty {

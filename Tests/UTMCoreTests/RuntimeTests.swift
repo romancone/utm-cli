@@ -498,6 +498,7 @@ enum Shared {
         _ = try s.create("demo")
         _ = try s.m.start("demo", waitSeconds: 5)
         var serving = "application=yes shim=yes"
+        var startedAt = "Fri_Dec_25_23:00:00_2026"
         let shimLog = "[start] $ exec utm-metal-shim run llama-server\n" + (try Self.log("macos-shim").joined(separator: "\n")) + "\n"
         let original = s.guest.runner.handler
         s.guest.runner.handler = { exe, args in
@@ -505,7 +506,7 @@ enum Shared {
             if exe == "/usr/bin/ssh", let c = args.last {
                 if c.hasPrefix("curl -sS -m 30 ") { return ProcessResult(status: 0, stdout: "{\"timings\":{\"predicted_per_second\":60}}\n200 1.0") }
                 if c.contains("lsof -nP -iTCP:8081") { return ProcessResult(status: 0, stdout: serving.isEmpty ? "" : "p772\nf3\ntIPv4\nn127.0.0.1:8081\n") }
-                if c.hasPrefix("l=772;") { return ProcessResult(status: 0, stdout: serving + "\n") }
+                if c.hasPrefix("l=772;") { return ProcessResult(status: 0, stdout: serving + " started=\(startedAt)\n") }
                 if c.contains("utm-base-app.log") { return ProcessResult(status: 0, stdout: shimLog) }
             }
             return original(exe, args)
@@ -524,6 +525,18 @@ enum Shared {
         // Nobody could be asked.
         serving = ""
         #expect(try s.m.benchmark("demo", request: request).backend.observed == "unverified")
+        // The server is replaced while it is measured: the log found afterwards is not the measured server's.
+        serving = "application=yes shim=yes"
+        var lookups = 0
+        let stable = s.guest.runner.handler
+        s.guest.runner.handler = { exe, args in
+            if exe == "/usr/bin/ssh", let c = args.last, c.hasPrefix("l=772;") { lookups += 1; startedAt = lookups == 1 ? "Fri_Dec_25_23:00:00_2026" : "Fri_Dec_25_23:09:00_2026" }
+            return stable(exe, args)
+        }
+        let replaced = try s.m.benchmark("demo", request: request)
+        #expect(replaced.backend.observed == "unverified" && replaced.backend.basis.last?.contains("changed during the measurement") == true)
+        s.guest.runner.handler = stable; startedAt = "Fri_Dec_25_23:00:00_2026"
+        #expect(try s.m.benchmark("demo", request: request).backend.observed == "metal-shim")
         // An address on another host is not the guest's to describe, whatever runs locally on that port.
         serving = "application=yes shim=yes"
         request.url = "http://other-host:8081/completion"
@@ -541,11 +554,17 @@ enum Shared {
         let venus = try Self.log("ubuntu-venus").joined(separator: "\n") + "\n"
         let v4 = CopyManager.GuestEndpoint(address: .v4, port: 8080)
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "84fa05beefb3|127.0.0.1:8080->8080/tcp|/home/ubuntu/.local/share/utm-cli/application\n")),
+                         ("docker inspect -f", ProcessResult(status: 0, stdout: "2026-12-25T23:00:00.123456789Z\n")),
                          ("docker logs --since", ProcessResult(status: 0, stdout: venus))]
         let served = m.servingProcess(record, session: session, endpoint: v4)
+        #expect(served.identity == "container 84fa05beefb3 started 2026-12-25T23:00:00.123456789Z")
+        // Asked for the process only, no log is read.
+        let logsRead = guest.commands.filter { $0.contains("docker logs") }.count
+        let only = m.servingProcess(record, session: session, endpoint: v4, readLog: false)
+        #expect(only.identity == served.identity && only.log == nil && guest.commands.filter { $0.contains("docker logs") }.count == logsRead)
         #expect(served.application == true && served.log?.contains { $0.contains("offloaded 25/25 layers") } == true)
         // Its own log since its current start, with both streams merged in the guest in the order written.
-        #expect(guest.commands.contains { $0.contains("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' 84fa05beefb3)\" 84fa05beefb3 2>&1") })
+        #expect(guest.commands.contains { $0 == "docker logs --since 2026-12-25T23:00:00.123456789Z 84fa05beefb3 2>&1" })
         // A container of another project on that port, and no container at all.
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "0123456789ab|127.0.0.1:8080->8080/tcp|/home/ubuntu/other\n"))]
         #expect(m.servingProcess(record, session: session, endpoint: v4).application == false)
@@ -610,6 +629,7 @@ enum Shared {
         let session = GuestSSH(user: "ubuntu", host: "127.0.0.1", port: 2200, key: dir, knownHosts: dir, runner: guest.runner)
         // The application on the IPv4 loopback address with the GPU, another project's container on the IPv6 one.
         guest.answers = [("docker ps --format", ProcessResult(status: 0, stdout: "aaaaaaaaaaaa|127.0.0.1:8080->8080/tcp|\(Self.project)\nbbbbbbbbbbbb|[::1]:8080->8080/tcp|/home/ubuntu/other\n")),
+                         ("docker inspect -f", ProcessResult(status: 0, stdout: "2026-12-25T23:00:00.123456789Z\n")),
                          ("docker logs --since", ProcessResult(status: 0, stdout: try Self.log("ubuntu-venus").joined(separator: "\n") + "\n"))]
         let byName = m.servingProcess(record, session: session, endpoint: try #require(CopyManager.guestLocal("http://localhost:8080/completion")))
         #expect(byName.application == nil && byName.log == nil && byName.unknown?.contains("more than one container publishes TCP port 8080") == true)
@@ -641,7 +661,12 @@ enum Shared {
         #expect(Self.listening(.v4, 8080, "p901\nf4\ntIPv4\nn192.0.2.10:8080\n") == .none)
         // Every address of the family reaches the loopback address of that family, and of that family only.
         #expect(Self.listening(.v4, 8080, "p10\nf4\ntIPv4\nn*:8080\n") == .one(10) && Self.listening(.v6, 8080, "p10\nf4\ntIPv4\nn*:8080\n") == .none)
-        #expect(Self.listening(.v6, 8080, "p11\nf5\ntIPv6\nn*:8080\n") == .one(11) && Self.listening(.v4, 8080, "p11\nf5\ntIPv6\nn*:8080\n") == .none)
+        #expect(Self.listening(.v6, 8080, "p11\nf5\ntIPv6\nn*:8080\n") == .one(11))
+        // An IPv6 socket on every address may answer IPv4 too, which the listing cannot show: undecided, not none,
+        // unless a socket that certainly fits is there as well.
+        #expect(Self.listening(.v4, 8080, "p11\nf5\ntIPv6\nn*:8080\n") == .undecided([11]))
+        #expect(Self.listening(.v4, 8080, "p11\nf5\ntIPv6\nn*:8080\np772\nf3\ntIPv4\nn127.0.0.1:8080\n") == .one(772))
+        #expect(Self.listening(.v4, 8080, "p11\nf5\ntIPv6\nn[::1]:8080\n") == .none)
         // One process with a socket for each family is one process; a port that only ends alike does not match.
         #expect(Self.listening(.either, 8080, "p12\nf4\ntIPv4\nn*:8080\nf5\ntIPv6\nn*:8080\n") == .one(12))
         #expect(Self.listening(.v4, 80, real) == .none && Self.listening(.v4, 18080, real) == .none)
@@ -660,8 +685,8 @@ enum Shared {
         // The application's server on 127.0.0.1 and a server started by hand on ::1, listed first.
         let listing = "p650\nf7\ntIPv6\nn[::1]:8080\np772\nf3\ntIPv4\nn127.0.0.1:8080\n"
         guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 0, stdout: listing)),
-                         ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes\n")),
-                         ("l=650;", ProcessResult(status: 0, stdout: "application=no shim=no\n")),
+                         ("l=772;", ProcessResult(status: 0, stdout: "application=yes shim=yes started=Fri_Dec_25_23:00:00_2026\n")),
+                         ("l=650;", ProcessResult(status: 0, stdout: "application=no shim=no started=Fri_Dec_25_23:05:00_2026\n")),
                          ("utm-base-app.log", ProcessResult(status: 0, stdout: shimLog))]
         func endpoint(_ url: String) throws -> CopyManager.GuestEndpoint { try #require(CopyManager.guestLocal(url)) }
         // By its exact address the application's process is found, though another process is listed first.
@@ -678,9 +703,20 @@ enum Shared {
         #expect(guest.commands.count == asked + 1)                  // the listing, and nothing after it
         let seen = ObservedBackend.classify(BackendEvidence(guest: .macos, servedByApplication: byName.application, shimLoaded: byName.shim, log: byName.log ?? [], gpuMean: 95, servingUnknown: byName.unknown))
         #expect(seen.observed == "unverified" && seen.basis.last?.contains("process 650, 772") == true)
-        // Nothing listens, and the guest cannot be asked.
-        guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 0, stdout: ""))]
+        #expect(v4.identity == "process 772 started Fri_Dec_25_23:00:00_2026")
+        // Nothing listens: lsof ends with status 1 and says nothing. That is an absent listener.
+        guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 1, stdout: ""))]
         #expect(m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/")).application == false)
+        // lsof itself failed: that is a question without an answer, not an absent listener.
+        for failed in [ProcessResult(status: 1, stdout: "", stderr: "lsof: no pwd entry for UID 501\n"), ProcessResult(status: 127, stdout: "", stderr: "sh: lsof: command not found\n")] {
+            guest.answers = [("lsof -nP -iTCP:8080", failed)]
+            let unanswered = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/"))
+            #expect(unanswered.application == nil && unanswered.unknown == nil)
+        }
+        // Only an IPv6 socket on every address for an IPv4 request: not known, and said so, rather than "not served".
+        guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 0, stdout: "p800\nf5\ntIPv6\nn*:8080\n"))]
+        let dual = m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/"))
+        #expect(dual.application == nil && dual.unknown?.contains("only an IPv6 socket on every address listens on TCP port 8080 (process 800)") == true)
         guest.answers = [("lsof -nP -iTCP:8080", ProcessResult(status: 255, stderr: "Connection closed"))]
         #expect(m.servingProcess(record, session: session, endpoint: try endpoint("http://127.0.0.1:8080/")).application == nil)
     }

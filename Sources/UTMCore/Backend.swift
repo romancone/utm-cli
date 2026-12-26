@@ -86,6 +86,7 @@ struct ServingProcess {
     var shim: Bool?             // macOS: whether it was started with the capability shim
     var log: [String]?          // what that process itself wrote since it started; nil: not read
     var unknown: String?        // why it could not be found out, where a reason is known
+    var identity: String?       // which process it is and when it started: the same text for the same run of it
 }
 
 extension CopyManager {
@@ -161,17 +162,19 @@ extension CopyManager {
         case none                       // no process the guest's owner can see listens there
         case one(Int)
         case ambiguous([Int])           // more than one process could: their identifiers
+        case undecided([Int])           // only an IPv6 socket on every address is there for an IPv4 request
     }
     /// The process that answers a TCP request to an endpoint of a macOS guest, from the field output of
     /// `lsof -nP -iTCP:<port> -sTCP:LISTEN -F pnt`: a line "p<pid>" for each process, then for each of its
     /// listening sockets "t<IPv4 or IPv6>" and "n<address>:<port>". A socket counts when its port is the
     /// endpoint's and its address is one the endpoint's address reaches: the same loopback address, or every
     /// address of that family ("*"). A socket on another address, another loopback address included, and a
-    /// socket of the other family never count: an IPv6 socket on every address is not taken to answer an IPv4
-    /// request, so a listener that could only be reached that way is reported as none. More than one process
-    /// that counts is no answer, also when several processes share one socket.
+    /// socket of the other family never count. One case cannot be decided from this listing: an IPv6 socket
+    /// on every address answers IPv4 requests too unless its process switched that off, which is not shown.
+    /// If nothing else fits an IPv4 request and such a socket is there, the answer is `undecided`, not `none`.
+    /// More than one process that counts is no answer, also when several processes share one socket.
     static func listener(of endpoint: GuestEndpoint, in listing: String) -> Listener {
-        var pid: Int?, family = "", found: [Int] = []
+        var pid: Int?, family = "", found: [Int] = [], everyV6: [Int] = []
         for line in listing.split(separator: "\n") {
             let value = String(line.dropFirst())
             switch line.first {
@@ -189,11 +192,12 @@ extension CopyManager {
                 case .either: counts = v4 || v6
                 }
                 if counts, !found.contains(pid) { found.append(pid) }
+                if family == "IPv6", address == "*", !everyV6.contains(pid) { everyV6.append(pid) }
             default: continue
             }
         }
         switch found.count {
-        case 0: return .none
+        case 0: return endpoint.address == .v4 && !everyV6.isEmpty ? .undecided(everyV6) : .none
         case 1: return .one(found[0])
         default: return .ambiguous(found)
         }
@@ -211,7 +215,9 @@ extension CopyManager {
     /// Asks the guest which process serves a port, whether that is the instance's application, and for what that
     /// one process wrote since it started; in macOS also whether it was started with the capability shim.
     /// Nothing is started or changed.
-    func servingProcess(_ r: CopyRecord, session: GuestSSH, endpoint: GuestEndpoint) -> ServingProcess {
+    /// With `readLog` false only the process and its identity are looked up, which is what a comparison before
+    /// and after a measurement needs.
+    func servingProcess(_ r: CopyRecord, session: GuestSSH, endpoint: GuestEndpoint, readLog: Bool = true) -> ServingProcess {
         let port = endpoint.port
         switch r.kind {
         case .ubuntu:
@@ -231,18 +237,32 @@ extension CopyManager {
             case .one(let id, let project): container = (id, project)
             }
             guard container.project.hasSuffix("/.local/share/utm-cli/application") else { return ServingProcess(application: false) }
+            // When this run of the container started: with its identifier, that names one run of one process.
+            guard container.id.range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
+                  case .exited(0, let since, _) = session.run("docker inspect -f '{{.State.StartedAt}}' \(container.id)", timeout: 60) else { return ServingProcess(application: true) }
+            let started = since.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard started.range(of: "^[0-9][0-9T:.Z+-]+\\z", options: .regularExpression) != nil else { return ServingProcess(application: true) }
+            let identity = "container \(container.id) started \(started)"
+            guard readLog else { return ServingProcess(application: true, identity: identity) }
             // A container's log is its standard output and its standard error. They are merged in the guest, in
             // the order they were written, so the last statement of the log is the server's latest.
-            guard container.id.range(of: "^[0-9a-f]+\\z", options: .regularExpression) != nil,
-                  case .exited(0, let log, _) = session.run("docker logs --since \"$(docker inspect -f '{{.State.StartedAt}}' \(container.id))\" \(container.id) 2>&1", timeout: 120) else { return ServingProcess(application: true) }
-            return ServingProcess(application: true, log: log.split(separator: "\n").map(String.init))
+            guard case .exited(0, let log, _) = session.run("docker logs --since \(started) \(container.id) 2>&1", timeout: 120) else { return ServingProcess(application: true, identity: identity) }
+            return ServingProcess(application: true, log: log.split(separator: "\n").map(String.init), identity: identity)
         case .macos:
-            // Every TCP listener on the port, with the address each listens on. No listener is not an error.
-            let listed = session.run("lsof -nP -iTCP:\(port) -sTCP:LISTEN -F pnt 2>/dev/null; true", timeout: 60)
-            guard case .exited(0, let listing, _) = listed else { return ServingProcess() }
+            // Every TCP listener on the port, with the address each listens on. lsof ends with status 1 and
+            // says nothing when there is none; anything else that is not a clean answer is a failed question,
+            // not an absent listener.
+            let listing: String
+            switch session.run("lsof -nP -iTCP:\(port) -sTCP:LISTEN -F pnt", timeout: 60) {
+            case .exited(0, let out, _): listing = out
+            case .exited(1, let out, let err) where out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: listing = ""
+            default: return ServingProcess()
+            }
             let pid: Int
             switch CopyManager.listener(of: endpoint, in: listing) {
             case .none: return ServingProcess(application: false)
+            case .undecided(let pids):
+                return ServingProcess(unknown: "only an IPv6 socket on every address listens on TCP port \(port) (process \(pids.map(String.init).joined(separator: ", "))); whether it also answers IPv4 requests cannot be seen from outside the process")
             case .ambiguous(let pids):
                 // Two processes could answer there: which one did is not known, so no log is used.
                 return ServingProcess(unknown: "more than one process listens on TCP port \(port) on an address the measured one reaches (process \(pids.map(String.init).joined(separator: ", "))), so the serving one cannot be told")
@@ -252,16 +272,20 @@ extension CopyManager {
             // started with the shim library inserted. The application's log is one process's log there.
             let command = "l=\(pid); j=$(launchctl print gui/$(id -u)/org.utm.base.app 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1); "
                 + "a=no; p=$l; for i in 1 2 3 4 5 6; do [ -n \"$p\" ] || break; [ \"$p\" = \"$j\" ] && a=yes; p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d ' '); done; "
-                + "s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; echo application=$a shim=$s"
+                + "s=no; ps eww -o command= -p \"$l\" 2>/dev/null | grep -q 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities' && s=yes; "
+                + "echo application=$a shim=$s started=$(ps -o lstart= -p \"$l\" 2>/dev/null | tr -s ' ' '_')"
             guard case .exited(0, let out, _) = session.run(command, timeout: 60) else { return ServingProcess() }
             let fields = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+            let started = fields.first { $0.hasPrefix("started=") }.map { String($0.dropFirst("started=".count)) } ?? ""
+            let identity = started.isEmpty ? nil : "process \(pid) started \(started)"
             if fields.contains("application=yes") {
+                guard readLog else { return ServingProcess(application: true, shim: fields.contains("shim=yes"), identity: identity) }
                 let log = session.run("cat Library/Logs/utm-base-app.log", timeout: 120)
                 var lines: [String]?
                 if case .exited(0, let text, _) = log { lines = CopyManager.currentStart(text.split(separator: "\n").map(String.init)) }
-                return ServingProcess(application: true, shim: fields.contains("shim=yes"), log: lines)
+                return ServingProcess(application: true, shim: fields.contains("shim=yes"), log: lines, identity: identity)
             }
-            return fields.contains("application=no") ? ServingProcess(application: false) : ServingProcess()
+            return fields.contains("application=no") ? ServingProcess(application: false, identity: identity) : ServingProcess()
         }
     }
 }
