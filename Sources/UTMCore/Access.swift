@@ -317,7 +317,9 @@ extension CopyManager: InstanceControl {
         return "\(r.stop.description); started again, the guest answers on SSH after \(r.start.seconds) s"
     }
     public func guestSSH(_ name: String) -> (host: String, port: Int)? {
-        guard let r = try? load(name), power(name) == "started", let s = try? ssh(r) else { return nil }
+        // Read from the record alone: a new connection never waits for, or fails with, a question to the adapter.
+        // A guest that is off simply does not answer there.
+        guard let r = try? load(name), let s = try? ssh(r) else { return nil }
         return (s.host, s.port)
     }
     public func setGuestKeys(_ name: String, grant: Grant?) -> String? {
