@@ -130,23 +130,73 @@ final class FakeControl: InstanceControl {
         #expect(AccessConfig.route("bad host", defaultPort: 7777) == nil); #expect(AccessConfig.route("h:0", defaultPort: 7777) == nil)
     }
 
-    @Test func onlyTheServicesOwnEntryInAGuestKeyListIsManaged() throws {
-        let g = try grant(keyA, "SHA256:A", "one")
-        // Entries an administrator keeps, with their options, comments and order, are never touched.
-        let own = "ssh-ed25519 OWNER\nfrom=\"10.0.0.0/8\",command=\"/bin/date\" ssh-rsa ADMIN admin@laptop\n# a note\n\nssh-ed25519 OTHER utm-cli-access-not-ours\n"
-        #expect(AccessPolicy.guestKeys(current: own, grant: nil) == own)
-        let granted = AccessPolicy.guestKeys(current: own, grant: g)
-        #expect(granted == own + "\(keyA.line) utm-cli-access\n")
-        #expect(AccessPolicy.guestKeys(current: granted, grant: g) == granted)                 // synchronizing again changes nothing
-        // Another user's grant replaces the service's entry and nothing else; revocation and expiry remove it alone.
-        var other = g; other.key = keyB.line
-        #expect(AccessPolicy.guestKeys(current: granted, grant: other) == own + "\(keyB.line) utm-cli-access\n")
-        #expect(AccessPolicy.guestKeys(current: granted, grant: nil) == own)
-        // The same key added by an administrator is the administrator's entry and stays after a revocation.
-        let both = "\(keyA.line) mine\n\(keyA.line) utm-cli-access\n"
-        #expect(AccessPolicy.guestKeys(current: both, grant: nil) == "\(keyA.line) mine\n")
-        #expect(AccessPolicy.guestKeys(current: "", grant: g) == "\(keyA.line) utm-cli-access\n")
-        #expect(AccessPolicy.guestKeys(current: "ssh-ed25519 OWNER", grant: g) == "ssh-ed25519 OWNER\n\(keyA.line) utm-cli-access\n")
+    /// Runs the production key list script on a file of this Mac, as a guest runs it for its own list.
+    func keyList(_ file: URL, _ key: AccessKey?) -> ProcessResult {
+        SystemRunner().run("/bin/sh", ["-s", "--"] + (key.map { [$0.type, $0.data] } ?? []), input: Data(GuestKeyList.script(file: file.path, rootOwned: false).utf8),
+                           timeout: 30, environment: nil, directory: nil)
+    }
+    @Test(arguments: ["\n", "\r\n"], [true, false])
+    func theKeyListScriptManagesOnlyItsOwnEntryWhateverTheLineEndings(ending: String, finalNewline: Bool) throws {
+        let dir = root.appendingPathComponent("list-\(UUID().uuidString)"); try Files.makeDirectory(dir)
+        let file = dir.appendingPathComponent("authorized_keys")
+        // An owner entry, an administrator entry with options, a comment and an empty line.
+        let lines = ["ssh-ed25519 OWNER me", "from=\"10.0.0.0/8\",command=\"/bin/date -u\",environment=\"A=b c\" ssh-rsa ADMIN admin@laptop", "# a note", "", "ssh-ed25519 OTHER utm-cli-access-not-ours"]
+        let own = lines.joined(separator: ending) + (finalNewline ? ending : "")
+        try Files.write(own, to: file, mode: 0o640)
+        func text() -> String { Files.text(file)! }
+        func mode() -> Int { ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.posixPermissions] as? Int) ?? 0 }
+
+        // Nothing granted: the list is not touched at all.
+        #expect(keyList(file, nil).out == "in place" && text() == own)
+        // A grant: the entry is appended, every other byte stays, the file keeps its mode.
+        #expect(keyList(file, keyA).out == "written")
+        // A last line that had no ending gets a plain newline before the entry; one that had its ending keeps it.
+        let kept = lines.joined(separator: ending) + (finalNewline ? ending : "\n")
+        let granted = kept + "\(keyA.line) utm-cli-access\n"
+        #expect(text() == granted && mode() == 0o640)
+        // Synchronizing again changes nothing, not even the file itself.
+        let before = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? Int
+        #expect(keyList(file, keyA).out == "in place" && text() == granted)
+        let after = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? Int
+        #expect(after == before)
+        // Another user's grant replaces the service's entry alone.
+        #expect(keyList(file, keyB).out == "written" && text() == kept + "\(keyB.line) utm-cli-access\n")
+        // Revocation and expiry remove it alone; what the administrator had is back, ended as the lines before it end.
+        #expect(keyList(file, nil).out == "written")
+        #expect(text() == kept)
+        #expect(keyList(file, nil).out == "in place")
+        // The service's entry written with the guest's own line ending, and twice, is still recognised and replaced by one.
+        try Files.write(lines.joined(separator: ending) + ending + "\(keyA.line) utm-cli-access" + ending + "\(keyB.line) utm-cli-access" + (finalNewline ? ending : ""), to: file, mode: 0o640)
+        #expect(keyList(file, keyA).out == "written" && text() == lines.joined(separator: ending) + ending + "\(keyA.line) utm-cli-access\n")
+        // The same key kept by the administrator under another comment is the administrator's and stays.
+        try Files.write("\(keyA.line) mine" + ending + "\(keyA.line) utm-cli-access" + (finalNewline ? ending : ""), to: file, mode: 0o640)
+        #expect(keyList(file, nil).out == "written" && text() == "\(keyA.line) mine" + ending)
+    }
+
+    @Test func aKeyListThatCannotBeReadOrPreparedIsLeftAsItIsAndSaidSo() throws {
+        let dir = root.appendingPathComponent("list-\(UUID().uuidString)"); try Files.makeDirectory(dir)
+        let file = dir.appendingPathComponent("authorized_keys")
+        let own = "ssh-ed25519 OWNER me\r\nfrom=\"10.0.0.0/8\" ssh-rsa ADMIN admin@laptop"
+        try Files.write(own, to: file, mode: 0o600)
+        let fm = FileManager.default
+        // Reading fails.
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        for key in [keyA, nil] {
+            let r = keyList(file, key)
+            #expect(!r.ok && r.out.isEmpty && r.err.contains("could not be read"), "\(r)")
+        }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(Files.text(file) == own)
+        // The new list cannot be written beside the old one.
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        let r = keyList(file, keyA)
+        #expect(!r.ok && r.err.contains("beside"), "\(r)")
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let left = try fm.contentsOfDirectory(atPath: dir.path)
+        #expect(Files.text(file) == own && left == ["authorized_keys"])
+        // The list is not there: nothing is created.
+        try fm.removeItem(at: file)
+        #expect(!keyList(file, keyA).ok && !Files.exists(file))
     }
 
     @Test func theGrantFixtureIsWhatTheStoreReads() throws {
@@ -359,13 +409,6 @@ final class FakeControl: InstanceControl {
         #expect(c.handle(fingerprint: "SHA256:A", command: "start", client: "c") { said.append($0) } == 0)
         #expect(control.guestKeys["one"]! == "SHA256:A")             // still there: the start wrote and removed nothing
         #expect(said.last?.contains("not in place yet") == true)
-    }
-
-    @Test func aKeyListWithCarriageReturnsKeepsEveryOtherEntry() throws {
-        let g = try grant(keyA, "SHA256:A", "one")
-        let list = "ssh-ed25519 OWNER me\r\n\(keyA.line) utm-cli-access"
-        #expect(AccessPolicy.guestKeys(current: list, grant: nil) == "ssh-ed25519 OWNER me\n")
-        #expect(AccessPolicy.guestKeys(current: "\(keyA.line) utm-cli-access\r\nssh-ed25519 OWNER me\r\n", grant: g) == "ssh-ed25519 OWNER me\n\(keyA.line) utm-cli-access\n")
     }
 
     @Test func theScreenRefreshAgentIsWellFormedAndInstalledOnlyWhenItDiffers() throws {

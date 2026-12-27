@@ -179,18 +179,6 @@ public enum AccessPolicy {
     /// The mark of an entry the access service made in a guest's key list. Only entries that end with it are the
     /// service's to add, replace or remove.
     public static let guestMark = "utm-cli-access"
-    /// A guest's key list after a grant change: every entry the service did not make stays as it is, options and
-    /// order included; the service's own entries are replaced by the assigned user's, or by nothing. The guest
-    /// authenticates that user again, with its own host key; inside the guest the user is its administrator.
-    public static func guestKeys(current: String, grant: Grant?) -> String {
-        // Lines end at any newline, a carriage return with a line feed included: an entry never swallows the next.
-        var lines = current.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        if lines.last == "" { lines.removeLast() }
-        lines.removeAll { $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).last.map(String.init) == guestMark }
-        if let g = grant { lines.append("\(g.key) \(guestMark)") }
-        return lines.map { $0 + "\n" }.joined()
-    }
-
     public static func sshdConfig(_ c: AccessConfig, _ s: AccessStore) -> String {
         """
         # Written by utm-cli. A separate SSH server for remote VM control; it does not replace or change Remote Login.
@@ -313,7 +301,8 @@ public protocol InstanceControl {
     /// Where the guest's SSH answers on the Mac's side right now.
     func guestSSH(_ name: String) -> (host: String, port: Int)?
     /// Brings the access service's own entry in the guest's key list in line with `grant` and leaves every other
-    /// entry alone. Returns "in place", "written", or nil when the guest does not answer.
+    /// entry alone. Returns "in place", "written", "failed: <why>" when the guest answered and the list was left
+    /// as it was, or nil when the guest does not answer.
     func setGuestKeys(_ name: String, grant: Grant?) -> String?
 }
 
@@ -346,17 +335,64 @@ extension CopyManager: InstanceControl {
         // A grant is written only into the machine it names: another machine of the same name gets no entry.
         let grant = grant.flatMap { $0.instance == name && $0.instanceID.lowercased() == r.id.lowercased() ? $0 : nil }
         // An Ubuntu guest keeps the list in its account; a macOS guest in a root-owned file its SSH server names.
-        let file = r.kind == .ubuntu ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys"
-        // One command inside the guest, so nothing an administrator writes meanwhile is replaced by an older copy
-        // read on the host: every line but the service's own is kept, the wanted line is added, and the list is
-        // put in place by a rename only if it differs.
-        let root = "if sudo -n true 2>/dev/null; then sudo -n \"$@\"; else sudo -S -p '' \"$@\" < /var/db/utm-base/credential; fi"
-        let place = r.kind == .ubuntu ? "N=$(mktemp \(file).XXXXXX) && cat \"$T\" > \"$N\" && chmod 600 \"$N\" && mv -f \"$N\" \(file)"
-            : "as() { \(root); }; as install -o root -g wheel -m 644 \"$T\" \(file).new && as mv -f \(file).new \(file)"
-        let command = "L=$(cat); T=$(mktemp) || exit 1; { grep -v ' \(AccessPolicy.guestMark)$' \(file) || true; [ -z \"$L\" ] || printf '%s\\n' \"$L\"; } > \"$T\"; "
-            + "if cmp -s \"$T\" \(file); then echo 'in place'; else \(place) && echo written; fi; e=$?; rm -f \"$T\"; exit $e"
-        let wanted = grant.map { "\($0.key) \(AccessPolicy.guestMark)" } ?? ""
-        guard case .exited(0, let out, _) = s.run(command, input: Data(wanted.utf8), timeout: 30) else { return nil }
-        return out.contains("written") ? "written" : out.contains("in place") ? "in place" : nil
+        let script = GuestKeyList.script(file: r.kind == .ubuntu ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys", rootOwned: r.kind == .macos)
+        // The script arrives on standard input and the key as two plain words, so nothing is quoted twice.
+        let words = grant.map { ShellQuote.join($0.key.split(separator: " ").prefix(2).map(String.init)) } ?? ""
+        switch s.run("sh -s -- \(words)", input: Data(script.utf8), timeout: 30) {
+        case .exited(0, let out, _): return out.contains("written") ? "written" : "in place"
+        case .exited(_, _, let err): return "failed: " + (err.split(separator: "\n").last.map(String.init) ?? "the guest's key list was not changed")
+        case .transport: return nil
+        }
+    }
+}
+
+/// The one way a guest's SSH key list is changed: a script that runs inside the guest. It adds, replaces or removes
+/// the access service's own entry, the line that ends with the mark, and nothing else. Every other line keeps its
+/// bytes, options and order, with LF or CRLF endings and with or without a final newline. The new list is written
+/// beside the old one and put in place by a rename, and only after the old one was read to its end: if reading or
+/// preparing fails, the original is left as it is and the script fails with the reason on its last error line.
+public enum GuestKeyList {
+    /// Called as `sh -s -- <key type> <key data>` to assign that key, or `sh -s --` to remove the entry. Prints
+    /// "in place" when nothing had to change and "written" when the list was replaced.
+    public static func script(file: String, rootOwned: Bool, mark: String = AccessPolicy.guestMark) -> String {
+        let place = rootOwned
+            ? """
+                as() { if sudo -n true 2>/dev/null; then sudo -n "$@"; else sudo -S -p '' "$@" < /var/db/utm-base/credential; fi; }
+                as install -o root -g wheel -m 644 "$T" "$F.new" && as mv -f "$F.new" "$F" || { as rm -f "$F.new"; fail "$F could not be replaced"; }
+            """
+            : """
+                N=$(mktemp "$F.XXXXXX") || fail "nothing can be written beside $F"
+                cp -p "$F" "$N" && cat "$T" > "$N" && mv -f "$N" "$F" || fail "$F could not be replaced"
+            """
+        return """
+        main() {
+            F='\(file)'; M='\(mark)'; W=''; T=''; N=''
+            [ $# -ge 2 ] && W="$1 $2 $M"
+            fail() { echo "$1" >&2; rm -f "$T" "$T.s" "$N"; exit 4; }
+            [ -f "$F" ] || fail "$F is not there"
+            T=$(mktemp) || fail "no temporary file"
+            # Every line but the service's own, joined by newlines as they were; what was found goes to $T.s:
+            # how many service lines, how many of them are the wanted one, and whether the last line was kept.
+            awk -v m="$M" -v w="$W" -v s="$T.s" '
+                { l = $0; sub(/\\r$/, "", l); sub(/[ \\t]+$/, "", l)
+                  if (l ~ ("[ \\t]" m "$")) { n++; if (l == w) same++; kept = 0; next }
+                  if (k++) printf "\\n"; printf "%s", $0; kept = 1 }
+                END { print n + 0, same + 0, kept + 0 > s }' "$F" > "$T" || fail "$F could not be read"
+            read n same kept < "$T.s" || fail "$F could not be prepared"
+            if { [ -n "$W" ] && [ "$n" = 1 ] && [ "$same" = 1 ]; } || { [ -z "$W" ] && [ "$n" = 0 ]; }; then
+                rm -f "$T" "$T.s"; echo "in place"; exit 0
+            fi
+            ended=1; [ -s "$F" ] && [ -n "$(tail -c 1 "$F")" ] && ended=0
+            if [ -n "$W" ]; then
+                { if [ -s "$T" ]; then printf '\\n'; fi; printf '%s\\n' "$W"; } >> "$T" || fail "the new list could not be prepared"
+            elif [ -s "$T" ] && { [ "$kept" = 0 ] || [ "$ended" = 1 ]; }; then
+                printf '\\n' >> "$T" || fail "the new list could not be prepared"
+            fi
+        \(place)
+            rm -f "$T" "$T.s"; echo written
+        }
+        main "$@" < /dev/null
+
+        """
     }
 }

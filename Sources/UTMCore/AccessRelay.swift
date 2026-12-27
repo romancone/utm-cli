@@ -192,6 +192,7 @@ public final class AccessController {
     private let guests = DispatchQueue(label: "utm-cli.access.guest-keys")
     private var lastGuestPass = Date.distantPast
     private var passQueued = false
+    private var failures: [String: String] = [:]    // the last failed key list change of each instance, to say it once
     private let passes = NSLock()                   // the part of `sync` that ends and starts streams, one at a time
     private var outcomes: [(at: Date, line: String)] = []      // what became of grants that ended, for the owner who asks next
 
@@ -231,7 +232,7 @@ public final class AccessController {
 
         // What became of each ended grant. This asks the guest and the adapter, so it never holds a pass up.
         let outcome: (Grant, Int) -> String = { [control] g, cut in
-            let keys = control.setGuestKeys(g.instance, grant: nil).map { $0 == "written" ? "cleared" : "already clear" } ?? "not reachable now, cleared when the guest next answers"
+            let keys = control.setGuestKeys(g.instance, grant: nil).map { $0 == "written" ? "cleared" : $0 == "in place" ? "already clear" : "NOT cleared (\($0))" } ?? "not reachable now, cleared when the guest next answers"
             return "\(g.instance): access of \(g.fingerprint) (\(g.label)) \(g.reason ?? "ended"): new connections are refused, \(cut) open connection(s) closed, "
                 + "guest key list \(keys), power \(control.power(g.instance)) (unchanged)"
         }
@@ -268,7 +269,10 @@ public final class AccessController {
             let g = all.first { $0.instance == name && $0.active(now) }
             guard let r = control.setGuestKeys(name, grant: g) else { return g == nil ? nil : "\(name): the guest does not answer yet; its key list is written when it does" }
             if r == "written" { log("\(name): guest key list \(g.map { "written for \($0.fingerprint)" } ?? "cleared")") }
-            return g == nil ? nil : "\(name): guest key list \(r)"
+            // A list the guest could not change is left as it was and said so, once for each new reason.
+            lock.lock(); let news = r.hasPrefix("failed") && failures[name] != r; failures[name] = r.hasPrefix("failed") ? r : nil; lock.unlock()
+            if news { log("\(name): guest key list left unchanged, \(r)") }
+            return r.hasPrefix("failed") ? "\(name): guest key list left unchanged, \(r)" : g == nil ? nil : "\(name): guest key list \(r)"
         }
     }
 
@@ -305,7 +309,7 @@ public final class AccessController {
         // A grant that was ended or replaced while the machine started is not this request's to write: nothing is
         // written or removed for it, and the pass that follows the change brings the guest in line.
         let r: String? = guests.sync { store.active().contains(g) ? control.setGuestKeys(g.instance, grant: g) : nil }
-        reply("guest SSH: \(r == nil ? "your key is not in place yet; try again in a moment" : "your key is in place")")
+        reply("guest SSH: \(r == nil ? "your key is not in place yet; try again in a moment" : r!.hasPrefix("failed") ? "your key could not be put in place; tell the owner (\(r!))" : "your key is in place")")
     }
     public func stop() { lock.lock(); for r in relays.values { r.relay.stop() }; relays = [:]; lock.unlock() }
 }
