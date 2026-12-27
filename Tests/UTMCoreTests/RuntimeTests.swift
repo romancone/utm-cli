@@ -858,6 +858,20 @@ enum Shared {
         #expect(between == [.state, .state] && !around.start.alreadyRunning)
         #expect(try s.m.load("demo").plan?.settings == [:])
     }
+    @Test func theFrontEndIsToldOfAConfirmedStopAndNotOfTheStopInsideARestart() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        _ = try s.create("demo")
+        var stops: [String] = [], starts: [String] = []
+        s.m.afterStop = { stops.append($0) }; s.m.afterStart = { starts.append($0) }
+        s.guest.onShutdown = { [vm = s.vm] in vm.machines.keys.forEach { vm.machines[$0]?.status = "stopped" } }
+        _ = try s.m.start("demo", waitSeconds: 5)
+        _ = try s.m.restart("demo", waitSeconds: 5)
+        #expect(stops.isEmpty && starts == ["demo", "demo"])       // a restart leaves the machine's window to the start that follows
+        _ = try s.m.stop("demo")
+        #expect(stops == ["demo"])
+        _ = try s.m.stop("demo")                                   // stopping a stopped instance tidies up as well
+        #expect(stops == ["demo", "demo"])
+    }
     @Test func anOperationNeverActsOnWhatAnEarlierOneLeftBehind() throws {
         let s = try InstancesWithAnApplication.Setup()
         let first = try s.create("demo")

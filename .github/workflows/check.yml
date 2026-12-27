@@ -24,6 +24,7 @@ jobs:
           jq -e '.hardware.uuid != "" and (.hardware.mac | length >= 1) and (.sshPort | type == "number")' identity-binding.json
           jq -e '.origin == "downloaded-archive" and (.notCompared | type == "array") and (.pin.os == "ubuntu")' verified-base.json
           jq -e '.power != "" and .identity != "" and .recorded != ""' observation.json
+          jq -e 'all(.[]; (.fingerprint | startswith("SHA256:")) and (.relayPort | type == "number") and .instance != "" and .instanceID != "" and (.key | test("^[a-z0-9@.-]+ [A-Za-z0-9+/=]+$")))' access-grants.json
       - name: The fixture catalog is laid out like the recipe catalog
         run: |
           set -euo pipefail

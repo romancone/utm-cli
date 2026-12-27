@@ -127,6 +127,9 @@ public final class CopyManager {
     /// Called once an instance that this call started answers on SSH. The core shows nothing itself; a front end
     /// with windows may tidy them here.
     public var afterStart: (String) -> Void = { _ in }
+    /// Called once an instance is confirmed stopped by `stop` or `shutdownAndRelease` (not between the two halves
+    /// of a restart). A front end with windows may put the stopped machine's away here.
+    public var afterStop: (String) -> Void = { _ in }
 
     /// The adapter runs the machines, the data root holds the instances' state and the registry their
     /// identities. All three are the caller's; without a registry the identities are kept in the data root.
@@ -574,6 +577,9 @@ public final class CopyManager {
         r.address = address; try save(r)
         let firstBoot = r.firstBoot == nil
         if firstBoot { try confirmFirstBoot(&r, session: session) }
+        // A macOS guest's desktop gets the agent that keeps Screen Sharing's picture current; a guest that does not
+        // take it is still started.
+        if r.kind == .macos, let agent = ScreenRefresh.ensure(session, login: r.kind.login), agent.hasPrefix("installed") { log("\(name): screen refresh agent \(agent)") }
         if !alreadyRunning && !show { afterStart(name) }
         var application: String?
         if r.plan?.application != nil {
@@ -628,7 +634,12 @@ public final class CopyManager {
     /// Stopping a stopped instance succeeds.
     @discardableResult
     public func stop(_ name: String, allowForce: Bool = false, graceSeconds: Int = 120) throws -> StopOutcome {
-        try exclusively(name) { try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds) }
+        // The hook runs while the name is still held: nothing can have started the instance again before it.
+        try exclusively(name) {
+            let how = try stopLocked(name, allowForce: allowForce, graceSeconds: graceSeconds)
+            afterStop(name)
+            return how
+        }
     }
     func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
@@ -672,6 +683,7 @@ public final class CopyManager {
             let r = try ready(name)
             guard try vm.status(r.id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; nothing is released") }
             do { try vm.release(r.id) } catch { throw UTMError(.adapter, "\(name) is stopped, but the adapter did not release its resources: \(error)") }
+            afterStop(name)
             return (how, try observe(name))
         }
     }

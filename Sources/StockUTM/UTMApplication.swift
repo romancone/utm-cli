@@ -93,4 +93,9 @@ public struct UTMApplication: BuildAdapter {
     public func minimizeWindow(named name: String) throws -> Bool {
         try tell(["set miniaturized of window (item 1 of argv) to true", "return miniaturized of window (item 1 of argv)"], [name], timeout: 20) == "true"
     }
+    /// Closes the window UTM keeps for a machine after it has stopped. Returns whether there was one. Only for a
+    /// stopped machine: UTM asks before it closes the window of a running one.
+    public func closeWindow(named name: String) throws -> Bool {
+        try tell(["if exists window (item 1 of argv) then", "close window (item 1 of argv)", "return \"closed\"", "end if", "return \"none\""], [name], timeout: 20) == "closed"
+    }
 }

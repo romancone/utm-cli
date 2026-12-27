@@ -50,6 +50,8 @@ struct Session {
         // Stock UTM opens a window for a machine it starts; it is put out of the way unless --show was given.
         let utm = self.utm
         copies.afterStart = { name in for _ in 0..<6 { if (try? utm.minimizeWindow(named: name)) == true { break }; Thread.sleep(forTimeInterval: 2) } }
+        // And it keeps the window after the machine has stopped; that one is closed.
+        copies.afterStop = { name in _ = try? utm.closeWindow(named: name) }
     }
     var published: Published { Published(runner: runner, data: data, progress: say) }
     var verifier: ArtifactVerifier { ArtifactVerifier(runner: runner) }
