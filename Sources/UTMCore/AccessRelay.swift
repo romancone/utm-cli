@@ -61,12 +61,11 @@ public final class Relay {
                 if attempt > 0 { usleep(200_000) }
                 let s = socket(AF_INET, SOCK_STREAM, 0)
                 guard s >= 0 else { continue }
-                var seconds: Int32 = 5; setsockopt(s, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &seconds, socklen_t(MemoryLayout<Int32>.size))
                 lock.lock()
                 if stopped { lock.unlock(); close(s); break }
                 pending[id]?.guest = s
                 lock.unlock()
-                let connected = Relay.with(Relay.address(t.host, t.port), { connect(s, $0, $1) }) == 0
+                let connected = reach(s, t)
                 // Out of the table before it is closed, so `stop` never touches a descriptor that was given back.
                 lock.lock(); pending[id]?.guest = -1; let ended = stopped; lock.unlock()
                 if connected && !ended { u = s } else { close(s) }
@@ -103,6 +102,25 @@ public final class Relay {
         close(c); close(u)
     }
     private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    /// Connects to the guest's side within five seconds and gives up within a tenth of one once the relay is
+    /// stopped: the attempt never blocks, so stopping does not depend on shutting an unconnected socket down.
+    private func reach(_ s: Int32, _ t: (host: String, port: Int)) -> Bool {
+        let flags = fcntl(s, F_GETFL)
+        _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
+        if Relay.with(Relay.address(t.host, t.port), { connect(s, $0, $1) }) != 0 {
+            guard errno == EINPROGRESS else { return false }
+            var answered = false
+            for _ in 0..<50 where !answered {
+                if isStopped { return false }
+                var p = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+                answered = poll(&p, 1, 100) > 0
+            }
+            var failure: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
+            guard answered, getsockopt(s, SOL_SOCKET, SO_ERROR, &failure, &size) == 0, failure == 0 else { return false }
+        }
+        _ = fcntl(s, F_SETFL, flags)
+        return true
+    }
 
     /// When each open connection was opened, oldest first.
     public var connections: [Date] { lock.lock(); defer { lock.unlock() }; return open.values.map(\.since).sorted() }
@@ -308,6 +326,7 @@ public final class AccessController {
     func writeGuestKeys(_ g: Grant, _ reply: (String) -> Void) {
         // A grant that was ended or replaced while the machine started is not this request's to write: nothing is
         // written or removed for it, and the pass that follows the change brings the guest in line.
+        guard store.active().contains(g) else { reply("guest SSH: the assignment was changed while the instance started; your key was not written by this request"); return }
         let r: String? = guests.sync { store.active().contains(g) ? control.setGuestKeys(g.instance, grant: g) : nil }
         reply("guest SSH: \(r == nil ? "your key is not in place yet; try again in a moment" : r!.hasPrefix("failed") ? "your key could not be put in place; tell the owner (\(r!))" : "your key is in place")")
     }

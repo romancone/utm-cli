@@ -146,6 +146,11 @@ final class FakeControl: InstanceControl {
         func text() -> String { Files.text(file)! }
         func mode() -> Int { ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.posixPermissions] as? Int) ?? 0 }
 
+        // A list its owner made read-only is still managed, and stays read-only.
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        #expect(keyList(file, keyA).out == "written" && mode() == 0o400)
+        #expect(keyList(file, nil).out == "written" && mode() == 0o400)
+        try Files.write(own, to: file, mode: 0o640)
         // Nothing granted: the list is not touched at all.
         #expect(keyList(file, nil).out == "in place" && text() == own)
         // A grant: the entry is appended, every other byte stays, the file keeps its mode.
@@ -194,9 +199,11 @@ final class FakeControl: InstanceControl {
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let left = try fm.contentsOfDirectory(atPath: dir.path)
         #expect(Files.text(file) == own && left == ["authorized_keys"])
-        // The list is not there: nothing is created.
+        // The list is not there: nothing is created, and nothing else in the folder the script runs in is removed.
         try fm.removeItem(at: file)
-        #expect(!keyList(file, keyA).ok && !Files.exists(file))
+        try Files.write("mine", to: dir.appendingPathComponent(".s"))
+        let gone = SystemRunner().run("/bin/sh", ["-s", "--", keyA.type, keyA.data], input: Data(GuestKeyList.script(file: file.path, rootOwned: false).utf8), timeout: 30, environment: nil, directory: dir.path)
+        #expect(!gone.ok && !Files.exists(file) && Files.text(dir.appendingPathComponent(".s")) == "mine")
     }
 
     @Test func theGrantFixtureIsWhatTheStoreReads() throws {
@@ -408,7 +415,7 @@ final class FakeControl: InstanceControl {
         var said: [String] = []
         #expect(c.handle(fingerprint: "SHA256:A", command: "start", client: "c") { said.append($0) } == 0)
         #expect(control.guestKeys["one"]! == "SHA256:A")             // still there: the start wrote and removed nothing
-        #expect(said.last?.contains("not in place yet") == true)
+        #expect(said.last?.contains("the assignment was changed") == true)
     }
 
     @Test func theScreenRefreshAgentIsWellFormedAndInstalledOnlyWhenItDiffers() throws {

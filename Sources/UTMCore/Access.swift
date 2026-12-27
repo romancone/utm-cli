@@ -361,14 +361,16 @@ public enum GuestKeyList {
                 as install -o root -g wheel -m 644 "$T" "$F.new" && as mv -f "$F.new" "$F" || { as rm -f "$F.new"; fail "$F could not be replaced"; }
             """
             : """
+                P=$(stat -c %a "$F" 2>/dev/null || stat -f %Lp "$F") || fail "the mode of $F could not be read"
                 N=$(mktemp "$F.XXXXXX") || fail "nothing can be written beside $F"
-                cp -p "$F" "$N" && cat "$T" > "$N" && mv -f "$N" "$F" || fail "$F could not be replaced"
+                # Written while it is still writable, given the list's own mode, then put in place.
+                cat "$T" > "$N" && chmod "$P" "$N" && mv -f "$N" "$F" || fail "$F could not be replaced"
             """
         return """
         main() {
             F='\(file)'; M='\(mark)'; W=''; T=''; N=''
             [ $# -ge 2 ] && W="$1 $2 $M"
-            fail() { echo "$1" >&2; rm -f "$T" "$T.s" "$N"; exit 4; }
+            fail() { echo "$1" >&2; [ -z "$T" ] || rm -f "$T" "$T.s"; [ -z "$N" ] || rm -f "$N"; exit 4; }
             [ -f "$F" ] || fail "$F is not there"
             T=$(mktemp) || fail "no temporary file"
             # Every line but the service's own, joined by newlines as they were; what was found goes to $T.s:
