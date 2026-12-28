@@ -70,7 +70,8 @@ public extension ApplicationRecipe {
                 throw UTMError(.invalidInput, "\(id): the interface \(d.name) refers to {\(d.portVariable)}, which .env.example does not set")
             }
             guard let port = Int(raw), (1...65535).contains(port), String(port) == raw else {
-                throw UTMError(.invalidInput, "\(id): \(d.portVariable)=\(raw) is not a port (1 to 65535), so the interface \(d.name) has no address", code: 2)
+                // The value is not repeated: the user may have marked this setting as secret.
+                throw UTMError(.invalidInput, "\(id): the value of \(d.portVariable) is not a port (1 to 65535), so the interface \(d.name) has no address", code: 2)
             }
             return Interface(name: d.name, scheme: d.scheme, path: d.path, guestPort: port)
         }
@@ -190,20 +191,25 @@ public enum Forwarding {
     /// Which client port each distinct guest port gets. A port the user fixed must be free, or the answer is an
     /// error that says what holds it and what to do. Without a fixed port the guest's own number is preferred
     /// and another free one is taken when it is in use.
-    public static func assign(guestPorts: [Int], fixed: [Int: Int], isFree: (Int) -> Bool, anyFree: (Set<Int>) -> Int?) throws -> [Int: Int] {
+    /// `preferred` names the client port a guest port had before, which is tried before the guest's own number.
+    public static func assign(guestPorts: [Int], fixed: [Int: Int], preferred: [Int: Int] = [:], isFree: (Int) -> Bool, anyFree: (Set<Int>) -> Int?) throws -> [Int: Int] {
         var out: [Int: Int] = [:]
         for g in fixed.keys.sorted() where !guestPorts.contains(g) {
             throw UTMError(.invalidInput, "the guest port \(g) belongs to no interface of this application; its interfaces use \(guestPorts.map(String.init).joined(separator: ", "))", code: 2)
         }
+        // The ports the user fixed are taken first, so no automatic choice can stand in their way.
         for g in guestPorts where out[g] == nil {
-            if let want = fixed[g] {
-                guard (1024...65535).contains(want) else { throw UTMError(.invalidInput, "\(want) is not a port this account can listen on (1024 to 65535)", code: 2) }
-                guard !out.values.contains(want) else { throw UTMError(.invalidInput, "the client port \(want) was given for two guest ports", code: 2) }
-                guard isFree(want) else {
-                    throw UTMError(.state, "the client port \(want) on this Mac is in use, so the guest port \(g) cannot be forwarded to it. Free it (lsof -nP -iTCP:\(want) -sTCP:LISTEN shows what holds it) or give another with --port \(g)=<port>")
-                }
-                out[g] = want
-            } else if g >= 1024, !out.values.contains(g), isFree(g) { out[g] = g }
+            guard let want = fixed[g] else { continue }
+            guard (1024...65535).contains(want) else { throw UTMError(.invalidInput, "\(want) is not a port this account can listen on (1024 to 65535)", code: 2) }
+            guard !out.values.contains(want) else { throw UTMError(.invalidInput, "the client port \(want) was given for two guest ports", code: 2) }
+            guard isFree(want) else {
+                throw UTMError(.state, "the client port \(want) on this Mac is in use, so the guest port \(g) cannot be forwarded to it. Free it (lsof -nP -iTCP:\(want) -sTCP:LISTEN shows what holds it) or give another with --port \(g)=<port>")
+            }
+            out[g] = want
+        }
+        for g in guestPorts where out[g] == nil {
+            if let before = preferred[g], before >= 1024, !out.values.contains(before), isFree(before) { out[g] = before }
+            else if g >= 1024, !out.values.contains(g), isFree(g) { out[g] = g }
             else {
                 guard let other = anyFree(Set(out.values)), !out.values.contains(other) else { throw UTMError(.state, "no free port on this Mac for the guest port \(g)") }
                 out[g] = other

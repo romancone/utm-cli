@@ -219,8 +219,11 @@ public enum AccessPolicy {
         /// The application's interfaces with their guest ports, and where its guide is. Empty for a bare guest.
         public var interfaces: [Interface] = []
         public var guide: String?
+        /// False when the guest does not start the application at boot: the user then starts it in the guest.
+        public var autostart = true
         public init(grant: Grant, user: String, route: (host: String, port: Int), endpointKey: String, guestKeys: [String], guestUser: String, guest: GuestKind,
-                    interfaces: [Interface] = [], guide: String? = nil) {
+                    interfaces: [Interface] = [], guide: String? = nil, autostart: Bool = true) {
+            self.autostart = autostart
             self.grant = grant; self.user = user; self.route = route; self.endpointKey = endpointKey; self.guestKeys = guestKeys; self.guestUser = guestUser; self.guest = guest
             self.interfaces = interfaces; self.guide = guide
         }
@@ -249,7 +252,8 @@ public enum AccessPolicy {
         let application = ports.isEmpty ? "" : """
 
         The application in the guest. Its ports are private to the guest; they are reached through SSH only.
-          1. ssh -F ssh_config \(n)-control start      start the VM; the guest starts the application
+          1. ssh -F ssh_config \(n)-control start      start the VM\(p.autostart ? "; the guest starts the application" : "")
+        \(p.autostart ? "" : "     This application does not start by itself. Start it in the guest and leave that running:\n       ssh -F ssh_config -t \(n) \(ShellQuote.quote(CopyManager.manualStart(p.guest)))")
           2. \(ports.map { "nc -z 127.0.0.1 \($0) && echo 'port \($0) is in use on this computer'" }.joined(separator: "; "))
                                                      nothing is printed when the port\(ports.count == 1 ? " is" : "s are") free
           3. ssh -F ssh_config -N \(n)-app             keep it running: it forwards \(ports.map { "127.0.0.1:\($0)" }.joined(separator: " and ")) to the guest

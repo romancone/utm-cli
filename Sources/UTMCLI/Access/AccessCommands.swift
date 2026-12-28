@@ -152,7 +152,7 @@ struct Access {
             guard !guestKeys.isEmpty else { throw UTMError(.state, "the host key of \(name) is not known yet. Start it once (utm-cli start \(name)), then make the profile") }
             let key = try endpointKey()
             let files = AccessPolicy.profile(.init(grant: g, user: c.user, route: route, endpointKey: key.line, guestKeys: guestKeys, guestUser: record.kind.login, guest: record.kind,
-                                                      interfaces: try record.plan?.interfaces() ?? [], guide: record.guide))
+                                                      interfaces: try record.plan?.interfaces() ?? [], guide: record.guide, autostart: record.plan?.startsAtBoot ?? true))
             let folder = URL(fileURLWithPath: try a.required("output"))
             try Files.makeDirectory(folder, mode: 0o755)
             for (file, text) in files { try Files.write(text, to: folder.appendingPathComponent(file), mode: 0o644) }

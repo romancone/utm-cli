@@ -273,7 +273,7 @@ func replaceCommand(_ argv: [String]) throws {
     let autostart = a.flag("no-autostart") ? false : a.flag("autostart") ? true : before.startsAtBoot
     let plan = try Planner.plan(name: name, base: base, baseResources: Resources(cpuCores: config.cpuCores, memoryMiB: config.memoryMiB), application: application,
                                 settings: inputs.settings, secrets: inputs.secrets, autostart: autostart, resources: resources, firstBoot: before.firstBoot)
-    guard plan.application != before.application || plan.settings != before.settings || plan.autostart != before.autostart || plan.resources != before.resources else {
+    guard plan.application != before.application || plan.settings != before.settings || plan.secrets != before.secrets || plan.autostart != before.autostart || plan.resources != before.resources else {
         throw UTMError(.invalidInput, "the replacement would be the same as \(old): same recipe, settings and resources. Nothing was changed", code: 2)
     }
     if !carried.dropped.isEmpty { say("warning: \(application.id) does not take \(carried.dropped.joined(separator: ", ")); \(carried.dropped.count == 1 ? "it is" : "they are") not carried over from \(old)") }
@@ -295,11 +295,13 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--ready-seconds <n>] [--show] [--no-app] [--json]")
         try requireUTM()
         let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: try portArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
-        if a.flag("json") { try printJSON(r); return }
+        // The exit status says the same with and without --json: an autostarted application whose interface does not answer is a failure.
+        let unready = try r.connections?.contains(where: { !$0.ready }) == true && s.copies.load(name).plan?.startsAtBoot == true
+        if a.flag("json") { try printJSON(r); if unready { exit(1) }; return }
         say("\(name) \(r.alreadyRunning ? "was running already and answers" : "is ready") for SSH at \(r.address):\(r.port) after \(r.seconds) s; host key \(r.hostKey)\(r.firstBoot ? "; first boot confirmed" : "")")
         if let app = r.application { say("\(name): application \(app)") }
         showConnections(name, r.connections, guide: try s.copies.load(name).guide)
-        if r.connections?.contains(where: { !$0.ready }) == true, (try s.copies.load(name).plan?.startsAtBoot) == true { exit(1) }
+        if unready { exit(1) }
     case "stop":
         let a = try Arguments(argv, options: [], flags: ["force", "json"])
         let name = try one(a, "stop <name> [--force] [--json]")
@@ -311,11 +313,12 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         let name = try one(a, "restart <name> [--force] [--show] [--ready-seconds <n>] [--json]")
         try requireUTM()
         let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
-        if a.flag("json") { try printJSON(r.start); return }
+        let unready = try r.start.connections?.contains(where: { !$0.ready }) == true && s.copies.load(name).plan?.startsAtBoot == true
+        if a.flag("json") { try printJSON(r.start); if unready { exit(1) }; return }
         say("\(name): \(r.stop.description); started again and ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s")
         if let app = r.start.application { say("\(name): application \(app)") }
         showConnections(name, r.start.connections, guide: try s.copies.load(name).guide)
-        if r.start.connections?.contains(where: { !$0.ready }) == true, (try s.copies.load(name).plan?.startsAtBoot) == true { exit(1) }
+        if unready { exit(1) }
     case "remove":
         let name = try one(try Arguments(argv, options: [], flags: []), "remove <name>")
         try s.copies.remove(name); say("\(name) removed; its base, and anything outside the instance, is as it was")

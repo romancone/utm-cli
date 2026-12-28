@@ -31,6 +31,7 @@ public struct CopyRecord: Codable, Equatable {
     public var forwards: [PortForward]? = nil     // the application's interfaces as forwarded to this Mac's loopback
     public var fixedPorts: [String: Int]? = nil   // client ports the user fixed, by guest port; a client-side choice only
     public var guide: String? = nil        // where the application's guide is, as the caller named it at creation
+    public var lastPorts: [Int: Int]? = nil       // the client port each guest port last had, tried first when a forward is opened again
 }
 
 /// What Screen Sharing in a copy is, as the guest's helper reported it, and what became of the forward.
@@ -452,6 +453,9 @@ public final class CopyManager {
             if earlier.firstBoot != plan.firstBoot { differs.append("first-boot options") }
             throw UTMError(.conflictingInputs, "\(what) was for other inputs (\(differs.isEmpty ? "plan" : differs.joined(separator: ", "))). \(hint)")
         }
+        if let earlier = record.plan, earlier.settings == plan.settings, earlier.secrets != plan.secrets || earlier.autostart != plan.autostart {
+            throw UTMError(.conflictingInputs, "\(what) was for \(earlier.secrets != plan.secrets ? "other secret marks" : "another autostart choice"). \(hint)")
+        }
         if let earlier = record.plan, earlier.settings != plan.settings {
             throw UTMError(.conflictingInputs, unfinished ? "\(what) was for other application settings. \(hint)"
                                                           : "\(what) has other application settings. Settings are fixed at creation; a VM with other settings is a new one: utm-cli replace \(record.name) --as <new name> --env KEY=VALUE")
@@ -632,16 +636,18 @@ public final class CopyManager {
         let wanted = orderedPorts(r)
         let fixed = Dictionary(uniqueKeysWithValues: (r.fixedPorts ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })
         var kept: [PortForward] = []
+        // A forward that ended keeps its number: the address the user was given stays the address, if the port can still be had.
+        let before = Dictionary((r.forwards ?? []).map { ($0.guestPort, $0.clientPort) }, uniquingKeysWith: { first, _ in first }).merging(r.lastPorts ?? [:]) { now, _ in now }
         for f in r.forwards ?? [] {
             let stays = wanted.contains(f.guestPort) && (fixed[f.guestPort] ?? f.clientPort) == f.clientPort && !kept.contains { $0.guestPort == f.guestPort }
                 && f.process.isAlive(runner: runner) && Network.portOpen("127.0.0.1", f.clientPort, timeout: 1, runner: runner)
             if stays { kept.append(f) } else if f.process.stop(runner: runner) { for _ in 0..<20 where f.process.isAlive(runner: runner) { sleep(0.25) } }
         }
-        r.forwards = kept.isEmpty ? nil : kept; try save(r)
+        r.forwards = kept.isEmpty ? nil : kept; r.lastPorts = before.isEmpty ? nil : before; try save(r)
         let missing = wanted.filter { g in !kept.contains { $0.guestPort == g } }
         guard !missing.isEmpty else { return }
         let taken = Set(kept.map(\.clientPort))
-        let assigned = try Forwarding.assign(guestPorts: missing, fixed: fixed.filter { missing.contains($0.key) }, isFree: { !taken.contains($0) && Network.loopbackPortFree($0) },
+        let assigned = try Forwarding.assign(guestPorts: missing, fixed: fixed.filter { missing.contains($0.key) }, preferred: before, isFree: { !taken.contains($0) && Network.loopbackPortFree($0) },
                                              anyFree: { Network.freeLoopbackPort(in: 20000...29999, except: $0.union(taken)) })
         var options = session.options
         if let i = options.firstIndex(of: "StrictHostKeyChecking=accept-new") { options[i] = "StrictHostKeyChecking=yes" }
@@ -661,6 +667,7 @@ public final class CopyManager {
     }
     /// Ends every recorded forward of the application's interfaces.
     func closeForwards(_ r: inout CopyRecord) {
+        if let open = r.forwards, !open.isEmpty { r.lastPorts = Dictionary(open.map { ($0.guestPort, $0.clientPort) }, uniquingKeysWith: { first, _ in first }) }
         let signalled = (r.forwards ?? []).filter { $0.process.stop(runner: runner) }
         // Their ports are free only once the processes have ended; a start that follows wants the same ports.
         for _ in 0..<20 where signalled.contains(where: { $0.process.isAlive(runner: runner) }) { sleep(0.25) }
@@ -878,17 +885,23 @@ public final class CopyManager {
             guard auto else {
                 if changed { try session.require("preparing the application with Docker Compose", "cd \(remote) && docker compose up --no-start --quiet-pull --remove-orphans", timeout: 3600) }
                 r.applied = digest; try save(r)
-                return "\(changed ? "prepared" : "unchanged"); autostart is off, start it in the guest: cd ~/\(remote) && docker compose start"
+                return "\(changed ? "prepared" : "unchanged"); autostart is off, start it in the guest: \(CopyManager.manualStart(.ubuntu))"
             }
             try session.require("starting the application with Docker Compose", "cd \(remote) && docker compose up -d --quiet-pull --remove-orphans", timeout: 3600)
         case .macos:
-            guard changed else { return auto ? "unchanged; the guest starts it at login" : "unchanged; autostart is off, start it in the guest: utm-app-start" }
+            guard changed else { return auto ? "unchanged; the guest starts it at login" : "unchanged; autostart is off, start it in the guest: \(CopyManager.manualStart(.macos))" }
             // The selector takes the folder without hidden files and the environment file apart from it.
             try session.require("selecting the application with mise", "cp \(remote)/.env \(remote).env && rm \(remote)/.env && utm-app-select \(remote) --env-file \(remote).env\(auto ? "" : " --no-start")", timeout: 3600)
-            if !auto { r.applied = digest; try save(r); return "prepared; autostart is off, start it in the guest: utm-app-start" }
+            if !auto { r.applied = digest; try save(r); return "prepared; autostart is off, start it in the guest: \(CopyManager.manualStart(.macos))" }
         }
         r.applied = digest; try save(r)
         return changed ? "applied" : "started again, unchanged"
+    }
+    /// The command that starts a prepared application in its guest when autostart is off. In a macOS guest the
+    /// selection is marked as not to be started, which the base's own starter honours, so the recipe's start task
+    /// is run directly; it stays in the foreground.
+    public static func manualStart(_ guest: GuestKind) -> String {
+        guest == .ubuntu ? "cd ~/.local/share/utm-cli/application && docker compose start" : "cd -P ~/.local/share/utm-base/current && mise run start"
     }
     /// One digest for what is handed to a guest: the recipe's files and the environment file.
     static func applicationDigest(_ app: ApplicationRecipe, _ env: EnvFile) -> String {
@@ -967,6 +980,7 @@ public final class CopyManager {
                 let e = why as? UTMError
                 return UTMError("\(old) was not replaced: \(e?.message ?? "\(why)"). \(notes.joined(separator: "; "))", code: e?.code ?? 1, kind: e?.kind ?? .other)
             }
+            var verified: StartResult?
             do {
                 if let applicationFolder { try keepApplication(plan.name, from: applicationFolder) }
                 try verifyOld()
@@ -979,13 +993,27 @@ public final class CopyManager {
                         throw UTMError(.guest, "the replacement \(plan.name) started, but its interface \(failed.name) is not ready after \(readySeconds) s: \(failed.detail)")
                     }
                 }
-                // The replacement is verified. The old machine is checked once more to be the recorded one, then removed.
-                var r = try ready(old)
-                try verifyOld()
-                try closeTunnel(&r); closeForwards(&r); try save(r)
-                try discard(r)
-                return Replacement(start: started, removed: old)
+                verified = started
             } catch { throw undo(error) }
+            guard let started = verified else { throw UTMError("\(old) was not replaced") }
+            // The replacement is verified. From here nothing is rolled back: the new instance is the deployment, and
+            // a failure to remove the old one leaves the old one stopped, never the new one removed. The new
+            // instance's name is held, so no other operation can stop or remove it before the old one is gone.
+            do {
+                try exclusively(plan.name) {
+                    let now = try ready(plan.name)
+                    guard try ownedMachine(now)?.status == "started" else { throw UTMError(.state, "the replacement \(plan.name) is no longer running") }
+                    try verifyRegistered(now)
+                    var r = try ready(old)
+                    try verifyOld()
+                    try closeTunnel(&r); closeForwards(&r); try save(r)
+                    try discard(r)
+                }
+            } catch {
+                let e = error as? UTMError
+                throw UTMError("\(plan.name) is verified and stays as the deployment, but \(old) was not removed: \(e?.message ?? "\(error)"). \(old) is stopped; check both with utm-cli list, then remove the one you do not want with utm-cli remove", code: e?.code ?? 1, kind: e?.kind ?? .other)
+            }
+            return Replacement(start: started, removed: old)
         }
     }
 

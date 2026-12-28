@@ -193,12 +193,68 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         #expect(moved.alreadyRunning && moved.connections?.first?.address == "http://127.0.0.1:\(free)/v1")
         let after = try w.s.m.load("demo")
         #expect(after.id == made.id && after.plan == made.plan && after.applied != nil && w.s.vm.deleted.isEmpty)
-        // A fixed port that something else holds is refused before anything changes.
+        // A fixed port that something else holds is refused before anything changes. The port is one the system
+        // gave this test, so the check cannot be skipped by a port that happens to be taken.
         let held = socket(AF_INET, SOCK_STREAM, 0); defer { close(held) }
-        var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(31999).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
-        guard withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(held, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 else { return }
-        #expect(Shared.kind { _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: 31999]) } == .state)
+        var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = 0; a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        #expect(withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(held, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 && listen(held, 1) == 0)
+        var bound = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        #expect(withUnsafeMutablePointer(to: &bound, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(held, $0, &length) } }) == 0)
+        let taken = Int(in_port_t(bigEndian: bound.sin_port))
+        #expect(taken >= 1024)
+        #expect(Shared.kind { _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: taken]) } == .state)
         #expect(try w.s.m.load("demo").forwards?.first { $0.guestPort == 28080 }?.clientPort == free)
+    }
+    @Test func aForwardThatEndedComesBackOnTheSameClientPort() throws {
+        // The guest port's own number is in use, so another was given. Later the number is free again, and the forward ends.
+        let first = try Forwarding.assign(guestPorts: [8080], fixed: [:], isFree: { $0 != 8080 }, anyFree: { _ in 20000 })
+        #expect(first == [8080: 20000])
+        #expect(try Forwarding.assign(guestPorts: [8080], fixed: [:], preferred: first, isFree: { _ in true }, anyFree: { _ in 20001 }) == [8080: 20000])
+        // If the earlier port cannot be had, the usual order applies.
+        #expect(try Forwarding.assign(guestPorts: [8080], fixed: [:], preferred: first, isFree: { $0 != 20000 }, anyFree: { _ in 20001 }) == [8080: 8080])
+        // A port the user fixed is taken before any automatic choice, whatever the order of the interfaces.
+        #expect(try Forwarding.assign(guestPorts: [8080, 9000], fixed: [9000: 8080], isFree: { _ in true }, anyFree: { _ in 20000 }) == [9000: 8080, 8080: 20000])
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        var r = try w.s.m.load("demo")
+        let other = try #require(Network.freeLoopbackPort(in: 32000...32999))
+        r.forwards = r.forwards.map { $0.map { PortForward(guestPort: $0.guestPort, clientPort: $0.guestPort == 28080 ? other : $0.clientPort, process: $0.process) } }
+        try w.s.m.save(r)
+        _ = kill(try #require(r.forwards?.first { $0.guestPort == 28080 }).process.pid, SIGKILL); usleep(300_000)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        #expect(try w.s.m.load("demo").forwards?.first { $0.guestPort == 28080 }?.clientPort == other)
+        // And across a stop and a start.
+        _ = try w.s.m.stop("demo"); _ = try w.s.m.start("demo", waitSeconds: 5)
+        #expect(try w.s.m.load("demo").forwards?.first { $0.guestPort == 28080 }?.clientPort == other)
+    }
+    @Test func aSecretPortValueIsNotRepeatedInTheError() throws {
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let app = try recipe(.macos, env: Self.env, in: dir).app
+        do { _ = try LaunchInputs.prepare(application: app, overrides: [("PORT", "sentinel-token")], secrets: ["PORT"]); Issue.record("an invalid port was accepted") }
+        catch let e as UTMError { #expect(e.kind == .invalidInput && !e.message.contains("sentinel-token") && e.message.contains("PORT")) }
+    }
+    @Test func aRetryWithOtherSecretMarksOrAutostartIsRefused() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.env, in: w.dir)
+        func plan(secrets: [String] = [], autostart: Bool = true) throws -> LaunchPlan {
+            try Planner.plan(name: "demo", base: w.s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: r.app, settings: ["TOKEN": "x"], secrets: secrets, autostart: autostart, hostCores: 8, hostMemoryMiB: 16384)
+        }
+        _ = try w.s.m.create(plan: try plan(), base: w.s.base)
+        #expect(try w.s.m.create(plan: try plan(), base: w.s.base).name == "demo")
+        #expect(Shared.kind { _ = try w.s.m.create(plan: try plan(secrets: ["TOKEN"]), base: w.s.base) } == .conflictingInputs)
+        #expect(Shared.kind { _ = try w.s.m.create(plan: try plan(autostart: false), base: w.s.base) } == .conflictingInputs)
+    }
+    @Test func aVerifiedReplacementIsNeverRolledBackWhenTheOldMachineCannotBeRemoved() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.env, in: w.dir)
+        let old = try w.create("demo", r)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        w.s.vm.deleteError = UTMError(.adapter, "UTM refused to delete")
+        do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28091"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 1); Issue.record("a failed removal was reported as success") }
+        catch let e as UTMError { #expect(e.message.contains("next is verified and stays") && e.message.contains("demo was not removed")) }
+        let now = try w.s.m.load("next")
+        #expect(w.s.vm.machines[now.id]?.status == "started" && w.s.vm.machines[old.id]?.status == "stopped" && Files.exists(w.s.m.directory("demo")))
     }
     @Test func eachInterfaceIsReportedOnItsOwn() throws {
         let w = try World()
@@ -273,7 +329,11 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let made = try w.s.m.create(plan: plan, base: w.s.base); try w.s.m.keepApplication("demo", from: r.folder)
         w.s.vm.addressesByID[made.id] = ["192.0.2.9"]; w.s.guest.instance = (made.instanceID, "demo")
         let started = try w.s.m.start("demo", waitSeconds: 5)
-        #expect(started.application?.contains("autostart is off") == true)
+        #expect(started.application?.contains("autostart is off") == true && started.application?.contains("mise run start") == true)
+        // The profile of such an instance says how to start the application, since nothing starts it.
+        let g = Grant(fingerprint: "SHA256:A", key: "ssh-ed25519 AAAA", label: "t", instance: "demo", instanceID: made.id, created: "2026-12-28T00:00:00Z", expires: nil, ended: nil, reason: nil, relayPort: 42600)
+        let text = AccessPolicy.profile(.init(grant: g, user: "me", route: ("203.0.113.7", 7777), endpointKey: "k", guestKeys: ["k"], guestUser: "vmuser", guest: .macos, interfaces: try plan.interfaces(), autostart: false))["README.txt"]!
+        #expect(text.contains("does not start by itself") && text.contains("mise run start") && !text.contains("the guest starts the application"))
         #expect(w.s.guest.commands.contains { $0.contains("utm-app-select") && $0.hasSuffix("--no-start") })
         #expect(Shared.kind { _ = try Planner.plan(name: "bare", base: w.s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), autostart: false, hostCores: 8, hostMemoryMiB: 16384) } == .invalidInput)
     }
