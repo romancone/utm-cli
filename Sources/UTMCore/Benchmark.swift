@@ -146,7 +146,7 @@ public extension CopyManager {
         let workload = BenchmarkReport.Workload(
             base: plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest,
             application: plan?.application?.id, applicationFiles: plan?.application?.files ?? [],
-            environmentSHA256: (try? plan?.environment()).flatMap { $0 }.map { Digest.sha256(Data($0.text.utf8)) }, settings: plan?.settings ?? [:],
+            environmentSHA256: (try? plan?.environment()).flatMap { $0 }.map { Digest.sha256(Data($0.text.utf8)) }, settings: plan?.publicSettings ?? [:],
             resources: plan?.resources, offeredBackend: r.kind.computeBackend, url: request.url, requestSHA256: Digest.sha256(request.body), artifacts: artifacts, guestSystem: system)
 
         // One request: the guest's own HTTP client sends the body it reads from this connection and reports the

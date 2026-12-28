@@ -90,5 +90,7 @@ public enum GuestKind: String, Codable, CaseIterable, Sendable {
     public var computeBackend: String { self == .ubuntu ? "vulkan-venus" : "metal-shim" }
     /// The declaration an application of this guest starts from.
     public var applicationFile: String { self == .ubuntu ? "compose.yaml" : "mise.toml" }
+    /// What runs an application in this kind of guest.
+    public var runtime: String { self == .ubuntu ? "Docker Compose" : "mise" }
     public static func of(bundleBackend: String) -> GuestKind? { allCases.first { $0.bundleBackend == bundleBackend } }
 }

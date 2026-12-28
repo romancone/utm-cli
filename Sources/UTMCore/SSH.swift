@@ -91,15 +91,37 @@ public enum Network {
     public static func portOpen(_ host: String, _ port: Int, timeout: Int = 3, runner: CommandRunner) -> Bool {
         runner.run("/usr/bin/nc", ["-z", "-G", String(timeout), host, String(port)], timeout: TimeInterval(timeout + 3)).ok
     }
-    public static func freeLoopbackPort(in range: ClosedRange<Int>) -> Int? {
-        for port in range {
-            let s = socket(AF_INET, SOCK_STREAM, 0); guard s >= 0 else { continue }
-            defer { close(s) }
+    /// Whether this account can listen on a loopback port right now: nothing else holds it.
+    public static func loopbackPortFree(_ port: Int) -> Bool {
+        // Asked first, before this function binds the address itself: a listener on every address (0.0.0.0 or ::)
+        // leaves 127.0.0.1 bindable, and a forward there would take that program's loopback traffic.
+        guard !loopbackAccepts(port) else { return false }
+        let s = socket(AF_INET, SOCK_STREAM, 0); guard s >= 0 else { return false }
+        defer { close(s) }
+        // As ssh binds its forwards: a port whose last listener has just closed is free, not held by its old connections.
+        var yes: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(port).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+    }
+    /// Whether something accepts a connection to this Mac's loopback address on that port right now, over IPv4 or IPv6.
+    public static func loopbackAccepts(_ port: Int) -> Bool {
+        let c4 = socket(AF_INET, SOCK_STREAM, 0)
+        if c4 >= 0 {
+            defer { close(c4) }
             var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(port).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
-            let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
-            if ok { return port }
+            if withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c4, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 { return true }
         }
-        return nil
+        let c6 = socket(AF_INET6, SOCK_STREAM, 0)
+        if c6 >= 0 {
+            defer { close(c6) }
+            var a = sockaddr_in6(); a.sin6_family = sa_family_t(AF_INET6); a.sin6_port = in_port_t(port).bigEndian; a.sin6_addr = in6addr_loopback
+            if withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c6, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) } }) == 0 { return true }
+        }
+        return false
+    }
+    public static func freeLoopbackPort(in range: ClosedRange<Int>, except taken: Set<Int> = []) -> Int? {
+        range.first { !taken.contains($0) && loopbackPortFree($0) }
     }
 }
 

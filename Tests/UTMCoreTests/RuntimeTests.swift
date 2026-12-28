@@ -100,7 +100,11 @@ enum Shared {
         // A folder outside a catalog is an application too: named after its folder, with no revision.
         let own = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "services: {}\n"]), os: .ubuntu)
         #expect(own.revision == nil && own.catalogPath == nil && own.declared.isEmpty)
-        #expect(try own.environment(overrides: ["ANYTHING": "1"]).text == "ANYTHING=1\n")       // nothing declared: nothing to check against
+        // Compose hands a container only what its file reads, so a variable it never reads is refused, not dropped silently.
+        #expect(Shared.kind { _ = try own.environment(overrides: ["ANYTHING": "1"]) } == .invalidInput)
+        // mise loads the whole environment file, so a macOS application takes a variable of the user's own.
+        let native = try ApplicationRecipe.load(folder: try folder(["mise.toml": "[tasks.start]\nrun = \"true\"\n"]), os: .macos)
+        #expect(try native.environment(overrides: ["ANYTHING": "1"]).text == "ANYTHING=1\n")
     }
     @Test func aSourcesLineOfAnotherFormIsRefused() throws {
         let dir = try Fixture.temporary()
@@ -293,29 +297,6 @@ enum Shared {
         #expect(Shared.kind { _ = try s.m.start("demo", waitSeconds: 5) } == .digestMismatch)
         #expect(s.guest.copied.isEmpty)
     }
-    @Test func changingOneSettingKeepsEveryOther() throws {
-        let s = try Setup()
-        _ = try s.create("demo", settings: ["ECHO_TEXT": "bonjour"])
-        _ = try s.m.start("demo", waitSeconds: 5)
-        let changed = try s.m.configure("demo", set: ["ECHO_PORT": "9001"])
-        #expect(changed.settings == ["ECHO_TEXT": "bonjour", "ECHO_PORT": "9001"] && changed.applied == "applied")
-        var env = EnvFile(text: try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8))
-        #expect(env.value("ECHO_PORT") == "9001" && env.value("ECHO_TEXT") == "bonjour")
-        // Back to the default: the key leaves the overrides and the example's value returns.
-        #expect(try s.m.configure("demo", set: ["ECHO_TEXT": nil]).settings == ["ECHO_PORT": "9001"])
-        env = EnvFile(text: try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8))
-        #expect(env.value("ECHO_TEXT") == "hello" && env.value("ECHO_PORT") == "9001")
-        // A key the recipe does not declare changes nothing.
-        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["NOT_DECLARED": "1"]) } == .invalidInput)
-        #expect(try s.m.load("demo").plan?.settings == ["ECHO_PORT": "9001"])
-    }
-    @Test func aSettingThatIsNotANameChangesNothing() throws {
-        let s = try Setup()
-        _ = try s.create("demo", settings: ["ECHO_PORT": "9000"])
-        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["--json": nil]) } == .invalidInput)
-        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["NOT_DECLARED": nil]) } == .invalidInput)
-        #expect(try s.m.load("demo").plan?.settings == ["ECHO_PORT": "9000"])
-    }
     @Test func anUnfinishedCreationIsNotFinishedWithOtherSettings() throws {
         let s = try Setup()
         s.m.checkpoint = { if $0 == "planned" { throw CopyManager.Interruption() } }
@@ -327,15 +308,14 @@ enum Shared {
     @Test func aHandOverThatFailsIsNotRememberedAsDone() throws {
         let s = try Setup()
         _ = try s.create("demo")
-        _ = try s.m.start("demo", waitSeconds: 5)
-        #expect(try s.m.load("demo").applied != nil)
         s.guest.answers = [("utm-app-select", ProcessResult(status: 1, stderr: "install failed"))]
-        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["ECHO_PORT": "9003"]) } != nil)
+        #expect(Shared.kind { _ = try s.m.start("demo", waitSeconds: 5) } != nil)
         #expect(try s.m.load("demo").applied == nil)
-        // Going back to the earlier settings hands the files over again, because what the guest holds is unknown.
+        // The instance stays up for diagnosis, and the next start hands the files over again.
+        #expect(s.vm.machines.values.first?.status == "started")
         s.guest.answers = []
         let before = s.guest.copied.count
-        #expect(try s.m.configure("demo", set: ["ECHO_PORT": nil]).applied == "applied")
+        #expect(try s.m.start("demo", waitSeconds: 5).application == "applied")
         #expect(s.guest.copied.count == before + 2)
     }
     @Test func aProbeThatNeverReachedTheGuestIsUntested() throws {
@@ -349,25 +329,6 @@ enum Shared {
         // A probe that was made and came out wrong still fails.
         s.guest.answers = [("mktemp", ProcessResult(status: 1, stderr: "Read-only file system"))]
         #expect(try s.m.diagnose("demo").result("storage")?.outcome == .failed)
-    }
-    @Test func aServiceThatStillRunsOldSettingsDoesNotPass() throws {
-        let s = try Setup()
-        _ = try s.create("demo")
-        _ = try s.m.start("demo", waitSeconds: 5)
-        s.guest.answers = [("launchctl print", ProcessResult(status: 0, stdout: "running\n"))]
-        #expect(try s.m.diagnose("demo").result("service")?.outcome == .passed)
-        // The settings change while the hand-over fails: the old service keeps running, and that is not a pass.
-        s.guest.answers.append(("utm-app-select", ProcessResult(status: 1, stderr: "install failed")))
-        #expect(Shared.kind { _ = try s.m.configure("demo", set: ["ECHO_PORT": "9009"]) } != nil)
-        let stale = try #require(try s.m.diagnose("demo").result("service"))
-        #expect(stale.outcome == .failed && (stale.detail.contains("has not been handed") || stale.detail.contains("not taken them yet")))
-    }
-    @Test func aStoppedInstanceTakesItsSettingsAtTheNextStart() throws {
-        let s = try Setup()
-        _ = try s.create("demo")
-        #expect(try s.m.configure("demo", set: ["ECHO_PORT": "9002"]).applied == "kept for the next start")
-        _ = try s.m.start("demo", waitSeconds: 5)
-        #expect(try String(contentsOf: s.m.directory("demo").appendingPathComponent("application.env"), encoding: .utf8).contains("ECHO_PORT=9002"))
     }
     @Test func aMacOSGuestIsAskedToShutDownWithItsOwnersRights() throws {
         let s = try Setup(), r = try s.create("demo")
@@ -830,7 +791,7 @@ enum Shared {
         s.vm.onList = {
             guard !tried else { return }
             tried = true
-            refused = [Shared.kind { _ = try other.configure("demo", set: ["ECHO_TEXT": "second"]) }, Shared.kind { _ = try other.stop("demo") },
+            refused = [Shared.kind { _ = try other.connectionsExclusively("demo") }, Shared.kind { _ = try other.stop("demo") },
                        Shared.kind { _ = try other.start("demo", waitSeconds: 1) }, Shared.kind { _ = try other.restart("demo", waitSeconds: 1) },
                        Shared.kind { try other.remove("demo") }, Shared.kind { _ = try other.shutdownAndRelease("demo") }]
         }
@@ -840,7 +801,7 @@ enum Shared {
         #expect(try s.m.load("demo").plan?.settings == ["ECHO_TEXT": "first"])
         #expect(s.vm.machines[r.id]?.status == "started" && s.vm.stopRequests.isEmpty && s.guest.commands.filter { $0.contains("shutdown") }.isEmpty)
         // Once the first operation is over, the same operations go through.
-        #expect(try other.configure("demo", set: ["ECHO_TEXT": "second"]).settings == ["ECHO_TEXT": "second"])
+        #expect(try other.start("demo", waitSeconds: 5).alreadyRunning)
     }
     @Test func aRestartIsOneOperationFromTheStopToTheStart() throws {
         let s = try InstancesWithAnApplication.Setup()
@@ -851,7 +812,7 @@ enum Shared {
         // The guest is asked to shut down in the middle of the restart; another operation tries to get in right then.
         s.guest.onShutdown = { [vm = s.vm, guest = s.guest] in
             vm.machines.keys.forEach { vm.machines[$0]?.status = "stopped" }
-            between = [Shared.kind { _ = try other.configure("demo", set: ["ECHO_TEXT": "stale"]) }, Shared.kind { try other.remove("demo") }]
+            between = [Shared.kind { _ = try other.start("demo", waitSeconds: 1) }, Shared.kind { try other.remove("demo") }]
             _ = guest
         }
         let around = try s.m.restart("demo", waitSeconds: 5)
@@ -877,11 +838,10 @@ enum Shared {
         let first = try s.create("demo")
         let other = CopyManager(runner: s.guest.runner, vm: s.vm, data: DataRoot(s.dir.appendingPathComponent("data")))
         other.sleep = { _ in }
-        // Newer settings written by one manager are what the other then works with: nothing it held is written back.
-        _ = try other.configure("demo", set: ["ECHO_TEXT": "newer"])
-        _ = try s.m.start("demo", waitSeconds: 5)
+        // What one manager wrote is what the other then works with: nothing it held is written back.
+        _ = try other.start("demo", waitSeconds: 5)
         _ = try s.m.stop("demo")
-        #expect(try other.load("demo").plan?.settings == ["ECHO_TEXT": "newer"])
+        #expect(try other.load("demo").firstBoot != nil)
         // A replacement under the same name is another machine; an operation started afterwards reaches only that one.
         try other.remove("demo")
         let second = try s.create("demo")

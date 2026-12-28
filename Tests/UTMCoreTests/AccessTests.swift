@@ -125,6 +125,19 @@ final class FakeControl: InstanceControl {
         // The endpoint and the guest are pinned apart, each under its own name.
         #expect(files["known_hosts"] == "utm-endpoint-one ssh-ed25519 ENDPOINT\nutm-guest-one ssh-ed25519 GUEST\n")
         #expect(files["README.txt"]!.contains("Route: 203.0.113.7:7777"))
+        // A bare guest has no application section and no forward.
+        #expect(!config.contains("LocalForward") && !config.contains("one-app") && !files["README.txt"]!.contains("The application in the guest"))
+        // An application's interfaces: one forward for each distinct guest port, addresses on the client, the guide, nothing to run.
+        let api = Interface(name: "API", scheme: "http", path: "/v1", guestPort: 8080), ui = Interface(name: "WEB_UI", scheme: "http", path: "/", guestPort: 8080), raw = Interface(name: "RAW", scheme: "tcp", path: "", guestPort: 9000)
+        let app = AccessPolicy.profile(.init(grant: g, user: "me", route: ("203.0.113.7", 7777), endpointKey: "ssh-ed25519 ENDPOINT", guestKeys: ["ssh-ed25519 GUEST"], guestUser: "ubuntu", guest: .ubuntu,
+                                             interfaces: [api, ui, raw], guide: "https://example.invalid/guide"))
+        let appConfig = app["ssh_config"]!, text = app["README.txt"]!
+        for hook in ["ProxyCommand", "LocalCommand", "Match", "Include", "KnownHostsCommand", "RemoteCommand", "PermitLocalCommand"] { #expect(!(appConfig.contains(hook)), "\(hook)") }
+        #expect(appConfig.components(separatedBy: "LocalForward").count == 3)
+        #expect(appConfig.contains("Host one-app\n") && appConfig.contains("  LocalForward 127.0.0.1:8080 127.0.0.1:8080\n  LocalForward 127.0.0.1:9000 127.0.0.1:9000\n") && appConfig.contains("ExitOnForwardFailure yes"))
+        #expect(appConfig.contains("Host one-control one one-app\n"))
+        #expect(text.contains("http://127.0.0.1:8080/v1") && text.contains("http://127.0.0.1:8080/\n") && text.contains("tcp://127.0.0.1:9000") && text.contains("Guide: https://example.invalid/guide"))
+        #expect(text.contains("ssh -F ssh_config one-control start") && text.contains("ssh -F ssh_config -N one-app") && text.contains("ssh -F ssh_config one-control stop") && text.contains("nc -z 127.0.0.1 8080"))
         #expect(AccessConfig.route("host.example:2222", defaultPort: 7777)?.port == 2222)
         #expect(AccessConfig.route("192.168.1.5", defaultPort: 7777)?.port == 7777)
         #expect(AccessConfig.route("bad host", defaultPort: 7777) == nil); #expect(AccessConfig.route("h:0", defaultPort: 7777) == nil)
