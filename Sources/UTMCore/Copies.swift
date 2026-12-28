@@ -635,7 +635,7 @@ public final class CopyManager {
         for f in r.forwards ?? [] {
             let stays = wanted.contains(f.guestPort) && (fixed[f.guestPort] ?? f.clientPort) == f.clientPort && !kept.contains { $0.guestPort == f.guestPort }
                 && f.process.isAlive(runner: runner) && Network.portOpen("127.0.0.1", f.clientPort, timeout: 1, runner: runner)
-            if stays { kept.append(f) } else { f.process.stop(runner: runner) }
+            if stays { kept.append(f) } else if f.process.stop(runner: runner) { for _ in 0..<20 where f.process.isAlive(runner: runner) { sleep(0.25) } }
         }
         r.forwards = kept.isEmpty ? nil : kept; try save(r)
         let missing = wanted.filter { g in !kept.contains { $0.guestPort == g } }
@@ -661,7 +661,9 @@ public final class CopyManager {
     }
     /// Ends every recorded forward of the application's interfaces.
     func closeForwards(_ r: inout CopyRecord) {
-        for f in r.forwards ?? [] { f.process.stop(runner: runner) }
+        let signalled = (r.forwards ?? []).filter { $0.process.stop(runner: runner) }
+        // Their ports are free only once the processes have ended; a start that follows wants the same ports.
+        for _ in 0..<20 where signalled.contains(where: { $0.process.isAlive(runner: runner) }) { sleep(0.25) }
         r.forwards = nil
     }
     /// Each declared interface as it is right now: whether the guest listens, whether a forward is up, and
@@ -681,7 +683,7 @@ public final class CopyManager {
             default:
                 // WebSocket interfaces are asked over the HTTP they start from. A TLS certificate is the application's own.
                 let probe = address.replacingOccurrences(of: "wss://", with: "https://").replacingOccurrences(of: "ws://", with: "http://")
-                let code = runner.run("/usr/bin/curl", ["-sS", "-k", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", probe], timeout: 15).out
+                let code = runner.run("/usr/bin/curl", ["-sS", "-k", "--compressed", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", probe], timeout: 15).out
                 // A server error is an answer from something that cannot serve yet, such as a model still loading.
                 let status = Int(code) ?? 0
                 answers = (100..<500).contains(status)
@@ -773,12 +775,12 @@ public final class CopyManager {
 
     /// Stops an instance, waits until the adapter confirms it is stopped, and only then starts it again.
     @discardableResult
-    public func restart(_ name: String, allowForce: Bool = false, show: Bool = false, waitSeconds: Int = 420) throws -> (stop: StopOutcome, start: StartResult) {
+    public func restart(_ name: String, allowForce: Bool = false, show: Bool = false, waitSeconds: Int = 420, readySeconds: Int = 0) throws -> (stop: StopOutcome, start: StartResult) {
         // One operation from the request to shut down to the accepted key: nothing else gets at the instance in between.
         try exclusively(name) {
             let how = try stopLocked(name, allowForce: allowForce)
             guard try vm.status(try ready(name).id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; it is not started again") }
-            return (how, try startLocked(name, show: show, waitSeconds: waitSeconds, application: true))
+            return (how, try startLocked(name, show: show, waitSeconds: waitSeconds, application: true, readySeconds: readySeconds))
         }
     }
 

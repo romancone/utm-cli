@@ -307,13 +307,15 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         if a.flag("json") { try printJSON(["outcome": how.description, "graceful": how.graceful ? "true" : "false"]); return }
         say("\(name): \(how.description)")
     case "restart":
-        let a = try Arguments(argv, options: [], flags: ["force", "show", "json"])
-        let name = try one(a, "restart <name> [--force] [--show] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["force", "show", "json"])
+        let name = try one(a, "restart <name> [--force] [--show] [--ready-seconds <n>] [--json]")
         try requireUTM()
-        let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"))
+        let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
         if a.flag("json") { try printJSON(r.start); return }
         say("\(name): \(r.stop.description); started again and ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s")
         if let app = r.start.application { say("\(name): application \(app)") }
+        showConnections(name, r.start.connections, guide: try s.copies.load(name).guide)
+        if r.start.connections?.contains(where: { !$0.ready }) == true, (try s.copies.load(name).plan?.startsAtBoot) == true { exit(1) }
     case "remove":
         let name = try one(try Arguments(argv, options: [], flags: []), "remove <name>")
         try s.copies.remove(name); say("\(name) removed; its base, and anything outside the instance, is as it was")

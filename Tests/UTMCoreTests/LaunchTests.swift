@@ -174,6 +174,12 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let again = try w.s.m.start("demo", waitSeconds: 5)
         #expect(again.alreadyRunning && w.spawned.count == 3 && again.connections?.allSatisfy(\.ready) == true)
         #expect(try w.s.m.load("demo").forwards?.map(\.guestPort).sorted() == [28080, 29001])
+        // A restart ends the forwards and opens them again on the same client ports: their processes are gone before the ports are asked for.
+        let before = try #require(try w.s.m.load("demo").forwards)
+        let around = try w.s.m.restart("demo", waitSeconds: 5)
+        let after = try #require(try w.s.m.load("demo").forwards)
+        #expect(!around.start.alreadyRunning && before.allSatisfy { !$0.process.isAlive(runner: SystemRunner()) } && around.start.connections?.count == 3)
+        #expect(Set(after.map(\.process.pid)).isDisjoint(with: before.map(\.process.pid)) && after.map(\.guestPort) == [28080, 29001])
         // Stopping the instance ends its forwards.
         _ = try w.s.m.stop("demo")
         #expect(try w.s.m.load("demo").forwards == nil)

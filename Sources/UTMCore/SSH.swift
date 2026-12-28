@@ -95,6 +95,9 @@ public enum Network {
     public static func loopbackPortFree(_ port: Int) -> Bool {
         let s = socket(AF_INET, SOCK_STREAM, 0); guard s >= 0 else { return false }
         defer { close(s) }
+        // As ssh binds its forwards: a port whose last listener has just closed is free, not held by its old connections.
+        var yes: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(port).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
         return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
     }
