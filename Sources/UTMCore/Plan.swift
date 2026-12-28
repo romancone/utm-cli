@@ -27,7 +27,7 @@ public struct LaunchPlan: Codable, Equatable {
     public let firstBoot: FirstBootOptions
     public let application: ApplicationRecipe?      // nil: a bare guest
     public var settings: [String: String]           // the application's overridden settings, and only those
-    public var secrets: [String]? = nil             // the overridden keys whose values are never shown; nil: none
+    public var secrets: [String]? = nil             // names marked as secret: set by the user in the guest, never held here; nil: none
     public var autostart: Bool? = nil               // false: the guest does not start the application at boot; nil: it does
 
     /// SHA-256 of the plan written with sorted keys.
@@ -39,7 +39,7 @@ public struct LaunchPlan: Codable, Equatable {
     public var identityDigest: String { var p = self; p.settings = [:]; p.secrets = nil; p.autostart = nil; return p.digest }
     /// The environment file the guest's workload gets, or nil for a bare guest: the effective settings without
     /// the interface metadata.
-    public func environment() throws -> EnvFile? { try application?.workloadEnvironment(overrides: settings) }
+    public func environment() throws -> EnvFile? { try application?.workloadEnvironment(overrides: publicSettings) }
     public var startsAtBoot: Bool { autostart ?? true }
 }
 
@@ -60,11 +60,12 @@ public enum Planner {
             guard application.files.contains(where: { $0.name == guest.applicationFile }) else { throw UTMError(.incompatible, "\(application.id) has no \(guest.applicationFile)") }
             let c = Compatibility.evaluate(base: base, application: application)
             guard c.verdict != .incompatible else { throw UTMError(.incompatible, "\(c.reason). \(c.remedy.map { "Remedy: \($0)" } ?? "")") }
+            // A caller of the library is held to the same rule as the command line: no value for a marked name.
+            try LaunchInputs.refuseSecretValues(settings: settings, secrets: secrets)
             _ = try application.environment(overrides: settings)
             _ = try application.interfaces(overrides: settings)
-            if let stray = secrets.first(where: { settings[$0] == nil }) { throw UTMError(.invalidInput, "\(stray) is marked as secret but has no value", code: 2) }
-        } else if !settings.isEmpty {
-            throw UTMError(.invalidInput, "settings were given (\(settings.keys.sorted().joined(separator: ", "))) but no application: a bare guest has none", code: 2)
+        } else if !settings.isEmpty || !secrets.isEmpty {
+            throw UTMError(.invalidInput, "settings were given (\((settings.keys + secrets).sorted().joined(separator: ", "))) but no application: a bare guest has none", code: 2)
         }
         let r = resources ?? baseResources
         guard r.cpuCores >= 1, r.cpuCores <= hostCores else { throw UTMError(.invalidInput, "\(r.cpuCores) cores: this Mac has \(hostCores)", code: 2) }

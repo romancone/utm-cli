@@ -74,17 +74,45 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         #expect(try mise.workloadEnvironment(overrides: ["OMP_NUM_THREADS": "2"]).value("OMP_NUM_THREADS") == "2")
         #expect(Shared.kind { _ = try LaunchInputs.prepare(application: mise, overrides: [("1BAD", "x")]) } == .invalidInput)
     }
-    @Test func aSecretIsMarkedExplicitlyWarnedAboutAndNeverShown() throws {
+    @Test func aSecretIsANameAndAMarkAndNeverAValue() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let s = try InstancesWithAnApplication.Setup()
         let mise = try recipe(.macos, env: "PORT=8080\n", in: dir).app
-        let inputs = try LaunchInputs.prepare(application: mise, overrides: [("API_KEY", "dummy-value"), ("PORT", "8090")], secrets: ["API_KEY"])
-        #expect(inputs.secrets == ["API_KEY"] && inputs.notes.count == 1 && inputs.notes[0].contains("plain text") && !inputs.notes[0].contains("dummy-value"))
-        #expect(Shared.kind { _ = try LaunchInputs.prepare(application: mise, overrides: [("PORT", "8090")], secrets: ["API_KEY"]) } == .invalidInput)
-        let plan = try Planner.plan(name: "demo", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: mise, settings: inputs.settings, secrets: inputs.secrets, hostCores: 8, hostMemoryMiB: 16384)
-        #expect(plan.publicSettings == ["PORT": "8090"] && plan.publicArguments == ["--env", "PORT=8090"])
-        // The workload still gets it: the mark changes what is shown, not what is delivered.
-        #expect(try plan.environment()?.value("API_KEY") == "dummy-value")
+        // The mark alone is accepted, and the user is told where the value goes and who can read it.
+        let inputs = try LaunchInputs.prepare(application: mise, overrides: [("PORT", "8090")], secrets: ["API_KEY"])
+        #expect(inputs.secrets == ["API_KEY"] && inputs.settings == ["PORT": "8090"] && inputs.notes.count == 1)
+        #expect(inputs.notes[0].contains("inside the VM over SSH") && inputs.notes[0].contains("owns this Mac") && inputs.notes[0].contains("may keep"))
+        // A value for a marked name is refused by where it came from, and never repeated.
+        for (how, file, overrides) in [("individual override", [], [("API_KEY", "dummy-value")]), ("environment file", [("API_KEY", "dummy-value")], [])] as [(String, [(key: String, value: String)], [(key: String, value: String)])] {
+            do { _ = try LaunchInputs.prepare(application: mise, file: file, overrides: overrides, secrets: ["API_KEY"]); Issue.record("a secret value was accepted as \(how)") }
+            catch let e as UTMError { #expect(e.kind == .invalidInput && e.message.contains(how) && e.message.contains("API_KEY") && !e.message.contains("dummy-value")) }
+        }
+        #expect(Shared.kind { _ = try LaunchInputs.prepare(application: mise, secrets: ["UTM_VAR_API"]) } == .invalidInput)
+        #expect(Shared.kind { _ = try LaunchInputs.prepare(application: mise, secrets: ["1BAD"]) } == .invalidInput)
+        // A caller of the library is held to the same rule by the planner.
+        func plan(_ settings: [String: String], _ secrets: [String]) throws -> LaunchPlan {
+            try Planner.plan(name: "demo", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: mise, settings: settings, secrets: secrets, hostCores: 8, hostMemoryMiB: 16384)
+        }
+        do { _ = try plan(["API_KEY": "dummy-value"], ["API_KEY"]); Issue.record("the planner took a secret value") }
+        catch let e as UTMError { #expect(e.kind == .invalidInput && !e.message.contains("dummy-value")) }
+        let good = try plan(inputs.settings, inputs.secrets)
+        #expect(good.secrets == ["API_KEY"] && good.publicSettings == ["PORT": "8090"] && good.publicArguments == ["--env", "PORT=8090"])
+        #expect(try good.environment()?.value("API_KEY") == nil)
+        // A plan changed after planning is refused before the name is reserved: nothing is written.
+        var forged = good; forged.settings["API_KEY"] = "dummy-value"
+        do { _ = try s.m.create(plan: forged, base: s.base); Issue.record("a forged plan was created") }
+        catch let e as UTMError { #expect(e.kind == .invalidInput && !e.message.contains("dummy-value")) }
+        #expect(!Files.exists(s.m.directory("demo")))
+        // A record of an earlier version that kept such a value: it is neither shown, nor handed over, nor carried on.
+        let handed = try #require(try forged.environment())
+        #expect(forged.publicSettings == ["PORT": "8090"] && !handed.text.contains("dummy-value"))
+        let carried = CopyManager.carried(from: forged, to: mise, changes: [:])
+        #expect(carried.settings == ["PORT": "8090"] && carried.secrets == ["API_KEY"])
+        #expect(CopyManager.carried(from: forged, to: mise, changes: ["API_KEY": nil]).secrets.isEmpty)
+    }
+    @Test func aBareGuestTakesNoSecretMark() throws {
+        let s = try InstancesWithAnApplication.Setup()
+        #expect(Shared.kind { _ = try Planner.plan(name: "bare", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), secrets: ["TOKEN"], hostCores: 8, hostMemoryMiB: 16384) } == .invalidInput)
     }
 }
 
@@ -106,20 +134,71 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
 }
 
 @Suite struct TestedCombinations {
-    @Test func aPairIsVerifiedUntestedOrIncompatibleAndNeverGuessed() throws {
+    /// The base of the fixture with inputs a record can name.
+    static func pinned(_ base: VerifiedBase, restore: String = String(repeating: "a", count: 64)) -> VerifiedBase {
+        var pin = base.pin
+        pin.restoreBuild = "26C62"; pin.restoreSHA256 = restore; pin.builderCommit = String(repeating: "b", count: 40); pin.buildConfigSHA256 = String(repeating: "c", count: 64)
+        return VerifiedBase(pin: pin, origin: base.origin, bundle: base.bundle, treeSHA256: base.treeSHA256, archiveSHA256: base.archiveSHA256, manifestSHA256: base.manifestSHA256,
+                            builderCommit: base.builderCommit, recipeCommit: base.recipeCommit, compared: base.compared, notCompared: base.notCompared)
+    }
+    static func record(_ base: VerifiedBase, _ app: ApplicationRecipe) -> Compatibility.Tested {
+        Compatibility.Tested(base: base.pin.id, baseInputs: ["restore_build": "26C62", "restore_sha256": base.pin.restoreSHA256 ?? "", "builder_commit": base.pin.builderCommit ?? "", "build_config_sha256": base.pin.buildConfigSHA256 ?? ""],
+                             application: app.id, applicationFiles: Dictionary(uniqueKeysWithValues: app.files.map { ($0.name, $0.sha256) }), runtime: base.guest.runtime, backend: base.guest.computeBackend, evidence: "https://example.invalid/result")
+    }
+    @Test func aCombinationIsVerifiedUntestedOrIncompatibleAndNeverGuessed() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
-        let s = try InstancesWithAnApplication.Setup()
+        let s = try InstancesWithAnApplication.Setup(), base = Self.pinned(s.base)
         let mise = try recipe(.macos, env: "PORT=8080\n", in: dir).app, compose = try recipe(.ubuntu, env: NamedInterfaces.env, in: dir).app
-        let evidence = [Compatibility.Tested(base: s.base.pin.id, application: mise.id, evidence: "https://example.invalid/result"), Compatibility.Tested(base: "macos-28-arm64-r1", application: "other", evidence: "x")]
-        let yes = Compatibility.evaluate(base: s.base, application: mise, tested: evidence)
+        let evidence = [Self.record(base, mise)]
+        let yes = Compatibility.evaluate(base: base, application: mise, tested: evidence)
         #expect(yes.verdict == .verified && yes.reason.contains("example.invalid") && yes.tested.count == 1)
-        let unknown = Compatibility.evaluate(base: s.base, application: mise, tested: [])
+        let unknown = Compatibility.evaluate(base: base, application: mise, tested: [])
         #expect(unknown.verdict == .untested && unknown.remedy == nil)
-        let wrong = Compatibility.evaluate(base: s.base, application: compose, tested: evidence)
+        let wrong = Compatibility.evaluate(base: base, application: compose, tested: evidence)
         #expect(wrong.verdict == .incompatible && wrong.remedy != nil)
-        #expect(Compatibility.evaluate(base: s.base, application: mise, hostArchitecture: "x86_64").verdict == .incompatible)
+        #expect(Compatibility.evaluate(base: base, application: mise, hostArchitecture: "x86_64").verdict == .incompatible)
         // The plan refuses the incompatible pair before anything is created.
         #expect(Shared.kind { _ = try Planner.plan(name: "demo", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: compose, hostCores: 8, hostMemoryMiB: 16384) } == .incompatible)
+    }
+    @Test func theSameNamesWithOtherContentAreUntested() throws {
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let s = try InstancesWithAnApplication.Setup(), base = Self.pinned(s.base)
+        let tested = try recipe(.macos, env: "PORT=8080\n", in: dir).app
+        let evidence = [Self.record(base, tested)]
+        // The same application identifier, one default changed: a local recipe of the same name, or a revision edited in place.
+        let edited = try recipe(.macos, env: "PORT=8081\n", in: dir).app
+        #expect(edited.id == tested.id && edited.files != tested.files)
+        let a = Compatibility.evaluate(base: base, application: edited, tested: evidence)
+        #expect(a.verdict == .untested && a.reason.contains("files of \(edited.id) are not the tested ones") && a.tested.count == 1)
+        // The same base identifier made from another restore image.
+        let b = Compatibility.evaluate(base: Self.pinned(s.base, restore: String(repeating: "d", count: 64)), application: tested, tested: evidence)
+        #expect(b.verdict == .untested && b.reason.contains("restore_sha256 of the base differs"))
+        // A base that does not show an input the record names: what was not compared is not equal.
+        let bare = VerifiedBase(pin: try BasePin(id: base.pin.id), origin: base.origin, bundle: base.bundle, treeSHA256: base.treeSHA256, archiveSHA256: nil, manifestSHA256: base.manifestSHA256,
+                                builderCommit: nil, recipeCommit: nil, compared: [], notCompared: [])
+        let c = Compatibility.evaluate(base: bare, application: tested, tested: evidence)
+        #expect(bare.pin.inputs.isEmpty && c.verdict == .untested && c.reason.contains("does not show"))
+        // Another runtime or GPU path than the one tested, and a record that names no input of the base at all.
+        func changed(runtime: String? = nil, backend: String? = nil, inputs: [String: String]? = nil) -> [Compatibility.Tested] {
+            let r = evidence[0]
+            return [Compatibility.Tested(base: r.base, baseInputs: inputs ?? r.baseInputs, application: r.application, applicationFiles: r.applicationFiles, runtime: runtime ?? r.runtime, backend: backend ?? r.backend, evidence: r.evidence)]
+        }
+        #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(runtime: "Docker Compose")).verdict == .untested)
+        #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(backend: "vulkan-venus")).verdict == .untested)
+        #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(inputs: [:])).verdict == .untested)
+        #expect(Compatibility.evaluate(base: base, application: tested, tested: evidence).verdict == .verified)
+    }
+    @Test func theCatalogsRecordsAreReadStrictlyAndAMissingFileIsNoEvidence() throws {
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        for sub in ["base-image", "apps", "docs/results"] { try FileManager.default.createDirectory(at: dir.appendingPathComponent(sub), withIntermediateDirectories: true) }
+        let catalog = try CatalogSnapshot(root: dir)
+        #expect(try catalog.tested().isEmpty)
+        let file = dir.appendingPathComponent(CatalogSnapshot.testedPath)
+        try "[[tested]]\nbase = \"macos-27-arm64-r1\"\napplication = \"demo/1-r1\"\nruntime = \"mise\"\nbackend = \"metal-shim\"\nevidence = \"docs/results/macos-27-arm64-r1.md\"\n[tested.base_inputs]\nrestore_build = \"26C62\"\n[tested.application_files]\n\"mise.toml\" = \"00\"\n".write(to: file, atomically: true, encoding: .utf8)
+        let read = try catalog.tested()
+        #expect(read.count == 1 && read[0].baseInputs == ["restore_build": "26C62"] && read[0].applicationFiles == ["mise.toml": "00"] && read[0].runtime == "mise")
+        try "[[tested]]\nbase = \"macos-27-arm64-r1\"\n".write(to: file, atomically: true, encoding: .utf8)
+        #expect(Shared.kind { _ = try catalog.tested() } == .invalidInput)
     }
 }
 
@@ -127,11 +206,21 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
     final class World {
         let s: InstancesWithAnApplication.Setup, dir: URL
         var spawned: [[String]] = [], http = "200", listens = true
+        var statuses: [String: String] = [:]      // by the end of the address asked; anything else gets `http`
+        var asked: [[String]] = []                // every request to an interface, as its arguments
+        var onProbe: () -> Void = {}
+        var identities: [String: (String, String)] = [:]   // by guest address: the instance that answers there
         init() throws {
             s = try InstancesWithAnApplication.Setup(); dir = try Fixture.temporary()
             let earlier = s.guest.runner.handler
             s.guest.runner.handler = { [unowned self] exe, args in
-                if exe == "/usr/bin/curl" { return ProcessResult(status: 0, stdout: self.http) }
+                if exe == "/usr/bin/curl" {
+                    self.asked.append(args); self.onProbe()
+                    let url = args.last ?? ""
+                    return ProcessResult(status: 0, stdout: self.statuses.first { url.hasSuffix($0.key) }?.value ?? self.http)
+                }
+                // Whichever machine is asked is the one that answers as itself.
+                if exe == "/usr/bin/ssh", let who = self.identities.first(where: { args.contains("vmuser@\($0.key)") })?.value { self.s.guest.instance = who }
                 if exe == "/usr/bin/ssh", args.last?.hasPrefix("nc -z") == true { self.s.guest.commands.append(args.last!); return ProcessResult(status: self.listens ? 0 : 1) }
                 return earlier(exe, args)
             }
@@ -140,7 +229,9 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
             // A machine made inside an operation is the one the guest then reports to be.
             s.m.checkpoint = { [unowned self] step in
                 guard step == "imported" else { return }
-                for name in ["next"] { if let r = try? self.s.m.load(name) { self.s.vm.addressesByID[r.id] = ["192.0.2.10"]; self.s.guest.instance = (r.instanceID, name) } }
+                for (name, address) in [("next", "192.0.2.10"), ("third", "192.0.2.11")] {
+                    if let r = try? self.s.m.load(name) { self.s.vm.addressesByID[r.id] = [address]; self.identities[address] = (r.instanceID, name); self.s.guest.instance = (r.instanceID, name) }
+                }
             }
         }
         deinit { for f in (s.m.all().flatMap { $0.forwards ?? [] }) { _ = kill(f.process.pid, SIGKILL) } }
@@ -150,19 +241,21 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         @discardableResult func create(_ name: String, _ r: (app: ApplicationRecipe, folder: URL), _ settings: [String: String] = [:]) throws -> CopyRecord {
             let made = try s.m.create(plan: try plan(name, r.app, settings), base: s.base)
             try s.m.keepApplication(name, from: r.folder)
-            s.vm.addressesByID[made.id] = ["192.0.2.9"]; s.guest.instance = (made.instanceID, name)
+            s.vm.addressesByID[made.id] = ["192.0.2.9"]; s.guest.instance = (made.instanceID, name); identities["192.0.2.9"] = (made.instanceID, name)
             return made
         }
         func forwardArgument(_ args: [String]) -> String { args[(args.firstIndex(of: "-L") ?? 0) + 1] }
     }
     static let env = "PORT=28080\nADMIN=29000\nUTM_VAR_API={PORT}/v1\nUTM_VAR_UI={PORT}/\nUTM_VAR_ADMIN=tcp://{ADMIN}\n"
+    /// The same without the tcp interface, which nothing can verify: a recipe that can be replaced.
+    static let web = "PORT=28080\nADMIN=29000\nUTM_VAR_API={PORT}/v1\nUTM_VAR_UI={PORT}/\nUTM_VAR_ADMIN={ADMIN}/admin\n"
 
     @Test func startForwardsEachDistinctGuestPortOnceAndASecondStartRestoresAMissingOne() throws {
         let w = try World()
         try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir), ["ADMIN": "29001"])
         let started = try w.s.m.start("demo", waitSeconds: 5)
         let c = try #require(started.connections)
-        #expect(c.map(\.name) == ["API", "UI", "ADMIN"] && c.allSatisfy(\.ready))
+        #expect(c.map(\.name) == ["API", "UI", "ADMIN"] && c.map(\.state) == [.verified, .verified, .reachable])
         #expect(w.spawned.count == 2 && w.spawned.map(w.forwardArgument).allSatisfy { $0.hasPrefix("127.0.0.1:") })
         // The tunnel goes to the effective guest port, and the address is built from the port actually forwarded.
         let forwards = try #require(try w.s.m.load("demo").forwards)
@@ -172,7 +265,7 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         // Nothing boots again; the forward that ended is the only one opened again.
         _ = kill(forwards[0].process.pid, SIGKILL); usleep(300_000)
         let again = try w.s.m.start("demo", waitSeconds: 5)
-        #expect(again.alreadyRunning && w.spawned.count == 3 && again.connections?.allSatisfy(\.ready) == true)
+        #expect(again.alreadyRunning && w.spawned.count == 3 && again.connections?.allSatisfy(\.reached) == true)
         #expect(try w.s.m.load("demo").forwards?.map(\.guestPort).sorted() == [28080, 29001])
         // A restart ends the forwards and opens them again on the same client ports: their processes are gone before the ports are asked for.
         let before = try #require(try w.s.m.load("demo").forwards)
@@ -279,23 +372,25 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         // Chosen afresh: the guest port's own number again, not the one that was fixed.
         #expect(try w.s.m.load("demo").forwards?.first { $0.guestPort == 28080 }?.clientPort == 28080)
     }
-    @Test func withoutAutostartAnUbuntuGuestsContainersAreStoppedBeforeItGoesDown() throws {
+    @Test func withoutAutostartAnUbuntuGuestIsToldNotToRestartAnythingAndNothingIsStoppedByHand() throws {
         let w = try World()
         var r = try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
         _ = try w.s.m.start("demo", waitSeconds: 5)
-        _ = try w.s.m.stop("demo")
-        #expect(!w.s.guest.commands.contains { $0.contains("docker compose stop") })
-        // The same record as an Ubuntu instance without autostart.
+        // The same record as a running Ubuntu instance without autostart, not yet handed its application.
         r = try w.s.m.load("demo")
         var plan = try #require(r.plan); plan.autostart = false
-        r.plan = plan; r.guest = .ubuntu; r.sshPort = 2222
-        #expect(r.kind == .ubuntu && r.plan?.startsAtBoot == false)
-        w.s.vm.machines[r.id]?.status = "started"
+        r.plan = plan; r.guest = .ubuntu; r.sshPort = 2222; r.applied = nil
         try w.s.m.save(r)
+        let session = try w.s.m.ssh(r)
+        let said = try w.s.m.applyApplication(&r, session: session)
+        // The restart policy is switched off for every service before the containers are made, and nothing is started.
+        let override = try #require(w.s.guest.commands.firstIndex { $0.contains("compose.override.yaml") && $0.contains("config --services") && $0.contains("restart:") })
+        let made = try #require(w.s.guest.commands.firstIndex { $0.contains("docker compose up --no-start") })
+        #expect(override < made && !w.s.guest.commands.contains { $0.contains("docker compose up -d") })
+        #expect(said.contains("autostart is off") && said.contains("docker compose start") && said.contains("reboot from inside the guest included"))
+        // Stopping needs no step in the guest any more.
         _ = try? w.s.m.stop("demo")
-        // Stopped by name first; whatever asks the guest to go down comes after it.
-        let stop = try #require(w.s.guest.commands.firstIndex { $0.contains("docker compose stop") })
-        #expect(stop < w.s.guest.commands.count - 1 && w.s.guest.commands[(stop + 1)...].contains { $0 == "sync" })
+        #expect(!w.s.guest.commands.contains { $0.contains("docker compose stop") })
     }
     @Test func aSecretPortValueIsNotRepeatedInTheError() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
@@ -307,7 +402,7 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let w = try World()
         let r = try recipe(.macos, env: Self.env, in: w.dir)
         func plan(secrets: [String] = [], autostart: Bool = true) throws -> LaunchPlan {
-            try Planner.plan(name: "demo", base: w.s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: r.app, settings: ["TOKEN": "x"], secrets: secrets, autostart: autostart, hostCores: 8, hostMemoryMiB: 16384)
+            try Planner.plan(name: "demo", base: w.s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: r.app, settings: ["PORT": "28085"], secrets: secrets, autostart: autostart, hostCores: 8, hostMemoryMiB: 16384)
         }
         _ = try w.s.m.create(plan: try plan(), base: w.s.base)
         #expect(try w.s.m.create(plan: try plan(), base: w.s.base).name == "demo")
@@ -316,29 +411,78 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
     }
     @Test func aVerifiedReplacementIsNeverRolledBackWhenTheOldMachineCannotBeRemoved() throws {
         let w = try World()
-        let r = try recipe(.macos, env: Self.env, in: w.dir)
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
         let old = try w.create("demo", r)
         _ = try w.s.m.start("demo", waitSeconds: 5)
         w.s.vm.deleteError = UTMError(.adapter, "UTM refused to delete")
         do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28091"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 1); Issue.record("a failed removal was reported as success") }
-        catch let e as UTMError { #expect(e.message.contains("next is verified and stays") && e.message.contains("demo was not removed")) }
+        catch let e as UTMError { #expect(e.message.contains("next was verified") && e.message.contains("demo was not removed")) }
         let now = try w.s.m.load("next")
         #expect(w.s.vm.machines[now.id]?.status == "started" && w.s.vm.machines[old.id]?.status == "stopped" && Files.exists(w.s.m.directory("demo")))
+    }
+    @Test func reachingAnInterfaceIsNotSeeingItWork() throws {
+        // What a status stands for, whatever the application: only success verifies, and a check that fails is a failure.
+        #expect(InterfaceProbe.http(status: 200, path: "/", check: nil).state == .verified)
+        for status in [301, 401, 404, 415] { #expect(InterfaceProbe.http(status: status, path: "/v1", check: nil).state == .reachable, "\(status)") }
+        #expect(InterfaceProbe.http(status: 404, path: "/v1", check: nil).detail.contains("HTTP 404 at /v1"))
+        #expect(InterfaceProbe.http(status: 503, path: "/v1", check: nil).state == .failing && InterfaceProbe.http(status: 0, path: "/v1", check: nil).state == .unreachable)
+        #expect(InterfaceProbe.http(status: 404, path: "/v1", check: "/models").state == .failing && InterfaceProbe.http(status: 200, path: "/v1", check: "/models").state == .verified)
+        // An ordinary HTTP answer to a WebSocket handshake is not a WebSocket.
+        #expect(InterfaceProbe.webSocket(status: 101).state == .verified && InterfaceProbe.webSocket(status: 200).state == .reachable && InterfaceProbe.webSocket(status: 404).state == .reachable)
+        #expect(InterfaceProbe.webSocket(status: 502).state == .failing && InterfaceProbe.webSocket(status: 0).state == .unreachable)
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let interfaces = try recipe(.macos, env: "PORT=1\nUTM_VAR_API={PORT}/v1\nUTM_VAR_EVENTS=ws://{PORT}/events\nUTM_VAR_RAW=tcp://{PORT}\n", in: dir).app.interfaces(overrides: [:])
+        try InterfaceProbe.validate(checks: ["API": "/models"], interfaces: interfaces)
+        for bad in [["OTHER": "/x"], ["API": "models"], ["API": "/a b"], ["EVENTS": "/x"], ["RAW": "/x"]] { #expect(Shared.kind { try InterfaceProbe.validate(checks: bad, interfaces: interfaces) } == .invalidInput, "\(bad)") }
     }
     @Test func eachInterfaceIsReportedOnItsOwn() throws {
         let w = try World()
         try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
         w.http = "503"
-        let c = try #require(try w.s.m.start("demo", waitSeconds: 5).connections)
-        // The HTTP interfaces cannot serve yet; the TCP one accepts a connection. The instance stays up.
-        #expect(c.map(\.ready) == [false, false, true] && c[0].detail.contains("503"))
+        var c = try #require(try w.s.m.start("demo", waitSeconds: 5).connections)
+        // The HTTP interfaces respond with a failure; the TCP one accepts a connection, which verifies nothing. The instance stays up.
+        #expect(c.map(\.state) == [.failing, .failing, .reachable] && c.allSatisfy { !$0.ready } && c[0].detail.contains("503"))
         #expect(w.s.vm.machines.values.first?.status == "started")
+        // The first-boot case: the API's address answers 404 and the web interface 415. Neither is called ready.
+        w.statuses = ["/v1": "404", "/": "415"]
+        c = try w.s.m.connections("demo")
+        #expect(c.map(\.state) == [.reachable, .reachable, .reachable] && c.allSatisfy { !$0.ready } && c[0].detail.contains("not verified") && c[1].detail.contains("415"))
+        // A check the caller names decides for its interface alone: partial availability is reported as such.
+        w.statuses = ["/v1/models": "200", "/": "415"]
+        c = try #require(try w.s.m.start("demo", waitSeconds: 5, checks: ["API": "/models"]).connections)
+        #expect(c.map(\.state) == [.verified, .reachable, .reachable] && c[0].detail.contains("/models"))
+        #expect(try w.s.m.load("demo").checks == ["API": "/models"] && w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
+        // The check is kept: a later look uses it, and a check that does not pass is a failure, not a doubt.
+        w.statuses = ["/v1/models": "404", "/": "200"]
+        #expect(try w.s.m.connections("demo").map(\.state) == [.failing, .verified, .reachable])
+        _ = try w.s.m.start("demo", waitSeconds: 5, checks: [:])
+        #expect(try w.s.m.load("demo").checks == nil)
+        #expect(Shared.kind { _ = try w.s.m.start("demo", waitSeconds: 5, checks: ["NONE": "/x"]) } == .invalidInput)
         w.listens = false
-        #expect(try w.s.m.connections("demo").allSatisfy { !$0.ready && !$0.listening })
+        #expect(try w.s.m.connections("demo").allSatisfy { $0.state == .unreachable && !$0.listening })
+    }
+    @Test func aWebSocketInterfaceIsVerifiedOnlyByTheHandshake() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: "PORT=28080\nUTM_VAR_EVENTS=ws://{PORT}/events\n", in: w.dir))
+        var c = try #require(try w.s.m.start("demo", waitSeconds: 5).connections)
+        #expect(c.map(\.state) == [.reachable] && c[0].detail.contains("plain HTTP 200"))
+        #expect(w.asked.last?.contains("Upgrade: websocket") == true && w.asked.last?.last?.hasPrefix("http://127.0.0.1:") == true)
+        w.http = "101"
+        c = try w.s.m.connections("demo")
+        #expect(c.map(\.state) == [.verified])
+    }
+    @Test func twoGuestPortsOnOneClientPortAreRefusedBeforeAnythingIsBuilt() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
+        // Refused for a stopped instance too: nothing boots.
+        do { _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: 18090, 29000: 18090]); Issue.record("one client port was taken for two guest ports") }
+        catch let e as UTMError { #expect(e.kind == .invalidInput && e.message.contains("18090") && e.message.contains("28080") && e.message.contains("29000") && e.message.contains("--port")) }
+        #expect(w.s.vm.machines.values.allSatisfy { $0.status == "stopped" } && w.spawned.isEmpty)
+        #expect(try w.s.m.load("demo").fixedPorts == nil)
     }
     @Test func aReplacementIsANewMachineAndTheOldOneGoesOnlyAfterItIsVerified() throws {
         let w = try World()
-        let r = try recipe(.macos, env: Self.env, in: w.dir)
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
         let old = try w.create("demo", r, ["PORT": "28081"])
         _ = try w.s.m.start("demo", waitSeconds: 5)
         var order: [String] = []
@@ -353,26 +497,89 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let now = try w.s.m.load("next")
         #expect(now.id != old.id && now.instanceID != old.instanceID && now.mac != old.mac)
         #expect(w.s.vm.deleted == [old.id] && w.s.vm.machines[now.id]?.status == "started" && !Files.exists(w.s.m.directory("demo")))
-        #expect(done.start.connections?.map(\.guestPort) == [28081, 28081, 29005])
+        #expect(done.start.connections?.map(\.guestPort) == [28081, 28081, 29005] && done.start.connections?.allSatisfy(\.ready) == true)
         // The same name is refused: the old machine exists until the new one is verified.
         #expect(Shared.kind { _ = try w.s.m.replace("next", plan: try w.plan("next", r.app), base: w.s.base, applicationFolder: r.folder) } == .invalidInput)
     }
+    @Test func aReplacementThatIsOnlyReachedIsNotKeptAndACheckDecides() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
+        let old = try w.create("demo", r)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        // The API's own address answers 404, as an API base address does. Everything else works.
+        w.statuses = ["/v1": "404"]
+        do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0); Issue.record("a replacement that was only reached was kept") }
+        catch let e as UTMError { #expect(e.message.contains("API is not verified") && e.message.contains("name a check") && e.message.contains("UI verified") && e.message.contains("runs again")) }
+        #expect(w.s.vm.machines[old.id]?.status == "started" && w.s.vm.machines.count == 1 && !Files.exists(w.s.m.directory("next")) && !w.s.vm.deleted.contains(old.id))
+        // With the caller's check the same replacement is verified; a check that fails keeps the original, whatever else works.
+        w.statuses = ["/v1": "404", "/v1/models": "500"]
+        #expect(Shared.kind { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: r.folder, checks: ["API": "/models"], readySeconds: 0) } == .guest)
+        #expect(w.s.vm.machines[old.id]?.status == "started" && !Files.exists(w.s.m.directory("next")))
+        w.statuses = ["/v1": "404", "/v1/models": "200"]
+        let done = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: r.folder, checks: ["API": "/models"], readySeconds: 0)
+        #expect(done.removed == "demo" && done.start.connections?.allSatisfy(\.ready) == true && w.s.vm.deleted.last == old.id)
+        // The check stays with the new instance, and goes over to the next replacement by itself.
+        #expect(try w.s.m.load("next").checks == ["API": "/models"])
+        #expect(try w.s.m.replace("next", plan: try w.plan("third", r.app, ["PORT": "28093"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0).removed == "next")
+    }
+    @Test func aPlanThatCannotBeVerifiedAndAnInstanceWithAttachedDataAreRefusedBeforeAnythingIsMade() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.env, in: w.dir), web = try recipe(.macos, env: Self.web, in: w.dir)
+        let old = try w.create("demo", web)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        let imports = w.s.vm.imports
+        // A tcp interface can be reached and never verified.
+        do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app), base: w.s.base, applicationFolder: r.folder); Issue.record("a plan with a tcp interface was taken") }
+        catch let e as UTMError { #expect(e.kind == .notPermitted && e.message.contains("ADMIN") && e.message.contains("nothing was changed")) }
+        // A drive that is neither the base's nor the first-boot seed: data attached from outside.
+        let config = try w.s.vm.registeredBundle(old.id).appendingPathComponent("config.plist")
+        var plist = try #require(try PropertyListSerialization.propertyList(from: try Data(contentsOf: config), format: nil) as? [String: Any])
+        var drives = try #require(plist["Drive"] as? [[String: Any]])
+        drives.append(["Identifier": "E0000000-0000-4000-8000-00000000DA7A", "ImageName": "external-data.img", "ReadOnly": false, "Nvme": false])
+        plist["Drive"] = drives
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: config)
+        do { _ = try w.s.m.replace("demo", plan: try w.plan("next", web.app, ["PORT": "28094"]), base: w.s.base, applicationFolder: web.folder); Issue.record("an instance with attached data was replaced") }
+        catch let e as UTMError { #expect(e.kind == .notPermitted && e.message.contains("external-data.img") && e.message.contains("not supported") && e.message.contains("nothing was changed")) }
+        // Nothing was made, stopped or removed either time.
+        #expect(w.s.vm.imports == imports && !Files.exists(w.s.m.directory("next")) && w.s.vm.machines[old.id]?.status == "started" && w.s.vm.deleted.isEmpty)
+        #expect(try w.s.m.attachedDrives(try w.s.m.load("demo")).map(\.image) == ["external-data.img"])
+    }
+    @Test func theOriginalIsNotStartedBesideAReplacementThatCannotBeConfirmedStopped() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
+        let old = try w.create("demo", r)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        // The replacement starts and never answers; from then on no request to stop anything is carried out.
+        w.statuses = [":28095/v1": "000", ":28095/": "000"]
+        w.onProbe = { [unowned w] in w.s.guest.onShutdown = {}; w.s.vm.stopsHonoured = [] }
+        do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28095"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0); Issue.record("an unverified replacement was accepted") }
+        catch let e as UTMError { #expect(e.message.contains("was not replaced") && e.message.contains("NOT started beside it") && !e.message.contains("runs again")) }
+        let next = try w.s.m.load("next")
+        #expect(w.s.vm.machines[next.id]?.status == "started" && w.s.vm.machines[old.id]?.status == "stopped")
+        #expect(Files.exists(w.s.m.directory("demo")) && !w.s.vm.deleted.contains(old.id))
+    }
+    @Test func theOriginalIsKeptWhenWhatIsUnderTheReplacementsNameIsNotWhatWasVerified() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
+        let old = try w.create("demo", r)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        // While the replacement is being checked, its record comes to name another first-boot identity.
+        var swapped = false
+        w.onProbe = { [unowned w] in
+            guard !swapped, var n = try? w.s.m.load("next") else { return }
+            swapped = true; n.instanceID = "00000000-0000-4000-8000-000000000001"; try? w.s.m.save(n)
+        }
+        do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28096"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0); Issue.record("the original was discarded for another machine") }
+        catch let e as UTMError { #expect(e.kind == .identityConflict && e.message.contains("not the machine that was verified") && e.message.contains("demo was not removed")) }
+        #expect(swapped && w.s.vm.machines[old.id] != nil && !w.s.vm.deleted.contains(old.id) && Files.exists(w.s.m.directory("demo")))
+    }
     @Test func aFailedReplacementKeepsTheOriginalAndLeavesNoSecondMachine() throws {
         let w = try World()
-        let r = try recipe(.macos, env: Self.env, in: w.dir)
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
         let old = try w.create("demo", r)
         _ = try w.s.m.start("demo", waitSeconds: 5)
         // The replacement starts, but its interfaces never answer.
-        w.s.m.checkpoint = { [unowned w] step in
-            guard step == "imported", let n = try? w.s.m.load("next") else { return }
-            w.s.vm.addressesByID[n.id] = ["192.0.2.10"]; w.s.guest.instance = (n.instanceID, "next"); w.http = "000"
-        }
-        let earlier = w.s.guest.runner.handler
-        w.s.guest.runner.handler = { [unowned w] exe, args in
-            // Once the old instance is asked for its first-boot record again, it is the one that answers.
-            if exe == "/usr/bin/ssh", args.contains("vmuser@192.0.2.9") { w.s.guest.instance = (old.instanceID, "demo"); w.http = "200" }
-            return earlier(exe, args)
-        }
+        w.statuses = [":28090/v1": "000", ":28090/": "000"]
         do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28090"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0); Issue.record("an unverified replacement was accepted") }
         catch let e as UTMError { #expect(e.message.contains("was not replaced") && e.message.contains("runs again")) }
         #expect(w.s.vm.machines[old.id]?.status == "started" && w.s.vm.machines.count == 1 && !Files.exists(w.s.m.directory("next")))
@@ -386,10 +593,13 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         // A Compose recipe takes only what its file reads: GONE is dropped and said so, PORT goes back to the default on request.
         let compose = try recipe(.ubuntu, env: NamedInterfaces.env, in: w.dir).app
         let carried = CopyManager.carried(from: marked, to: compose, changes: ["APP_TEXT": "new"])
-        #expect(carried.settings == ["APP_TEXT": "new"] && carried.dropped == ["GONE", "PORT"] && carried.secrets.isEmpty)
-        // The same recipe keeps everything, and a key given as nil returns to its default.
+        // The value an earlier version kept for the marked name is not looked at: only the name goes over.
+        #expect(carried.settings == ["APP_TEXT": "new"] && carried.dropped == ["PORT"] && carried.secrets == ["GONE"])
+        // The same recipe keeps every public setting, and a key given as nil returns to its default.
         let same = CopyManager.carried(from: marked, to: try #require(old.application), changes: ["PORT": nil])
-        #expect(same.settings == ["GONE": "1"] && same.dropped.isEmpty && same.secrets == ["GONE"])
+        #expect(same.settings.isEmpty && same.dropped.isEmpty && same.secrets == ["GONE"])
+        let plain = CopyManager.carried(from: old, to: try #require(old.application), changes: ["PORT": nil])
+        #expect(plain.settings == ["GONE": "1"] && plain.dropped.isEmpty && plain.secrets.isEmpty)
     }
     @Test func withoutAutostartTheApplicationIsPreparedAndNotStarted() throws {
         let w = try World()

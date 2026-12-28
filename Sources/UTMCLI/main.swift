@@ -26,18 +26,26 @@ Instances
       --env KEY=VALUE          override one setting of the application; every other keeps the recipe's default.
                                Order: the recipe's .env.example, then --env-file, then each --env
       --env-file <file>        overrides read from a file of KEY=VALUE lines
-      --secret KEY             the value given for KEY is never shown or put into a printed command
+      --secret NAME            mark a variable as secret. No value is taken for it: giving one with --env or
+                               --env-file is refused. utm-cli keeps and delivers no secret; you set it in the
+                               VM over SSH with the application's own tools, as the application guide says.
+                               The owner of this Mac can read everything in the VM
       --no-autostart           the guest does not start the application at boot
       --cpu-cores <n>, --memory-mib <n>   resources of this instance (default: the base's)
       --key <key.pub>          use this SSH key instead of a new one
       --package-update, --package-upgrade   Ubuntu first boot: refresh the package index, install upgrades (each off)
       run again with the same inputs to finish an interrupted creation
-  utm-cli start <name> [--port <guest>=<local>]... [--show] [--no-app]
+  utm-cli start <name> [--port <guest>=<local>]... [--check <interface>=<path>]... [--show] [--no-app]
                                                boots, waits for SSH, hands the application to the guest, forwards
                                                each of its interfaces to this Mac's loopback and prints the
                                                addresses; run again to reopen a missing forward. --port fixes the
                                                local port of a guest port, --auto-ports lets them be chosen again;
-                                               --no-app leaves the application for later
+                                               --no-app leaves the application for later.
+                                               An interface is reported as reachable when its address answers at
+                                               all, and as verified only on a 2xx answer (a WebSocket: on the
+                                               switch of protocols). --check names a path under an interface's
+                                               address that answers 2xx only when it works, e.g. API=/models; it
+                                               is kept for restart, status and replace until --no-checks
   utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, settings,
                                                interfaces with their addresses, guide
   utm-cli stop <name> [--force]                asks the guest to shut down; --force may cut its power if it does not
@@ -47,7 +55,10 @@ Instances
   utm-cli replace <name> --as <new name> [--app <app>/<revision>] [--env KEY=VALUE]... [--unset KEY]...
                                                other settings or another recipe revision mean a new VM: it is made,
                                                the old one is stopped, the new one started and checked, and only
-                                               then is the old one removed. Settings the new recipe takes are kept
+                                               then is the old one removed. Settings the new recipe takes are kept.
+                                               Every interface of the new VM must be verified, so one whose
+                                               address takes no plain request needs --check <interface>=<path>.
+                                               A VM with a drive attached from outside is not replaced
   utm-cli ssh <name> [command...]
   utm-cli put <name> <file> <path in the guest>
   utm-cli bench <name> --url <url in the guest> --request <file.json> [--warm 5] [--metrics <key>]

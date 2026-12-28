@@ -147,15 +147,25 @@ utm-cli status llama-mac --service-url http://127.0.0.1:8080/health
 The API listens inside the VM only and has no authentication. `start` forwards every interface the recipe declares to this Mac's loopback address and prints the addresses; `status` shows them again, and a second `start` reopens a forward that ended:
 
 ```
-  API        http://127.0.0.1:8080/v1  ready: answers (HTTP 404)
-  WEB_UI     http://127.0.0.1:8080/  ready: answers (HTTP 200)
+  API        http://127.0.0.1:8080/v1  reachable: not verified: HTTP 404 at /v1 is no working answer, ...
+  WEB_UI     http://127.0.0.1:8080/  verified: answers (HTTP 200 at /)
 ```
+
+Reaching an interface and seeing it work are reported apart. `verified` means a request succeeded that succeeds only on a working interface: a 2xx answer at the declared address, or the switch of protocols for a WebSocket. `reachable` means the address answered and nothing shows that it works: the base address of an API answers 404 to a plain request whether or not a model is loaded. `failing` is a server error or a check that did not pass, and `not reachable` is no answer at all. `start` ends with an error for an interface that is failing or not reachable.
+
+utm-cli knows no application, so the request that proves an interface is yours to name, and the application's guide gives it: `--check <interface>=<path>` adds the path to the interface's address and expects a 2xx answer.
+
+```bash
+utm-cli start llama --check API=/models
+```
+
+The check is kept for `restart`, `status` and `replace` until `start --no-checks`. A model that answers a real request is still the only proof of inference; the next command makes one.
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}]}'
 ```
 
-If the port is in use on the Mac, another one is taken and printed. `utm-cli start llama --port 8080=18080` fixes the local port of a guest port, and `--auto-ports` lets them be chosen again; neither changes anything in the VM. A port that another program on the Mac serves is never taken, whichever address that program listens on. A recipe declares its interfaces in `.env.example` as `UTM_VAR_<NAME>={PORT_VARIABLE}/path`. A recipe without them, such as the `r1` revisions, gets no forward: ask it in the VM with `utm-cli ssh`, or forward it with your own `ssh -L`.
+If the port is in use on the Mac, another one is taken and printed. `utm-cli start llama --port 8080=18080` fixes the local port of a guest port, and `--auto-ports` lets them be chosen again; neither changes anything in the VM. One local port for two guest ports is refused. A port that another program on the Mac serves is never taken, whichever address that program listens on. A recipe declares its interfaces in `.env.example` as `UTM_VAR_<NAME>={PORT_VARIABLE}/path`. A recipe without them, such as the `r1` revisions, gets no forward: ask it in the VM with `utm-cli ssh`, or forward it with your own `ssh -L`.
 
 ### A ready-to-use application
 
@@ -165,6 +175,8 @@ The `r2` revisions need no model from you: with their defaults the application d
 utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2
 utm-cli start llama
 ```
+
+`create` says what is known about the combination before it makes anything. It is called tested only when the catalog records a run of exactly these recipe files on a base made from the same inputs, with the same runtime and GPU path (`docs/results/tested.toml` in the catalog); the names of a base and a recipe alone prove nothing, so a recipe you edited, a local folder or a base built from other inputs is announced as untested. A combination that cannot work, such as a macOS recipe on an Ubuntu base, is refused.
 
 The [catalog](https://romancone.github.io/utm-recipes/) has a page for every revision that shows its settings and writes this command, with the exact catalog commit. Each application's guide says what it needs and how to check it.
 
@@ -177,8 +189,8 @@ utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2 --en
 ```
 
 - **What is accepted.** A setting the recipe declares. In a macOS guest also a variable of your own, because mise hands the whole environment file to the application. In an Ubuntu guest a variable the Compose file does not read is refused, because Compose would not hand it on. `UTM_VAR_*` is the recipe's interface metadata and cannot be overridden.
-- **Secrets.** `--secret KEY` marks a value you gave with `--env` or `--env-file`: it is never shown by `create`, `status` or in a printed command. It is still kept in plain text in the instance's folder on this Mac and in the application's environment file in the guest. No other delivery is supported.
-- **Autostart.** The guest starts the application at every boot. `--no-autostart` prepares it and leaves starting it to you, in the guest; `start` prints the command. In an Ubuntu guest `utm-cli stop` and `restart` stop the containers first, so they stay off at the next boot; after a reboot from inside the guest Docker starts again what was running.
+- **Secrets.** utm-cli takes, keeps and delivers no secret. The public default models need none. For a model that needs a credential, connect to the VM with `utm-cli ssh` and set the credential there with the application's own tools; the application's guide has the steps. `--secret NAME` only marks a variable as one you set in the VM: `create` and `status` show its name, and a value for it in `--env` or `--env-file` is refused before anything is made. The owner of the Mac can read everything in a VM, and the VM or the application may keep a credential on its disk once you entered it. A credential is not carried to a replacement: set it again in the new VM.
+- **Autostart.** The guest starts the application at every boot. `--no-autostart` prepares it and leaves starting it to you, in the guest; `start` prints the command. It then stays off after every boot, a reboot from inside the guest included, until you start it again: in an Ubuntu guest utm-cli puts a `compose.override.yaml` next to the recipe's file that sets every service's restart policy to `no`.
 
 Settings are fixed at creation. A VM with other settings, or another revision of the recipe, is a new VM with its own disk and identity:
 
@@ -187,7 +199,7 @@ utm-cli replace llama --as llama2 --env CONTEXT_SIZE=16384
 utm-cli replace llama2 --as llama3 --unset CONTEXT_SIZE --app llama.cpp/b13499-r2
 ```
 
-`replace` makes the new VM, stops the old one, starts the new one and checks that every interface answers. Only then is the old VM removed. If anything fails, the new VM is removed and the old one runs again. The settings the new recipe accepts are carried over; the ones it does not accept are named. A public key you gave with `--key` is the key of the new VM too. The new VM has a new disk: a model the application downloaded is downloaded again.
+`replace` makes the new VM, stops the old one, starts the new one and requires every interface to be verified, not merely reached. Only then is the old VM removed. So an interface whose address takes no plain request needs its check: `--check API=/models`, or the one the old VM was started with, which is carried over. If anything fails, the new VM is stopped and removed and the old one runs again; if the new VM cannot be confirmed stopped, the old one stays stopped and the message says what to do, so the two never run side by side. A recipe with a `tcp://` interface cannot be verified and is not replaced this way. A VM that has a drive attached that is neither its base's nor its first-boot disk is not replaced either: handing attached data over to another VM is not supported, and nothing is changed. The settings the new recipe accepts are carried over; the ones it does not accept are named. A public key you gave with `--key` is the key of the new VM too. The new VM has a new disk: a model the application downloaded is downloaded again.
 
 ### Your own application
 

@@ -122,7 +122,7 @@ func baseCommand(_ argv: [String]) throws {
 // MARK: create
 
 let launchOptions: Set<String> = ["env-file"], launchRepeated: Set<String> = ["env", "secret"]
-let launchUsage = "[--env KEY=VALUE]... [--env-file <file>] [--secret KEY]..."
+let launchUsage = "[--env KEY=VALUE]... [--env-file <file>] [--secret NAME]..."
 
 /// The assignments of `--env-file` and the `--env KEY=VALUE` arguments, each in the order given.
 func launchArguments(_ a: Arguments) throws -> (file: [(key: String, value: String)], overrides: [(key: String, value: String)], secrets: [String]) {
@@ -145,20 +145,39 @@ func portArguments(_ a: Arguments) throws -> [Int: Int]? {
     for p in pairs {
         let f = p.split(separator: "=").map(String.init)
         guard f.count == 2, let g = Int(f[0]), let c = Int(f[1]) else { throw UTMError("--port takes <guest port>=<port on this Mac>: \(p)", code: 2) }
+        if let before = out[g], before != c { throw UTMError("--port was given twice for the guest port \(g), with \(before) and \(c); give it once", code: 2) }
         out[g] = c
     }
     return out
 }
+/// `NAME=PATH` pairs: for an interface, a path under its address that answers 2xx only when the interface works.
+/// Nil when none was given.
+func checkArguments(_ a: Arguments) throws -> [String: String]? {
+    let pairs = a.all("check")
+    guard !pairs.isEmpty else { return nil }
+    var out: [String: String] = [:]
+    for p in pairs {
+        guard let eq = p.firstIndex(of: "="), eq != p.startIndex else { throw UTMError("--check takes <interface>=<path>, for example API=/models: \(p)", code: 2) }
+        let name = String(p[..<eq]), path = String(p[p.index(after: eq)...])
+        if let before = out[name], before != path { throw UTMError("--check was given twice for \(name); give it once", code: 2) }
+        out[name] = path
+    }
+    return out
+}
+/// What a start came to for the exit status: an autostarted application with an interface that was not reached,
+/// that failed, or whose check did not pass.
+func startFailed(_ connections: [Connection]?, autostart: Bool) -> Bool { autostart && connections?.contains(where: { !$0.reached }) == true }
 /// What the user is told before an instance with an application is made: the effective public overrides, what
 /// is known about the pair, and what becomes of its data.
-func announce(_ plan: LaunchPlan, base: VerifiedBase, inputs: LaunchInputs?, replacing: String? = nil) {
+func announce(_ plan: LaunchPlan, base: VerifiedBase, inputs: LaunchInputs?, tested: [Compatibility.Tested], replacing: String? = nil) {
     guard let app = plan.application else { return }
-    let c = Compatibility.evaluate(base: base, application: app, tested: Published.tested)
+    // The evidence is the catalog's, read with the recipe; this program holds none of its own.
+    let c = Compatibility.evaluate(base: base, application: app, tested: tested)
     say("\(app.id) on \(base.pin.id): \(c.verdict == .verified ? c.reason : "warning: \(c.reason)")")
-    if c.verdict == .untested, !c.tested.isEmpty { say("  tested: \(c.tested.map { "\($0.application) on \($0.base)" }.joined(separator: "; "))") }
+    if c.verdict == .untested, !c.tested.isEmpty { say("  recorded tests of \(app.id): \(c.tested.map { "on \($0.base), \($0.evidence)" }.joined(separator: "; "))") }
     let shown = plan.publicSettings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-    say("settings: \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, not shown: \((plan.secrets ?? []).joined(separator: ", "))")")
-    for n in inputs?.notes ?? [] { say("warning: \(n)") }
+    say("settings: \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, to be set in the VM: \((plan.secrets ?? []).joined(separator: ", "))")")
+    for n in inputs?.notes ?? (plan.secrets.map { $0.isEmpty ? [] : [LaunchInputs.secretNote($0)] } ?? []) { say("warning: \(n)") }
     if !plan.startsAtBoot { say("autostart is off: the guest does not start the application at boot") }
     say("warning: the disk of \(plan.name) is disposable: it exists only with this VM, and removing or replacing the VM deletes what is on it, downloaded models included")
     if let replacing { say("warning: \(replacing) is removed once \(plan.name) is verified; a model the application downloads is downloaded again in the new VM") }
@@ -169,11 +188,17 @@ func guideURL(_ app: ApplicationRecipe?, catalog: CatalogSnapshot?) -> String? {
           Files.exists(catalog.root.appendingPathComponent("apps/\(app.os.rawValue)/\(app.name)/README.md")) else { return nil }
     return "https://github.com/\(Published.repository)/blob/\(commit)/apps/\(app.os.rawValue)/\(app.name)/README.md"
 }
+func interfaceWord(_ c: Connection) -> String {
+    switch c.state { case .verified: return "verified"; case .reachable: return "reachable"; case .failing: return "failing"; case .unreachable: return "not reachable" }
+}
 func showConnections(_ name: String, _ connections: [Connection]?, guide: String?) {
     guard let connections, !connections.isEmpty else { return }
-    for c in connections { say("  \(c.name.padding(toLength: 10, withPad: " ", startingAt: 0)) \(c.address ?? "no address")  \(c.ready ? "ready" : "not ready"): \(c.detail)") }
-    if connections.allSatisfy(\.ready) { say("\(name): every interface answers on this Mac. The addresses are on this Mac's loopback only; they stay until: utm-cli stop \(name)") }
-    else { say("\(name): \(connections.filter { !$0.ready }.map(\.name).joined(separator: ", ")) not ready. The VM and SSH stay up: utm-cli status \(name) shows the state again, utm-cli ssh \(name) opens a shell in the guest, utm-cli start \(name) reopens missing forwards") }
+    for c in connections { say("  \(c.name.padding(toLength: 10, withPad: " ", startingAt: 0)) \(c.address ?? "no address")  \(interfaceWord(c)): \(c.detail)") }
+    let bad = connections.filter { !$0.reached }.map(\.name), unverified = connections.filter { $0.state == .reachable }.map(\.name)
+    if !bad.isEmpty { say("\(name): \(bad.joined(separator: ", ")) not ready. The VM and SSH stay up: utm-cli status \(name) shows the state again, utm-cli ssh \(name) opens a shell in the guest, utm-cli start \(name) reopens missing forwards") }
+    if !unverified.isEmpty { say("\(name): \(unverified.joined(separator: ", ")) reached on this Mac, but not seen to work: an answer from the address alone does not show it. Make the guide's first request\(guide == nil ? "" : " (below)"), or let start verify it with --check <interface>=<path>") }
+    if bad.isEmpty, unverified.isEmpty { say("\(name): every interface is verified on this Mac.") }
+    if bad.isEmpty { say("The addresses are on this Mac's loopback only; they stay until: utm-cli stop \(name)") }
     if let guide { say("guide: \(guide)") }
 }
 
@@ -219,7 +244,7 @@ func createCommand(_ argv: [String]) throws {
     let plan = try Planner.plan(name: name, base: base, baseResources: Resources(cpuCores: config.cpuCores, memoryMiB: config.memoryMiB), application: application,
                                 settings: inputs?.settings ?? [:], secrets: inputs?.secrets ?? [], autostart: !a.flag("no-autostart"), resources: resources,
                                 firstBoot: FirstBootOptions(packageUpdate: a.flag("package-update"), packageUpgrade: a.flag("package-upgrade")))
-    announce(plan, base: base, inputs: inputs)
+    announce(plan, base: base, inputs: inputs, tested: try catalog?.tested() ?? [])
     var o = CopyManager.CreateOptions()
     o.skipBaseCheck = a.flag("skip-base-check"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
     o.guide = guideURL(application, catalog: catalog)
@@ -233,9 +258,9 @@ func createCommand(_ argv: [String]) throws {
 /// `replace <name> --as <new name>`: a new VM with other settings or another recipe revision, in place of an
 /// existing one. Whatever is not named stays: the base, the resources, the recipe and the settings it accepts.
 func replaceCommand(_ argv: [String]) throws {
-    let usage = "replace <name> --as <new name> [--app <application>/<revision> | --app-dir <folder>] \(launchUsage) [--unset KEY]... [--no-autostart | --autostart] [--cpu-cores <n>] [--memory-mib <n>] [--ready-seconds <n>] [--show] [--json]"
+    let usage = "replace <name> --as <new name> [--app <application>/<revision> | --app-dir <folder>] \(launchUsage) [--unset KEY]... [--no-autostart | --autostart] [--cpu-cores <n>] [--memory-mib <n>] [--check <interface>=<path>]... [--ready-seconds <n>] [--show] [--json]"
     let a = try Arguments(argv, options: catalogOptions.union(launchOptions).union(["as", "app", "app-dir", "cpu-cores", "memory-mib", "ready-seconds"]),
-                          flags: ["no-autostart", "autostart", "show", "json"], repeated: launchRepeated.union(["unset"]))
+                          flags: ["no-autostart", "autostart", "show", "json"], repeated: launchRepeated.union(["unset", "check"]))
     let old = try one(a, usage), name = try a.required("as")
     guard a.value("app") == nil || a.value("app-dir") == nil else { throw UTMError("give --app or --app-dir, not both", code: 2) }
     guard !(a.flag("no-autostart") && a.flag("autostart")) else { throw UTMError("give --autostart or --no-autostart, not both", code: 2) }
@@ -264,6 +289,8 @@ func replaceCommand(_ argv: [String]) throws {
         changes[k] = .some(nil)
     }
     let carried = CopyManager.carried(from: before, to: application, changes: changes)
+    // The marks of the old VM go over as names. A value for a marked name is refused here as anywhere, whether it
+    // was typed now or is a setting the old VM had before the name was marked.
     let inputs = try LaunchInputs.prepare(application: application, overrides: carried.settings.sorted { $0.key < $1.key }.map { (key: $0.key, value: $0.value) },
                                           secrets: Array(Set(carried.secrets + given.secrets)))
     var resources = before.resources
@@ -277,7 +304,9 @@ func replaceCommand(_ argv: [String]) throws {
         throw UTMError(.invalidInput, "the replacement would be the same as \(old): same recipe, settings and resources. Nothing was changed", code: 2)
     }
     if !carried.dropped.isEmpty { say("warning: \(application.id) does not take \(carried.dropped.joined(separator: ", ")); \(carried.dropped.count == 1 ? "it is" : "they are") not carried over from \(old)") }
-    announce(plan, base: base, inputs: inputs, replacing: old)
+    // The evidence of the catalog the recipe comes from; a recipe kept with the old VM is compared with the catalog it named.
+    let evidence = try catalog?.tested() ?? ((try? application.catalogCommit.map { try s.published.catalog(commit: $0).tested() }) ?? nil) ?? []
+    announce(plan, base: base, inputs: inputs, tested: evidence, replacing: old)
     var o = CopyManager.CreateOptions(); o.guide = guide
     // The key the user supplied for the old VM is the key of the new one; a VM that made its own key gets a new one.
     if let supplied = earlier.suppliedKey {
@@ -285,7 +314,7 @@ func replaceCommand(_ argv: [String]) throws {
         o.publicKey = URL(fileURLWithPath: supplied)
         say("\(name) takes the same SSH public key as \(old): \(supplied)")
     }
-    let r = try s.copies.replace(old, plan: plan, base: base, applicationFolder: applicationFolder, options: o, show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
+    let r = try s.copies.replace(old, plan: plan, base: base, applicationFolder: applicationFolder, options: o, show: a.flag("show"), checks: try checkArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
     if a.flag("json") { try printJSON(r.start); return }
     say("\(name) replaces \(r.removed): ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s; \(r.removed) was removed after \(name) was verified")
     showConnections(name, r.start.connections, guide: guide)
@@ -297,8 +326,8 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
     let s = Session()
     switch verb {
     case "start":
-        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "auto-ports", "json"], repeated: ["port"])
-        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--auto-ports] [--ready-seconds <n>] [--show] [--no-app] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "auto-ports", "no-checks", "json"], repeated: ["port", "check"])
+        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--auto-ports] [--check <interface>=<path>]... [--no-checks] [--ready-seconds <n>] [--show] [--no-app] [--json]")
         try requireUTM()
         var ports = try portArguments(a)
         if a.flag("auto-ports") {
@@ -306,9 +335,14 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
             ports = [:]         // no port is fixed any more
         }
         if ports != nil, a.flag("no-app") { throw UTMError("--port and --auto-ports choose the ports of the application's forwards; with --no-app none is opened", code: 2) }
-        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: ports, readySeconds: try a.number("ready-seconds") ?? 900)
-        // The exit status says the same with and without --json: an autostarted application whose interface does not answer is a failure.
-        let unready = try r.connections?.contains(where: { !$0.ready }) == true && s.copies.load(name).plan?.startsAtBoot == true
+        var checks = try checkArguments(a)
+        if a.flag("no-checks") {
+            guard checks == nil else { throw UTMError("give --check or --no-checks, not both", code: 2) }
+            checks = [:]        // no check is kept any more
+        }
+        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: ports, checks: checks, readySeconds: try a.number("ready-seconds") ?? 900)
+        // The exit status says the same with and without --json: an autostarted application with an interface that was not reached, failed, or did not pass its check is a failure.
+        let unready = startFailed(r.connections, autostart: try s.copies.load(name).plan?.startsAtBoot == true)
         if a.flag("json") { try printJSON(r); if unready { exit(1) }; return }
         say("\(name) \(r.alreadyRunning ? "was running already and answers" : "is ready") for SSH at \(r.address):\(r.port) after \(r.seconds) s; host key \(r.hostKey)\(r.firstBoot ? "; first boot confirmed" : "")")
         if let app = r.application { say("\(name): application \(app)") }
@@ -321,11 +355,11 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         if a.flag("json") { try printJSON(["outcome": how.description, "graceful": how.graceful ? "true" : "false"]); return }
         say("\(name): \(how.description)")
     case "restart":
-        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["force", "show", "json"])
-        let name = try one(a, "restart <name> [--force] [--show] [--ready-seconds <n>] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["force", "show", "json"], repeated: ["check"])
+        let name = try one(a, "restart <name> [--force] [--show] [--check <interface>=<path>]... [--ready-seconds <n>] [--json]")
         try requireUTM()
-        let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
-        let unready = try r.start.connections?.contains(where: { !$0.ready }) == true && s.copies.load(name).plan?.startsAtBoot == true
+        let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"), checks: try checkArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
+        let unready = startFailed(r.start.connections, autostart: try s.copies.load(name).plan?.startsAtBoot == true)
         if a.flag("json") { try printJSON(r.start); if unready { exit(1) }; return }
         say("\(name): \(r.stop.description); started again and ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s")
         if let app = r.start.application { say("\(name): application \(app)") }
@@ -353,9 +387,9 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         let record = try s.copies.load(name)
         if let plan = record.plan, plan.application != nil {
             let shown = plan.publicSettings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-            print("  settings      \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, not shown: \((plan.secrets ?? []).joined(separator: ", "))")\(plan.startsAtBoot ? "" : "; autostart off")")
+            print("  settings      \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, set in the VM: \((plan.secrets ?? []).joined(separator: ", "))")\(plan.startsAtBoot ? "" : "; autostart off")")
             if record.state != .ready { print("  interface     not asked: the creation of \(name) was interrupted") }
-            else { for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(c.ready ? "ready" : "not ready"): \(c.detail)") } }
+            else { for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(interfaceWord(c)): \(c.detail)") } }
             if let guide = record.guide { print("  guide         \(guide)") }
         }
     case "list":

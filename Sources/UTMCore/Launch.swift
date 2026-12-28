@@ -70,7 +70,7 @@ public extension ApplicationRecipe {
                 throw UTMError(.invalidInput, "\(id): the interface \(d.name) refers to {\(d.portVariable)}, which .env.example does not set")
             }
             guard let port = Int(raw), (1...65535).contains(port), String(port) == raw else {
-                // The value is not repeated: the user may have marked this setting as secret.
+                // The value is not repeated.
                 throw UTMError(.invalidInput, "\(id): the value of \(d.portVariable) is not a port (1 to 65535), so the interface \(d.name) has no address", code: 2)
             }
             return Interface(name: d.name, scheme: d.scheme, path: d.path, guestPort: port)
@@ -86,16 +86,38 @@ public extension ApplicationRecipe {
 /// The launch inputs of an application as the user gave them, put in order and checked before anything runs:
 /// the recipe's defaults, then an environment file, then individual overrides. Only what differs from nothing
 /// is kept: a key the user did not name keeps the recipe's default.
+///
+/// A secret is a name and a mark and nothing else. This program takes no value for it, keeps none and delivers
+/// none: the user sets it inside the guest, with the application's own tools. A value given for a marked name is
+/// refused here, before there is a plan.
 public struct LaunchInputs: Equatable {
-    public let settings: [String: String]       // the overrides in effect, secrets included
-    public let secrets: [String]                // the keys the user marked as secret, sorted
+    public let settings: [String: String]       // the overrides in effect; never one of a marked name
+    public let secrets: [String]                // the names the user marked as secret, sorted
     public let notes: [String]                  // what the user should know before anything is submitted
+
+    /// What every caller is told about a marked name before anything is submitted.
+    public static func secretNote(_ names: [String]) -> String {
+        "secret \(names.joined(separator: ", ")): no value is taken, kept or delivered by this program. Set \(names.count == 1 ? "it" : "them") inside the VM over SSH with the application's own tools; the application guide says how. Whoever owns this Mac can read everything in the VM, and the VM or the application may keep a credential on its disk after you entered it"
+    }
+    /// Refuses a value for a marked name. The value is never repeated.
+    public static func refuseSecretValues(settings: [String: String], secrets: [String], given how: String = "a value") throws {
+        guard let k = secrets.sorted().first(where: { settings[$0] != nil }) else { return }
+        throw UTMError(.invalidInput, "\(k) is marked as secret and \(how) was given for it. This program delivers no secret: nothing was planned and nothing was kept. Leave the value out and set \(k) inside the VM over SSH after it has started", code: 2)
+    }
 
     /// - Parameters:
     ///   - file: the assignments of `--env-file`, in the file's order.
     ///   - overrides: the `--env KEY=VALUE` pairs, in the order given; a later one wins.
-    ///   - secrets: the keys marked as secret. Each must be one of the keys given.
+    ///   - secrets: the names marked as secret. None of them may be given a value.
     public static func prepare(application: ApplicationRecipe, file: [(key: String, value: String)] = [], overrides: [(key: String, value: String)] = [], secrets: [String] = []) throws -> LaunchInputs {
+        let marked = Array(Set(secrets)).sorted()
+        for k in marked {
+            guard EnvFile.validKey(k) else { throw UTMError(.invalidInput, "\(k) is not a variable name", code: 2) }
+            guard !InterfaceDeclaration.isMetadata(k) else { throw UTMError(.invalidInput, "\(k) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and is no secret", code: 2) }
+        }
+        // Refused before the value is put anywhere, and by where it came from.
+        try refuseSecretValues(settings: Dictionary(file.map { ($0.key, "") }, uniquingKeysWith: { a, _ in a }), secrets: marked, given: "a value in the environment file")
+        try refuseSecretValues(settings: Dictionary(overrides.map { ($0.key, "") }, uniquingKeysWith: { a, _ in a }), secrets: marked, given: "a value as an individual override")
         var settings: [String: String] = [:]
         for e in file + overrides {
             guard EnvFile.validKey(e.key) else { throw UTMError(.invalidInput, "\(e.key) is not a variable name", code: 2) }
@@ -106,37 +128,57 @@ public struct LaunchInputs: Equatable {
         }
         _ = try application.environment(overrides: settings)
         _ = try application.interfaces(overrides: settings)
-        for k in secrets where settings[k] == nil { throw UTMError(.invalidInput, "\(k) is marked as secret but no value was given for it; give it with --env or --env-file", code: 2) }
-        var notes: [String] = []
-        let marked = Array(Set(secrets)).sorted()
-        if !marked.isEmpty {
-            notes.append("secret \(marked.joined(separator: ", ")): the value is not shown, but it is kept in plain text in the instance's folder on this Mac and in the application's environment file in the guest, readable by this account, by the guest user and by anyone with the instance's disk. No other delivery is supported")
-        }
-        return LaunchInputs(settings: settings, secrets: marked, notes: notes)
+        return LaunchInputs(settings: settings, secrets: marked, notes: marked.isEmpty ? [] : [secretNote(marked)])
     }
 }
 
 public extension LaunchPlan {
-    /// The overrides that may be shown: every one except those marked as secret.
+    /// The overrides in effect. A plan holds no value for a marked name; one read from a record of an earlier
+    /// version that did is left out here, so it is neither shown nor handed to a guest nor carried further.
     var publicSettings: [String: String] { settings.filter { !(secrets ?? []).contains($0.key) } }
     /// The same overrides as command arguments, in a stable order.
     var publicArguments: [String] { publicSettings.sorted { $0.key < $1.key }.flatMap { ["--env", "\($0.key)=\($0.value)"] } }
-    func interfaces() throws -> [Interface] { try application?.interfaces(overrides: settings) ?? [] }
+    func interfaces() throws -> [Interface] { try application?.interfaces(overrides: publicSettings) ?? [] }
 }
 
 /// Whether an application can run on a base, decided before anything is created, and what is known about the
-/// exact pair. Evidence is the caller's: this code holds none and infers none.
+/// exact combination. Evidence is the caller's: this code holds none and infers none. A name proves nothing:
+/// a record counts only when the files of the application, the inputs of the base, the runtime and the GPU
+/// path it names are the ones in hand.
 public struct Compatibility: Equatable, Codable {
     public enum Verdict: String, Codable { case verified, untested, incompatible }
-    /// One pair that was tested, as its evidence names it.
+    /// One combination that was run, as its evidence records it.
     public struct Tested: Equatable, Codable {
-        public let base: String, application: String, evidence: String
-        public init(base: String, application: String, evidence: String) { self.base = base; self.application = application; self.evidence = evidence }
+        public let base: String                         // ubuntu-26.04-arm64-r1
+        public let baseInputs: [String: String]         // what the tested base was made from, by the names of `BasePin.inputs`
+        public let application: String                  // llama.cpp/b13499-r2
+        public let applicationFiles: [String: String]   // SHA-256 of every file of the tested recipe, by name
+        public let runtime: String                      // what ran the application in the guest
+        public let backend: String                      // the GPU path of the guest it ran on, as `GuestKind.computeBackend` names it
+        public let evidence: String                     // where the result is
+        public init(base: String, baseInputs: [String: String], application: String, applicationFiles: [String: String], runtime: String, backend: String, evidence: String) {
+            self.base = base; self.baseInputs = baseInputs; self.application = application; self.applicationFiles = applicationFiles
+            self.runtime = runtime; self.backend = backend; self.evidence = evidence
+        }
+        /// What in this record is not what is in hand, or nothing. An input the record names and the base in
+        /// hand cannot show counts as different: what was not compared is not equal.
+        public func differences(base: VerifiedBase, application: ApplicationRecipe) -> [String] {
+            var out: [String] = []
+            if application.id != self.application { out.append("the application is \(application.id)") }
+            if Dictionary(uniqueKeysWithValues: application.files.map { ($0.name, $0.sha256) }) != applicationFiles { out.append("the files of \(application.id) are not the tested ones") }
+            if base.pin.id != self.base { out.append("the base is \(base.pin.id)") }
+            let mine = base.pin.inputs
+            if baseInputs.isEmpty { out.append("the record names no input of the base") }
+            for (k, v) in baseInputs.sorted(by: { $0.key < $1.key }) where mine[k] != v { out.append(mine[k] == nil ? "the base in hand does not show its \(k)" : "the \(k) of the base differs") }
+            if base.guest.runtime != runtime { out.append("the runtime is \(base.guest.runtime)") }
+            if base.guest.computeBackend != backend { out.append("the guest's GPU path is \(base.guest.computeBackend)") }
+            return out
+        }
     }
     public let verdict: Verdict
     public let reason: String
     public let remedy: String?
-    public let tested: [Tested]             // the tested pairs of this application, for the user to choose from
+    public let tested: [Tested]             // the records that name this application, for the user to compare
 
     public static func evaluate(base: VerifiedBase, application: ApplicationRecipe, hostArchitecture: String = Host.architecture, tested: [Tested] = []) -> Compatibility {
         let pin = base.pin, mine = tested.filter { $0.application == application.id }
@@ -150,10 +192,24 @@ public struct Compatibility: Equatable, Codable {
         guard application.files.contains(where: { $0.name == base.guest.applicationFile }) else {
             return no("\(application.id) has no \(base.guest.applicationFile), which is what a \(base.guest.rawValue) guest runs", "choose a recipe made for \(base.guest.runtime)")
         }
-        if let hit = mine.first(where: { $0.base == pin.id }) {
-            return Compatibility(verdict: .verified, reason: "\(application.id) on \(pin.id) was tested: \(hit.evidence)", remedy: nil, tested: mine)
+        if let hit = mine.first(where: { $0.differences(base: base, application: application).isEmpty }) {
+            return Compatibility(verdict: .verified, reason: "these exact files of \(application.id) were tested on a \(pin.id) made from the same inputs, with \(hit.runtime) on \(hit.backend): \(hit.evidence)", remedy: nil, tested: mine)
         }
-        return Compatibility(verdict: .untested, reason: "no test of \(application.id) on \(pin.id) is known to this program; it may work, and nothing says that it does", remedy: nil, tested: mine)
+        // A record of the same name that does not match says why: the name alone is no evidence.
+        let near = mine.first(where: { $0.base == pin.id }) ?? mine.first
+        let why = near.map { "; a test of \($0.application) on \($0.base) is recorded, but \($0.differences(base: base, application: application).joined(separator: ", "))" } ?? ""
+        return Compatibility(verdict: .untested, reason: "no test of exactly this \(application.id) on exactly this \(pin.id) is known\(why). It may work, and nothing says that it does", remedy: nil, tested: mine)
+    }
+}
+
+public extension BasePin {
+    /// What this base was made from, as far as its pin says, by name. These are the values a test record is
+    /// compared with.
+    var inputs: [String: String] {
+        var out: [String: String] = [:]
+        out["archive_sha256"] = archiveSHA256; out["source_sha256"] = sourceSHA256; out["cloud_init_sha256"] = cloudInitSHA256
+        out["restore_build"] = restoreBuild; out["restore_sha256"] = restoreSHA256; out["builder_commit"] = builderCommit; out["build_config_sha256"] = buildConfigSHA256
+        return out
     }
 }
 
@@ -175,16 +231,62 @@ public struct PortForward: Codable, Equatable {
     public let process: OwnedProcess
 }
 
-/// An interface as a client reaches it right now.
+/// An interface as a client reaches it right now. Reaching it and seeing it work are two things: a server
+/// answers a wrong route too, and a port accepts a connection whatever is behind it.
 public struct Connection: Codable, Equatable {
+    public enum State: String, Codable {
+        case unreachable    // no forward, nothing listening, or no response
+        case failing        // it responded and the response is a failure: a server error, or the caller's check did not pass
+        case reachable      // it was reached; nothing shows that it works
+        case verified       // a request that succeeds only on a working interface succeeded
+    }
     public let name: String
     public let address: String?         // nil while no forward is open for its port
     public let guestPort: Int
     public let clientPort: Int?
     public let listening: Bool          // something in the guest accepts connections on the guest port
-    public let answers: Bool            // the address answered from this Mac (HTTP: any response; others: a connection)
+    public let state: State
     public let detail: String
-    public var ready: Bool { listening && answers }
+    /// Verified, and nothing less.
+    public var ready: Bool { state == .verified }
+    /// Reached without a failure: verified, or reachable with nothing to verify it by.
+    public var reached: Bool { state == .verified || state == .reachable }
+}
+
+/// What one request to an interface showed. This program knows no application: it asks the declared address, or
+/// a path under it that the caller names, and reads only the status.
+public enum InterfaceProbe {
+    /// A caller's check: a path under an interface's address that answers 2xx only when the interface works.
+    public static func validate(checks: [String: String], interfaces: [Interface]) throws {
+        for (name, path) in checks.sorted(by: { $0.key < $1.key }) {
+            guard let i = interfaces.first(where: { $0.name == name }) else {
+                throw UTMError(.invalidInput, "a check was given for \(name), which is no interface of this application; it has \(interfaces.isEmpty ? "none" : interfaces.map(\.name).joined(separator: ", "))", code: 2)
+            }
+            guard i.scheme == "http" || i.scheme == "https" else { throw UTMError(.invalidInput, "a check is an HTTP request; the interface \(name) is \(i.scheme)", code: 2) }
+            guard path.hasPrefix("/"), !path.contains(where: { $0.isWhitespace }) else { throw UTMError(.invalidInput, "the check of \(name) is a path that starts with /, added to the interface's address: \(path)", code: 2) }
+        }
+    }
+    /// The state an HTTP status stands for. `check` is the caller's path, when the request was the caller's.
+    public static func http(status: Int, path: String, check: String?) -> (state: Connection.State, detail: String) {
+        let at = check.map { "the check \($0)" } ?? "\(path.isEmpty ? "/" : path)"
+        switch status {
+        case 200..<300: return (.verified, "answers (HTTP \(status) at \(at))")
+        case 0: return (.unreachable, "listens, but gave no response within 8 s")
+        case 500...: return (.failing, "responded with a failure (HTTP \(status) at \(at)); it may still be loading")
+        default:
+            if check != nil { return (.failing, "the check did not pass (HTTP \(status) at \(at))") }
+            return (.reachable, "not verified: HTTP \(status) at \(at) is no working answer, and this program cannot tell a wrong route from an address that takes no plain request. Make the guide's first request, or name a path that answers only when it works with --check")
+        }
+    }
+    /// The state the answer to a WebSocket handshake stands for: only the switch of protocols is a working answer.
+    public static func webSocket(status: Int) -> (state: Connection.State, detail: String) {
+        switch status {
+        case 101: return (.verified, "accepts a WebSocket (HTTP 101)")
+        case 0: return (.unreachable, "listens, but gave no response within 8 s")
+        case 500...: return (.failing, "responded with a failure (HTTP \(status))")
+        default: return (.reachable, "not verified: it answered a WebSocket handshake with plain HTTP \(status)")
+        }
+    }
 }
 
 public enum Forwarding {

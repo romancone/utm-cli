@@ -254,4 +254,29 @@ public struct CatalogSnapshot {
         return found
     }
     public func folder(of application: ApplicationRecipe) -> URL? { application.catalogPath.map { root.appendingPathComponent($0) } }
+
+    /// Where a catalog records the combinations that were run: exact inputs, one record for each run.
+    public static let testedPath = "docs/results/tested.toml"
+    /// The recorded combinations. A catalog without the file records none; a file that is not understood is an
+    /// error, never "nothing tested".
+    public func tested() throws -> [Compatibility.Tested] {
+        guard Files.exists(root.appendingPathComponent(CatalogSnapshot.testedPath)) else { return [] }
+        struct Record: Decodable {
+            let base, application, runtime, backend, evidence: String
+            let base_inputs, application_files: [String: String]
+            enum CodingKeys: String, CodingKey, CaseIterable { case base, application, runtime, backend, evidence, base_inputs, application_files }
+            init(from decoder: Decoder) throws {
+                let c = try Strict.container(decoder, CodingKeys.self, "a tested combination")
+                base = try c.decode(String.self, forKey: .base); application = try c.decode(String.self, forKey: .application)
+                runtime = try c.decode(String.self, forKey: .runtime); backend = try c.decode(String.self, forKey: .backend); evidence = try c.decode(String.self, forKey: .evidence)
+                base_inputs = try c.decode([String: String].self, forKey: .base_inputs); application_files = try c.decode([String: String].self, forKey: .application_files)
+            }
+        }
+        struct File: Decodable { let tested: [Record] }
+        do {
+            return try TOMLDecoder(isLenient: false).decode(File.self, from: Data(try text(CatalogSnapshot.testedPath).utf8)).tested.map {
+                Compatibility.Tested(base: $0.base, baseInputs: $0.base_inputs, application: $0.application, applicationFiles: $0.application_files, runtime: $0.runtime, backend: $0.backend, evidence: $0.evidence)
+            }
+        } catch { throw UTMError(.invalidInput, "\(CatalogSnapshot.testedPath) is not understood: \(error)") }
+    }
 }
