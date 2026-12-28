@@ -216,8 +216,13 @@ public enum AccessPolicy {
 
     public struct Profile {
         public let grant: Grant, user: String, route: (host: String, port: Int), endpointKey: String, guestKeys: [String], guestUser: String, guest: GuestKind
-        public init(grant: Grant, user: String, route: (host: String, port: Int), endpointKey: String, guestKeys: [String], guestUser: String, guest: GuestKind) {
+        /// The application's interfaces with their guest ports, and where its guide is. Empty for a bare guest.
+        public var interfaces: [Interface] = []
+        public var guide: String?
+        public init(grant: Grant, user: String, route: (host: String, port: Int), endpointKey: String, guestKeys: [String], guestUser: String, guest: GuestKind,
+                    interfaces: [Interface] = [], guide: String? = nil) {
             self.grant = grant; self.user = user; self.route = route; self.endpointKey = endpointKey; self.guestKeys = guestKeys; self.guestUser = guestUser; self.guest = guest
+            self.interfaces = interfaces; self.guide = guide
         }
     }
     /// What the remote user gets: three text files. OpenSSH settings and public host keys only: no private key,
@@ -225,6 +230,39 @@ public enum AccessPolicy {
     public static func profile(_ p: Profile) -> [String: String] {
         let n = p.grant.instance, control = "utm-endpoint-\(n)", guest = "utm-guest-\(n)"
         let desktop = p.guest == .ubuntu ? (port: 3389, what: "an RDP client at 127.0.0.1:13389") : (port: 5900, what: "vnc://127.0.0.1:15900 (Screen Sharing)")
+        // One forward for each distinct guest port of the application, to the same number on the client.
+        var ports: [Int] = []
+        for i in p.interfaces where !ports.contains(i.guestPort) { ports.append(i.guestPort) }
+        let tunnel = ports.isEmpty ? "" : """
+
+        Host \(n)-app
+          HostName 127.0.0.1
+          Port \(p.grant.relayPort)
+          User \(p.guestUser)
+          HostKeyAlias \(guest)
+          ProxyJump \(n)-control
+          RequestTTY no
+          ExitOnForwardFailure yes
+        \(ports.map { "  LocalForward 127.0.0.1:\($0) 127.0.0.1:\($0)" }.joined(separator: "\n"))
+
+        """
+        let application = ports.isEmpty ? "" : """
+
+        The application in the guest. Its ports are private to the guest; they are reached through SSH only.
+          1. ssh -F ssh_config \(n)-control start      start the VM; the guest starts the application
+          2. \(ports.map { "nc -z 127.0.0.1 \($0) && echo 'port \($0) is in use on this computer'" }.joined(separator: "; "))
+                                                     nothing is printed when the port\(ports.count == 1 ? " is" : "s are") free
+          3. ssh -F ssh_config -N \(n)-app             keep it running: it forwards \(ports.map { "127.0.0.1:\($0)" }.joined(separator: " and ")) to the guest
+          4. Use these addresses on this computer:
+        \(p.interfaces.map { "       \($0.name.padding(toLength: 10, withPad: " ", startingAt: 0)) \($0.address(clientPort: $0.guestPort))" }.joined(separator: "\n"))
+          5. Ctrl-C ends the forward. ssh -F ssh_config \(n)-control stop      stops the VM
+        If a port is in use, forward to another and use that number in the address:
+          ssh -F ssh_config -N -L 127.0.0.1:<free port>:127.0.0.1:<port above> \(n)
+        A first start downloads the application's model in the guest; until it is loaded the address answers with an error.
+        \(p.guide.map { "Guide: \($0)" } ?? "")
+        These application addresses are on this computer. The guest's desktop below is a separate service with its own port.
+
+        """
         let config = """
         # utm-cli access profile for the instance "\(n)". OpenSSH settings only; review before use.
         # Route: this computer -> \(p.route.host):\(p.route.port) (the owner's control endpoint) -> the guest's own SSH.
@@ -244,7 +282,8 @@ public enum AccessPolicy {
           HostKeyAlias \(guest)
           ProxyJump \(n)-control
 
-        Host \(n)-control \(n)
+        \(tunnel)
+        Host \(n)-control \(n)\(ports.isEmpty ? "" : " \(n)-app")
           IdentityFile ~/.ssh/id_ed25519
           IdentitiesOnly yes
           UserKnownHostsFile ./known_hosts
@@ -278,6 +317,7 @@ public enum AccessPolicy {
                                                      a tunnel to anything that listens in the guest
           ssh -F ssh_config -N -L 127.0.0.1:1\(desktop.port):127.0.0.1:\(desktop.port) \(n)
                                                      the guest's desktop, once it is switched on in the guest: \(desktop.what)
+        \(application)
 
         The control endpoint gives no shell and no file transfer on the owner's Mac. Your private key stays on
         this computer. When the owner revokes the access or it expires, open connections close and new ones are refused.
