@@ -279,6 +279,12 @@ func replaceCommand(_ argv: [String]) throws {
     if !carried.dropped.isEmpty { say("warning: \(application.id) does not take \(carried.dropped.joined(separator: ", ")); \(carried.dropped.count == 1 ? "it is" : "they are") not carried over from \(old)") }
     announce(plan, base: base, inputs: inputs, replacing: old)
     var o = CopyManager.CreateOptions(); o.guide = guide
+    // The key the user supplied for the old VM is the key of the new one; a VM that made its own key gets a new one.
+    if let supplied = earlier.suppliedKey {
+        guard Files.exists(URL(fileURLWithPath: supplied)) else { throw UTMError(.missingData, "\(old) was created with the public key \(supplied), which is no longer there. Put it back, so the replacement takes the same key; nothing was changed") }
+        o.publicKey = URL(fileURLWithPath: supplied)
+        say("\(name) takes the same SSH public key as \(old): \(supplied)")
+    }
     let r = try s.copies.replace(old, plan: plan, base: base, applicationFolder: applicationFolder, options: o, show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
     if a.flag("json") { try printJSON(r.start); return }
     say("\(name) replaces \(r.removed): ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s; \(r.removed) was removed after \(name) was verified")
@@ -291,10 +297,16 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
     let s = Session()
     switch verb {
     case "start":
-        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "json"], repeated: ["port"])
-        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--ready-seconds <n>] [--show] [--no-app] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "auto-ports", "json"], repeated: ["port"])
+        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--auto-ports] [--ready-seconds <n>] [--show] [--no-app] [--json]")
         try requireUTM()
-        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: try portArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
+        var ports = try portArguments(a)
+        if a.flag("auto-ports") {
+            guard ports == nil else { throw UTMError("give --port or --auto-ports, not both", code: 2) }
+            ports = [:]         // no port is fixed any more
+        }
+        if ports != nil, a.flag("no-app") { throw UTMError("--port and --auto-ports choose the ports of the application's forwards; with --no-app none is opened", code: 2) }
+        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: ports, readySeconds: try a.number("ready-seconds") ?? 900)
         // The exit status says the same with and without --json: an autostarted application whose interface does not answer is a failure.
         let unready = try r.connections?.contains(where: { !$0.ready }) == true && s.copies.load(name).plan?.startsAtBoot == true
         if a.flag("json") { try printJSON(r); if unready { exit(1) }; return }
@@ -330,7 +342,7 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
             struct Status: Encodable { let observation: Observation; let diagnostics: Diagnostics; let settings: [String: String]; let secrets: [String]; let connections: [Connection]; let guide: String? }
             let record = try s.copies.load(name)
             try printJSON(Status(observation: observation, diagnostics: diagnostics, settings: record.plan?.publicSettings ?? [:], secrets: record.plan?.secrets ?? [],
-                                 connections: record.plan?.application == nil ? [] : try s.copies.connections(name), guide: record.guide)); return
+                                 connections: record.plan?.application == nil || record.state != .ready ? [] : try s.copies.connections(name), guide: record.guide)); return
         }
         print("\(name)  \(observation.guest.rawValue)  base \(observation.base)  application \(observation.application ?? "none")")
         print("  machine \(observation.id)  \(observation.power)  identity \(observation.identity)")
@@ -342,7 +354,8 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         if let plan = record.plan, plan.application != nil {
             let shown = plan.publicSettings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             print("  settings      \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, not shown: \((plan.secrets ?? []).joined(separator: ", "))")\(plan.startsAtBoot ? "" : "; autostart off")")
-            for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(c.ready ? "ready" : "not ready"): \(c.detail)") }
+            if record.state != .ready { print("  interface     not asked: the creation of \(name) was interrupted") }
+            else { for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(c.ready ? "ready" : "not ready"): \(c.detail)") } }
             if let guide = record.guide { print("  guide         \(guide)") }
         }
     case "list":

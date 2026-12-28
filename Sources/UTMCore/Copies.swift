@@ -570,15 +570,19 @@ public final class CopyManager {
     func startLocked(_ name: String, show: Bool, waitSeconds: Int, application wanted: Bool, ports: [Int: Int]? = nil, readySeconds: Int = 0) throws -> StartResult {
         var r = try ready(name)
         if let ports {
-            // Checked before anything boots: a port that cannot be had is the user's to change first.
-            _ = try Forwarding.assign(guestPorts: orderedPorts(r), fixed: ports, isFree: { p in self.heldForward(r, client: p) || Network.loopbackPortFree(p) }, anyFree: { Network.freeLoopbackPort(in: 20000...29999, except: $0) })
-            r.fixedPorts = ports.isEmpty ? nil : Dictionary(uniqueKeysWithValues: ports.map { (String($0.key), $0.value) }); try save(r)
+            // Checked before anything boots: a port that cannot be had is the user's to change first. A port this
+            // instance's own forward of the same guest port holds is its to keep; any other holder is a conflict.
+            let mine = Dictionary((r.forwards ?? []).filter { $0.process.isAlive(runner: runner) }.map { ($0.clientPort, $0.guestPort) }, uniquingKeysWith: { first, _ in first })
+            let wanted = Dictionary(uniqueKeysWithValues: ports.map { ($0.value, $0.key) })
+            _ = try Forwarding.assign(guestPorts: orderedPorts(r), fixed: ports, isFree: { p in mine[p].map { $0 == wanted[p] } ?? Network.loopbackPortFree(p) }, anyFree: { Network.freeLoopbackPort(in: 20000...29999, except: $0) })
         }
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         let alreadyRunning = info.status == "started"
         guard alreadyRunning || info.status == "stopped" else { throw UTMError(.state, "\(name) is not stopped (\(info.status))") }
         let began = Date()
         if !alreadyRunning {
+            // A forward recorded for an earlier run leads nowhere once the machine has stopped, however it stopped.
+            if r.forwards != nil { closeForwards(&r); try save(r) }
             // Before every boot: the identity this instance was given is still its own alone, no other
             // instance's identity is unknown, and the machine the adapter holds still has exactly that identity.
             if let why = Identities.refusal(r.binding, base: r.baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "\(name) is not started: \(why)") }
@@ -609,7 +613,13 @@ public final class CopyManager {
         }
         var connections: [Connection]?
         if r.plan?.application != nil, r.applied != nil, !(try r.plan?.interfaces() ?? []).isEmpty {
-            try openForwards(&r, session: session)
+            // The user's choice of client ports is kept only once the forwards are open with it.
+            let earlier = r.fixedPorts
+            if let ports { r.fixedPorts = ports.isEmpty ? nil : Dictionary(uniqueKeysWithValues: ports.map { (String($0.key), $0.value) }) }
+            // Giving the fixed ports up means choosing afresh: the forwards are opened anew and no earlier number is preferred.
+            if ports?.isEmpty == true { closeForwards(&r); r.lastPorts = nil }
+            do { try openForwards(&r, session: session) }
+            catch { r.fixedPorts = earlier; try? save(r); throw error }
             connections = try connectionsLocked(r, session: session)
             let end = Date().addingTimeInterval(TimeInterval(readySeconds))
             while r.plan?.startsAtBoot == true, connections?.allSatisfy(\.ready) == false, Date() < end { sleep(3); connections = try connectionsLocked(r, session: session) }
@@ -766,6 +776,11 @@ public final class CopyManager {
         let began = Date()
         func elapsed() -> Int { Int(Date().timeIntervalSince(began)) }
         if let session = try? ssh(r) {
+            // Without autostart, containers the user started by hand are stopped by name before the guest goes down:
+            // Docker starts again at boot what was running when it stopped, and leaves alone what was stopped.
+            if r.kind == .ubuntu, r.plan?.application != nil, r.plan?.startsAtBoot == false, r.applied != nil {
+                _ = session.run("cd .local/share/utm-cli/application && docker compose stop", timeout: 120)
+            }
             _ = session.run("sync", timeout: 15)
             _ = session.run(shutdownCommand(r), timeout: 30)      // the guest may close the connection first
             if vm.wait(r.id, status: "stopped", seconds: graceSeconds, sleep: sleep) { return .shutDownOverSSH(seconds: elapsed()) }
@@ -885,7 +900,7 @@ public final class CopyManager {
             guard auto else {
                 if changed { try session.require("preparing the application with Docker Compose", "cd \(remote) && docker compose up --no-start --quiet-pull --remove-orphans", timeout: 3600) }
                 r.applied = digest; try save(r)
-                return "\(changed ? "prepared" : "unchanged"); autostart is off, start it in the guest: \(CopyManager.manualStart(.ubuntu))"
+                return "\(changed ? "prepared" : "unchanged"); autostart is off, start it in the guest: \(CopyManager.manualStart(.ubuntu)). utm-cli stop and restart stop it first, so it stays off at the next boot; a reboot from inside the guest starts it again unless you run docker compose stop before"
             }
             try session.require("starting the application with Docker Compose", "cd \(remote) && docker compose up -d --quiet-pull --remove-orphans", timeout: 3600)
         case .macos:

@@ -228,6 +228,75 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         _ = try w.s.m.stop("demo"); _ = try w.s.m.start("demo", waitSeconds: 5)
         #expect(try w.s.m.load("demo").forwards?.first { $0.guestPort == 28080 }?.clientPort == other)
     }
+    @Test func aPortThatAnotherProgramServesOnEveryAddressIsNotFree() throws {
+        // A listener on 0.0.0.0 leaves 127.0.0.1 bindable with the option ssh uses; the port is in use all the same.
+        let held = socket(AF_INET, SOCK_STREAM, 0)
+        var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = 0; a.sin_addr.s_addr = INADDR_ANY
+        #expect(withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(held, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 && listen(held, 16) == 0)
+        var bound = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        #expect(withUnsafeMutablePointer(to: &bound, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(held, $0, &length) } }) == 0)
+        let port = Int(in_port_t(bigEndian: bound.sin_port))
+        let accepts = Network.loopbackAccepts(port), free = Network.loopbackPortFree(port)
+        close(held)
+        #expect(accepts)
+        #expect(!free)
+        #expect(Network.loopbackPortFree(port))
+    }
+    @Test func aStartThatBootsTheMachineDropsTheForwardsOfTheEarlierRun() throws {
+        let w = try World()
+        let made = try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        let earlier = try #require(try w.s.m.load("demo").forwards)
+        // The machine stops without this program: in UTM's window, or with the host.
+        w.s.vm.machines[made.id]?.status = "stopped"
+        let again = try w.s.m.start("demo", waitSeconds: 5)
+        let now = try #require(try w.s.m.load("demo").forwards)
+        #expect(!again.alreadyRunning && earlier.allSatisfy { !$0.process.isAlive(runner: SystemRunner()) })
+        #expect(Set(now.map(\.process.pid)).isDisjoint(with: earlier.map(\.process.pid)))
+        #expect(now.map(\.clientPort) == earlier.map(\.clientPort), "\(now.map(\.clientPort)) \(earlier.map(\.clientPort))")
+    }
+    @Test func aFixedPortIsKeptOnlyOnceItsForwardIsOpenAndCanBeGivenUp() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        let admin = try #require(try w.s.m.load("demo").forwards?.first { $0.guestPort == 29000 }?.clientPort)
+        // The port that this instance's forward of another guest port holds is not free for this one.
+        #expect(Shared.kind { _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: admin]) } == .state)
+        #expect(try w.s.m.load("demo").fixedPorts == nil)
+        // A forward that fails to come up leaves the earlier choice in place.
+        let free = try #require(Network.freeLoopbackPort(in: 33000...33999))
+        w.s.m.spawnForward = { _, _ in throw UTMError("ssh could not be started") }
+        #expect(Shared.kind { _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: free]) } != nil)
+        #expect(try w.s.m.load("demo").fixedPorts == nil)
+        w.s.m.spawnForward = { [unowned w] _, args in w.spawned.append(args); return try CopyManager.spawnDetached("/bin/sleep", ["60"]) }
+        _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: free])
+        #expect(try w.s.m.load("demo").fixedPorts == ["28080": free])
+        // Its own forward of the same guest port holds the port: the same choice again is no conflict.
+        _ = try w.s.m.start("demo", waitSeconds: 5, ports: [28080: free])
+        // And the choice can be given up.
+        _ = try w.s.m.start("demo", waitSeconds: 5, ports: [:])
+        #expect(try w.s.m.load("demo").fixedPorts == nil)
+        // Chosen afresh: the guest port's own number again, not the one that was fixed.
+        #expect(try w.s.m.load("demo").forwards?.first { $0.guestPort == 28080 }?.clientPort == 28080)
+    }
+    @Test func withoutAutostartAnUbuntuGuestsContainersAreStoppedBeforeItGoesDown() throws {
+        let w = try World()
+        var r = try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        _ = try w.s.m.stop("demo")
+        #expect(!w.s.guest.commands.contains { $0.contains("docker compose stop") })
+        // The same record as an Ubuntu instance without autostart.
+        r = try w.s.m.load("demo")
+        var plan = try #require(r.plan); plan.autostart = false
+        r.plan = plan; r.guest = .ubuntu; r.sshPort = 2222
+        #expect(r.kind == .ubuntu && r.plan?.startsAtBoot == false)
+        w.s.vm.machines[r.id]?.status = "started"
+        try w.s.m.save(r)
+        _ = try? w.s.m.stop("demo")
+        // Stopped by name first; whatever asks the guest to go down comes after it.
+        let stop = try #require(w.s.guest.commands.firstIndex { $0.contains("docker compose stop") })
+        #expect(stop < w.s.guest.commands.count - 1 && w.s.guest.commands[(stop + 1)...].contains { $0 == "sync" })
+    }
     @Test func aSecretPortValueIsNotRepeatedInTheError() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let app = try recipe(.macos, env: Self.env, in: dir).app

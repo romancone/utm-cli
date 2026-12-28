@@ -36,7 +36,8 @@ Instances
                                                boots, waits for SSH, hands the application to the guest, forwards
                                                each of its interfaces to this Mac's loopback and prints the
                                                addresses; run again to reopen a missing forward. --port fixes the
-                                               local port of a guest port; --no-app leaves the application for later
+                                               local port of a guest port, --auto-ports lets them be chosen again;
+                                               --no-app leaves the application for later
   utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, settings,
                                                interfaces with their addresses, guide
   utm-cli stop <name> [--force]                asks the guest to shut down; --force may cut its power if it does not
