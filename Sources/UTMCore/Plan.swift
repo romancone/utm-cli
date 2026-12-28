@@ -39,7 +39,7 @@ public struct LaunchPlan: Codable, Equatable {
     public var identityDigest: String { var p = self; p.settings = [:]; p.secrets = nil; p.autostart = nil; return p.digest }
     /// The environment file the guest's workload gets, or nil for a bare guest: the effective settings without
     /// the interface metadata.
-    public func environment() throws -> EnvFile? { try application?.workloadEnvironment(overrides: publicSettings) }
+    public func environment() throws -> EnvFile? { try application?.workloadEnvironment(overrides: publicSettings, withheld: secrets ?? []) }
     public var startsAtBoot: Bool { autostart ?? true }
 }
 
@@ -62,6 +62,7 @@ public enum Planner {
             guard c.verdict != .incompatible else { throw UTMError(.incompatible, "\(c.reason). \(c.remedy.map { "Remedy: \($0)" } ?? "")") }
             // A caller of the library is held to the same rule as the command line: no value for a marked name.
             try LaunchInputs.refuseSecretValues(settings: settings, secrets: secrets)
+            try application.refuseSecretPorts(secrets)
             _ = try application.environment(overrides: settings)
             _ = try application.interfaces(overrides: settings)
         } else if !settings.isEmpty || !secrets.isEmpty {

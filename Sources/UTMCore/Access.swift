@@ -249,7 +249,14 @@ public enum AccessPolicy {
         \(ports.map { "  LocalForward 127.0.0.1:\($0) 127.0.0.1:\($0)" }.joined(separator: "\n"))
 
         """
-        let application = ports.isEmpty ? "" : """
+        // An application that nothing starts is started by the user, whether or not it has interfaces to forward.
+        let manual = p.autostart || !ports.isEmpty ? "" : """
+
+        The application in the guest does not start by itself. After  ssh -F ssh_config \(n)-control start  start it in the guest and leave that running:
+          ssh -F ssh_config -t \(n) \(ShellQuote.quote(CopyManager.manualStart(p.guest)))
+
+        """
+        let application = ports.isEmpty ? manual : """
 
         The application in the guest. Its ports are private to the guest; they are reached through SSH only.
           1. ssh -F ssh_config \(n)-control start      start the VM\(p.autostart ? "; the guest starts the application" : "")

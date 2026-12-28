@@ -110,6 +110,25 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         #expect(carried.settings == ["PORT": "8090"] && carried.secrets == ["API_KEY"])
         #expect(CopyManager.carried(from: forged, to: mise, changes: ["API_KEY": nil]).secrets.isEmpty)
     }
+    @Test func aMarkedNameIsWithheldFromTheGuestEvenWhenTheRecipeHasADefaultForIt() throws {
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let s = try InstancesWithAnApplication.Setup()
+        let app = try recipe(.macos, env: "# the token\nTOKEN=recipe-default\nPORT=8080\nUTM_VAR_API={PORT}/v1\n", in: dir).app
+        let inputs = try LaunchInputs.prepare(application: app, secrets: ["TOKEN"])
+        let plan = try Planner.plan(name: "demo", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: app, settings: inputs.settings, secrets: inputs.secrets, hostCores: 8, hostMemoryMiB: 16384)
+        let handed = try #require(try plan.environment())
+        // No line for the name at all: not the default either. Everything else stays as the recipe wrote it.
+        #expect(handed.value("TOKEN") == nil && !handed.text.contains("recipe-default") && handed.value("PORT") == "8080" && handed.text.contains("# the token"))
+        #expect(inputs.notes[0].contains("not even the recipe's default"))
+        // The same recipe without the mark hands its default over as before.
+        #expect(try app.workloadEnvironment(overrides: [:]).value("TOKEN") == "recipe-default")
+        // A setting that holds an interface's port cannot be marked: its port is shown and forwarded.
+        for attempt in [{ _ = try LaunchInputs.prepare(application: app, secrets: ["PORT"]) },
+                        { _ = try Planner.plan(name: "demo", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: app, secrets: ["PORT"], hostCores: 8, hostMemoryMiB: 16384) }] as [() throws -> Void] {
+            do { try attempt(); Issue.record("a port setting was marked as secret") }
+            catch let e as UTMError { #expect(e.kind == .invalidInput && e.message.contains("PORT") && e.message.contains("API")) }
+        }
+    }
     @Test func aBareGuestTakesNoSecretMark() throws {
         let s = try InstancesWithAnApplication.Setup()
         #expect(Shared.kind { _ = try Planner.plan(name: "bare", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), secrets: ["TOKEN"], hostCores: 8, hostMemoryMiB: 16384) } == .invalidInput)
@@ -186,6 +205,9 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(runtime: "Docker Compose")).verdict == .untested)
         #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(backend: "vulkan-venus")).verdict == .untested)
         #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(inputs: [:])).verdict == .untested)
+        // A record that names only some inputs matches every base with those: it is not an exact match.
+        let partial = Compatibility.evaluate(base: base, application: tested, tested: changed(inputs: ["restore_build": "26C62"]))
+        #expect(partial.verdict == .untested && partial.reason.contains("does not name the restore_sha256"))
         #expect(Compatibility.evaluate(base: base, application: tested, tested: evidence).verdict == .verified)
     }
     @Test func theCatalogsRecordsAreReadStrictlyAndAMissingFileIsNoEvidence() throws {
@@ -433,6 +455,10 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let interfaces = try recipe(.macos, env: "PORT=1\nUTM_VAR_API={PORT}/v1\nUTM_VAR_EVENTS=ws://{PORT}/events\nUTM_VAR_RAW=tcp://{PORT}\n", in: dir).app.interfaces(overrides: [:])
         try InterfaceProbe.validate(checks: ["API": "/models"], interfaces: interfaces)
+        // One separator between the address and the check, whatever the declared path ends with.
+        #expect(InterfaceProbe.checked("http://127.0.0.1:8080/", "/health") == "http://127.0.0.1:8080/health")
+        #expect(InterfaceProbe.checked("http://127.0.0.1:8080/v1", "/models") == "http://127.0.0.1:8080/v1/models" && InterfaceProbe.checked("http://127.0.0.1:8080/v1/", "/models") == "http://127.0.0.1:8080/v1/models")
+        #expect(InterfaceProbe.checked("http://127.0.0.1:8080/", nil) == "http://127.0.0.1:8080/")
         for bad in [["OTHER": "/x"], ["API": "models"], ["API": "/a b"], ["EVENTS": "/x"], ["RAW": "/x"]] { #expect(Shared.kind { try InterfaceProbe.validate(checks: bad, interfaces: interfaces) } == .invalidInput, "\(bad)") }
     }
     @Test func eachInterfaceIsReportedOnItsOwn() throws {
@@ -451,6 +477,12 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         w.statuses = ["/v1/models": "200", "/": "415"]
         c = try #require(try w.s.m.start("demo", waitSeconds: 5, checks: ["API": "/models"]).connections)
         #expect(c.map(\.state) == [.verified, .reachable, .reachable] && c[0].detail.contains("/models"))
+        // A check under an address that ends with a slash asks one path, not `//props`.
+        w.statuses = ["/v1": "404", ":28080/props": "200", "/": "415"]
+        c = try #require(try w.s.m.start("demo", waitSeconds: 5, checks: ["UI": "/props"]).connections)
+        #expect(c.map(\.state) == [.reachable, .verified, .reachable] && w.asked.contains { $0.last?.hasSuffix(":28080/props") == true } && !w.asked.contains { $0.last?.contains("//props") == true })
+        w.statuses = ["/v1/models": "200", "/": "415"]
+        _ = try w.s.m.start("demo", waitSeconds: 5, checks: ["API": "/models"])
         #expect(try w.s.m.load("demo").checks == ["API": "/models"] && w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
         // The check is kept: a later look uses it, and a check that does not pass is a failure, not a doubt.
         w.statuses = ["/v1/models": "404", "/": "200"]
@@ -531,6 +563,11 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         // A tcp interface can be reached and never verified.
         do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app), base: w.s.base, applicationFolder: r.folder); Issue.record("a plan with a tcp interface was taken") }
         catch let e as UTMError { #expect(e.kind == .notPermitted && e.message.contains("ADMIN") && e.message.contains("nothing was changed")) }
+        // Without autostart nothing would run that could be verified: the original is not given up for that.
+        let manual = try Planner.plan(name: "next", base: w.s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: web.app, settings: ["PORT": "28097"], autostart: false, resources: Resources(cpuCores: 2, memoryMiB: 8192), hostCores: 8, hostMemoryMiB: 16384)
+        do { _ = try w.s.m.replace("demo", plan: manual, base: w.s.base, applicationFolder: web.folder); Issue.record("an unverifiable manual-start replacement was taken") }
+        catch let e as UTMError { #expect(e.kind == .notPermitted && e.message.contains("autostart off") && e.message.contains("nothing was changed")) }
+        #expect(!Files.exists(w.s.m.directory("next")))
         // A drive that is neither the base's nor the first-boot seed: data attached from outside.
         let config = try w.s.vm.registeredBundle(old.id).appendingPathComponent("config.plist")
         var plist = try #require(try PropertyListSerialization.propertyList(from: try Data(contentsOf: config), format: nil) as? [String: Any])
@@ -543,6 +580,48 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         // Nothing was made, stopped or removed either time.
         #expect(w.s.vm.imports == imports && !Files.exists(w.s.m.directory("next")) && w.s.vm.machines[old.id]?.status == "started" && w.s.vm.deleted.isEmpty)
         #expect(try w.s.m.attachedDrives(try w.s.m.load("demo")).map(\.image) == ["external-data.img"])
+    }
+    @Test func noOtherOperationGetsAtTheReplacementWhileItIsBeingMadeCheckedOrRolledBack() throws {
+        let w = try World()
+        let r = try recipe(.macos, env: Self.web, in: w.dir)
+        let old = try w.create("demo", r)
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        // From the moment its machine exists to the end of the replacement, a second operation on the new name is refused.
+        var refused: [String] = []
+        func attempt(_ step: String) {
+            guard (try? w.s.m.load("next")) != nil else { return }
+            for (what, call) in [("start", { _ = try w.s.m.start("next", waitSeconds: 1) }), ("stop", { _ = try w.s.m.stop("next") }), ("remove", { try w.s.m.remove("next") })] as [(String, () throws -> Void)] {
+                do { try call(); refused.append("\(step): \(what) went through") } catch let e as UTMError { refused.append(e.kind == .state && e.message.contains("another operation") ? "refused" : "\(step): \(what): \(e.message)") } catch { refused.append("\(step): \(error)") }
+            }
+        }
+        let earlier = w.s.m.checkpoint
+        w.s.m.checkpoint = { step in try earlier(step); if step == "imported" { attempt("after import") } }
+        var probed = false
+        w.onProbe = { if !probed { probed = true; attempt("while it is checked") } }
+        w.statuses = [":28098/v1": "000", ":28098/": "000"]
+        let afterStop = w.s.m.afterStop
+        w.s.m.afterStop = { name in afterStop(name); if name == "next" { attempt("in the rollback, between its stop and its removal") } }
+        #expect(Shared.kind { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28098"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0) } == .guest)
+        #expect(refused.count == 9 && refused.allSatisfy { $0 == "refused" }, "\(refused)")
+        #expect(w.s.vm.machines[old.id]?.status == "started" && w.s.vm.machines.count == 1 && !Files.exists(w.s.m.directory("next")))
+        // Afterwards the name is free again.
+        #expect(Shared.kind { try w.s.m.remove("next") } != .state)
+    }
+    @Test func aForwardThatDoesNotEndStaysRecorded() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: Self.web, in: w.dir))
+        // The forwards are processes that ignore the request to end.
+        w.s.m.spawnForward = { _, _ in try CopyManager.spawnDetached("/bin/sh", ["-c", "trap '' TERM; while :; do sleep 1; done"]) }
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        let open = try #require(try w.s.m.load("demo").forwards)
+        do { _ = try w.s.m.stop("demo"); Issue.record("a stop lost the record of forwards that still run") }
+        catch let e as UTMError { #expect(e.kind == .state && e.message.contains("did not end") && e.message.contains("still recorded")) }
+        #expect(try w.s.m.load("demo").forwards?.map(\.process.pid) == open.map(\.process.pid))
+        // Once they are gone, the same stop goes through and the record is cleared.
+        for f in open { _ = kill(f.process.pid, SIGKILL) }
+        usleep(400_000)
+        _ = try w.s.m.stop("demo")
+        #expect(try w.s.m.load("demo").forwards == nil)
     }
     @Test func theOriginalIsNotStartedBesideAReplacementThatCannotBeConfirmedStopped() throws {
         let w = try World()
@@ -613,6 +692,13 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let g = Grant(fingerprint: "SHA256:A", key: "ssh-ed25519 AAAA", label: "t", instance: "demo", instanceID: made.id, created: "2026-12-28T00:00:00Z", expires: nil, ended: nil, reason: nil, relayPort: 42600)
         let text = AccessPolicy.profile(.init(grant: g, user: "me", route: ("203.0.113.7", 7777), endpointKey: "k", guestKeys: ["k"], guestUser: "vmuser", guest: .macos, interfaces: try plan.interfaces(), autostart: false))["README.txt"]!
         #expect(text.contains("does not start by itself") && text.contains("mise run start") && !text.contains("the guest starts the application"))
+        // The base's lock is taken by the manual command too, so a second start is refused while one runs.
+        #expect(text.contains("lockf -k -t 0 ~/.local/share/utm-base/app.lock"))
+        // A recipe without interfaces has nothing to forward, and its profile still says how to start the application.
+        let bare = AccessPolicy.profile(.init(grant: g, user: "me", route: ("203.0.113.7", 7777), endpointKey: "k", guestKeys: ["k"], guestUser: "vmuser", guest: .macos, interfaces: [], autostart: false))
+        #expect(bare["README.txt"]!.contains("does not start by itself") && bare["README.txt"]!.contains("mise run start") && !bare["ssh_config"]!.contains("-app"))
+        let auto = AccessPolicy.profile(.init(grant: g, user: "me", route: ("203.0.113.7", 7777), endpointKey: "k", guestKeys: ["k"], guestUser: "vmuser", guest: .macos, interfaces: [], autostart: true))
+        #expect(!auto["README.txt"]!.contains("does not start by itself"))
         #expect(w.s.guest.commands.contains { $0.contains("utm-app-select") && $0.hasSuffix("--no-start") })
         #expect(Shared.kind { _ = try Planner.plan(name: "bare", base: w.s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), autostart: false, hostCores: 8, hostMemoryMiB: 16384) } == .invalidInput)
     }

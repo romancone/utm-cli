@@ -76,10 +76,19 @@ public extension ApplicationRecipe {
             return Interface(name: d.name, scheme: d.scheme, path: d.path, guestPort: port)
         }
     }
-    /// The environment file the workload gets: the effective settings without the interface metadata.
-    func workloadEnvironment(overrides: [String: String]) throws -> EnvFile {
+    /// The environment file the workload gets: the effective settings without the interface metadata, and
+    /// without any assignment of a name in `withheld`. A name marked as secret is withheld whole: not even the
+    /// recipe's default for it is handed to the guest, where the user sets it.
+    func workloadEnvironment(overrides: [String: String], withheld: [String] = []) throws -> EnvFile {
         let lines = try environment(overrides: overrides).text.split(separator: "\n", omittingEmptySubsequences: false)
-        return EnvFile(text: lines.filter { line in EnvFile.assignment(line).map { !InterfaceDeclaration.isMetadata($0.key) } ?? true }.joined(separator: "\n"))
+        return EnvFile(text: lines.filter { line in EnvFile.assignment(line).map { !InterfaceDeclaration.isMetadata($0.key) && !withheld.contains($0.key) } ?? true }.joined(separator: "\n"))
+    }
+    /// A setting that holds the port of an interface cannot be marked as secret: the port is shown in every
+    /// address and is what the forward goes to.
+    func refuseSecretPorts(_ secrets: [String]) throws {
+        if let d = try interfaceDeclarations().first(where: { secrets.contains($0.portVariable) }) {
+            throw UTMError(.invalidInput, "\(d.portVariable) holds the port of the interface \(d.name), which is shown in its address and forwarded: it cannot be marked as secret", code: 2)
+        }
     }
 }
 
@@ -97,7 +106,7 @@ public struct LaunchInputs: Equatable {
 
     /// What every caller is told about a marked name before anything is submitted.
     public static func secretNote(_ names: [String]) -> String {
-        "secret \(names.joined(separator: ", ")): no value is taken, kept or delivered by this program. Set \(names.count == 1 ? "it" : "them") inside the VM over SSH with the application's own tools; the application guide says how. Whoever owns this Mac can read everything in the VM, and the VM or the application may keep a credential on its disk after you entered it"
+        "secret \(names.joined(separator: ", ")): no value is taken, kept or delivered by this program, not even the recipe's default: the application's environment file in the VM has no line for \(names.count == 1 ? "it" : "them"). Set \(names.count == 1 ? "it" : "them") inside the VM over SSH with the application's own tools; the application guide says how. Whoever owns this Mac can read everything in the VM, and the VM or the application may keep a credential on its disk after you entered it"
     }
     /// Refuses a value for a marked name. The value is never repeated.
     public static func refuseSecretValues(settings: [String: String], secrets: [String], given how: String = "a value") throws {
@@ -126,6 +135,7 @@ public struct LaunchInputs: Equatable {
             }
             settings[e.key] = e.value
         }
+        try application.refuseSecretPorts(marked)
         _ = try application.environment(overrides: settings)
         _ = try application.interfaces(overrides: settings)
         return LaunchInputs(settings: settings, secrets: marked, notes: marked.isEmpty ? [] : [secretNote(marked)])
@@ -168,7 +178,8 @@ public struct Compatibility: Equatable, Codable {
             if Dictionary(uniqueKeysWithValues: application.files.map { ($0.name, $0.sha256) }) != applicationFiles { out.append("the files of \(application.id) are not the tested ones") }
             if base.pin.id != self.base { out.append("the base is \(base.pin.id)") }
             let mine = base.pin.inputs
-            if baseInputs.isEmpty { out.append("the record names no input of the base") }
+            // A record that leaves an input out has not shown that input to be the same: it is no exact match.
+            for k in BasePin.requiredInputs(base.guest) where baseInputs[k] == nil { out.append("the record does not name the \(k) of the base it was run on") }
             for (k, v) in baseInputs.sorted(by: { $0.key < $1.key }) where mine[k] != v { out.append(mine[k] == nil ? "the base in hand does not show its \(k)" : "the \(k) of the base differs") }
             if base.guest.runtime != runtime { out.append("the runtime is \(base.guest.runtime)") }
             if base.guest.computeBackend != backend { out.append("the guest's GPU path is \(base.guest.computeBackend)") }
@@ -203,6 +214,10 @@ public struct Compatibility: Equatable, Codable {
 }
 
 public extension BasePin {
+    /// The inputs that together say what a base of that guest was made from. A test record must name them all.
+    static func requiredInputs(_ guest: GuestKind) -> [String] {
+        guest == .ubuntu ? ["source_sha256", "cloud_init_sha256"] : ["restore_build", "restore_sha256", "builder_commit", "build_config_sha256"]
+    }
     /// What this base was made from, as far as its pin says, by name. These are the values a test record is
     /// compared with.
     var inputs: [String: String] {
@@ -265,6 +280,11 @@ public enum InterfaceProbe {
             guard i.scheme == "http" || i.scheme == "https" else { throw UTMError(.invalidInput, "a check is an HTTP request; the interface \(name) is \(i.scheme)", code: 2) }
             guard path.hasPrefix("/"), !path.contains(where: { $0.isWhitespace }) else { throw UTMError(.invalidInput, "the check of \(name) is a path that starts with /, added to the interface's address: \(path)", code: 2) }
         }
+    }
+    /// The address a check asks: the interface's address and the path, joined by one separator.
+    public static func checked(_ address: String, _ check: String?) -> String {
+        guard let check else { return address }
+        return (address.hasSuffix("/") ? String(address.dropLast()) : address) + check
     }
     /// The state an HTTP status stands for. `check` is the caller's path, when the request was the caller's.
     public static func http(status: Int, path: String, check: String?) -> (state: Connection.State, detail: String) {

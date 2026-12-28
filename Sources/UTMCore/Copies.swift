@@ -264,6 +264,16 @@ public final class CopyManager {
     /// inputs under the same name are refused. It never makes a second machine or a second identity for a name.
     @discardableResult
     public func create(plan: LaunchPlan, base verified: VerifiedBase, options: CreateOptions = CreateOptions()) throws -> CopyRecord {
+        guard Names.valid(plan.name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(plan.name)", code: 2) }
+        try Files.makeDirectory(data.instances)
+        // The name's lock is held from before the name is reserved to the end, so a removal or a second creation
+        // of the same name cannot run beside this one.
+        let lock = try lockName(plan.name)
+        defer { unlockName(lock) }
+        return try createLocked(plan: plan, base: verified, options: options)
+    }
+    /// The same for a caller that holds the name's lock.
+    func createLocked(plan: LaunchPlan, base verified: VerifiedBase, options: CreateOptions) throws -> CopyRecord {
         let name = plan.name, guest = plan.guest
         guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
         guard verified.guest == guest, verified.pin == plan.base, verified.treeSHA256 == plan.baseTreeSHA256 else { throw UTMError(.conflictingInputs, "the plan of \(name) was made for another base than \(verified.bundle)") }
@@ -277,10 +287,6 @@ public final class CopyManager {
 
         try Files.makeDirectory(data.instances)
         let folder = directory(name)
-        // The name's lock is held from before the name is reserved to the end, so a removal or a second creation
-        // of the same name cannot run beside this one.
-        let lock = try lockName(name)
-        defer { unlockName(lock) }
         // The name is reserved by creating its folder, which only one caller can do. A folder that is there
         // already is another instance, unless its record says its creation was never finished.
         var reservedNow = mkdir(folder.path, 0o700) == 0
@@ -594,7 +600,7 @@ public final class CopyManager {
         let began = Date()
         if !alreadyRunning {
             // A forward recorded for an earlier run leads nowhere once the machine has stopped, however it stopped.
-            if r.forwards != nil { closeForwards(&r); try save(r) }
+            if r.forwards != nil { try closeForwards(&r); try save(r) }
             // Before every boot: the identity this instance was given is still its own alone, no other
             // instance's identity is unknown, and the machine the adapter holds still has exactly that identity.
             if let why = Identities.refusal(r.binding, base: r.baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "\(name) is not started: \(why)") }
@@ -629,7 +635,7 @@ public final class CopyManager {
             let earlier = r.fixedPorts
             if let ports { r.fixedPorts = ports.isEmpty ? nil : Dictionary(uniqueKeysWithValues: ports.map { (String($0.key), $0.value) }) }
             // Giving the fixed ports up means choosing afresh: the forwards are opened anew and no earlier number is preferred.
-            if ports?.isEmpty == true { closeForwards(&r); r.lastPorts = nil }
+            if ports?.isEmpty == true { try closeForwards(&r); r.lastPorts = nil }
             do { try openForwards(&r, session: session) }
             catch { r.fixedPorts = earlier; try? save(r); throw error }
             if let checks { r.checks = checks.isEmpty ? nil : checks; try save(r) }
@@ -666,7 +672,13 @@ public final class CopyManager {
         for f in r.forwards ?? [] {
             let stays = wanted.contains(f.guestPort) && (fixed[f.guestPort] ?? f.clientPort) == f.clientPort && !kept.contains { $0.guestPort == f.guestPort }
                 && f.process.isAlive(runner: runner) && Network.portOpen("127.0.0.1", f.clientPort, timeout: 1, runner: runner)
-            if stays { kept.append(f) } else if f.process.stop(runner: runner) { for _ in 0..<20 where f.process.isAlive(runner: runner) { sleep(0.25) } }
+            if stays { kept.append(f) } else if f.process.stop(runner: runner) {
+                for _ in 0..<20 where f.process.isAlive(runner: runner) { sleep(0.25) }
+                // One that does not end keeps its record: nothing else says whose process it is.
+                guard !f.process.isAlive(runner: runner) else {
+                    throw UTMError(.state, "the earlier forward of \(r.name) on 127.0.0.1:\(f.clientPort) (process \(f.process.pid)) did not end; it is still recorded and no new one is opened beside it")
+                }
+            }
         }
         r.forwards = kept.isEmpty ? nil : kept; r.lastPorts = before.isEmpty ? nil : before; try save(r)
         let missing = wanted.filter { g in !kept.contains { $0.guestPort == g } }
@@ -690,13 +702,20 @@ public final class CopyManager {
             do { try save(r) } catch { process.stop(runner: runner); throw error }
         }
     }
-    /// Ends every recorded forward of the application's interfaces.
-    func closeForwards(_ r: inout CopyRecord) {
+    /// Ends every recorded forward of the application's interfaces. A forward whose process does not end stays
+    /// recorded, so it can still be closed later, and is an error: its port is not free and its record is the
+    /// only thing that says whose process it is.
+    func closeForwards(_ r: inout CopyRecord) throws {
         if let open = r.forwards, !open.isEmpty { r.lastPorts = Dictionary(open.map { ($0.guestPort, $0.clientPort) }, uniquingKeysWith: { first, _ in first }) }
         let signalled = (r.forwards ?? []).filter { $0.process.stop(runner: runner) }
         // Their ports are free only once the processes have ended; a start that follows wants the same ports.
         for _ in 0..<20 where signalled.contains(where: { $0.process.isAlive(runner: runner) }) { sleep(0.25) }
-        r.forwards = nil
+        let alive = signalled.filter { $0.process.isAlive(runner: runner) }
+        r.forwards = alive.isEmpty ? nil : alive
+        guard alive.isEmpty else {
+            try save(r)
+            throw UTMError(.state, "the forward\(alive.count == 1 ? "" : "s") of \(r.name) on \(alive.map { "127.0.0.1:\($0.clientPort) (process \($0.process.pid))" }.joined(separator: ", ")) did not end; \(alive.count == 1 ? "it is" : "they are") still recorded")
+        }
     }
     /// Each declared interface as it is right now: whether the guest listens, whether a forward is up, and what
     /// a request from this Mac showed. Each is asked on its own; one that fails does not hide another. Reaching
@@ -726,7 +745,7 @@ public final class CopyManager {
                 return made(address, f.clientPort, got.state, got.detail)
             default:
                 let check = r.checks?[i.name]
-                let got = InterfaceProbe.http(status: status(address + (check ?? "")), path: i.path, check: check)
+                let got = InterfaceProbe.http(status: status(InterfaceProbe.checked(address, check)), path: i.path, check: check)
                 return made(address, f.clientPort, got.state, got.detail)
             }
         }
@@ -792,7 +811,7 @@ public final class CopyManager {
     }
     func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
-        try closeTunnel(&r); closeForwards(&r); try save(r)
+        try closeTunnel(&r); try closeForwards(&r); try save(r)
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         guard info.status != "stopped" else { return .alreadyStopped }
         let began = Date()
@@ -940,9 +959,11 @@ public final class CopyManager {
     }
     /// The command that starts a prepared application in its guest when autostart is off. In a macOS guest the
     /// selection is marked as not to be started, which the base's own starter honours, so the recipe's start task
-    /// is run directly; it stays in the foreground.
+    /// is run directly, under the same lock the base's starter holds: a second start is refused while one runs.
+    /// It stays in the foreground.
     public static func manualStart(_ guest: GuestKind) -> String {
-        guest == .ubuntu ? "cd ~/.local/share/utm-cli/application && docker compose start" : "cd -P ~/.local/share/utm-base/current && mise run start"
+        guest == .ubuntu ? "cd ~/.local/share/utm-cli/application && docker compose start"
+            : "cd -P ~/.local/share/utm-base/current && lockf -k -t 0 ~/.local/share/utm-base/app.lock sh -c 'if [ -f start-command ]; then exec mise exec -- /bin/sh ./start-command; else exec mise run start; fi'"
     }
     /// What marks a hand-over made for a manual start. It names how that is done, so a guest prepared the earlier
     /// way is prepared again.
@@ -1040,13 +1061,24 @@ public final class CopyManager {
             let interfaces = try plan.interfaces()
             let wanted = try checks ?? (earlier.checks ?? [:]).filter { c in interfaces.contains { $0.name == c.key && ($0.scheme == "http" || $0.scheme == "https") } }
             try InterfaceProbe.validate(checks: wanted, interfaces: interfaces)
-            if plan.startsAtBoot, let blind = interfaces.first(where: { $0.scheme == "tcp" }) {
+            if let blind = interfaces.first(where: { $0.scheme == "tcp" }) {
                 throw UTMError(.notPermitted, "the interface \(blind.name) is a tcp port, which this program can reach but not verify, so it could not verify the replacement: \(old) is not replaced and nothing was changed")
+            }
+            // Without autostart nothing runs in the new instance that could be verified, and an original must
+            // not go for a replacement nobody has seen work.
+            guard plan.application == nil || plan.startsAtBoot else {
+                throw UTMError(.notPermitted, "with autostart off the application of \(plan.name) would not be running, so the replacement could not be verified: \(old) is not replaced and nothing was changed. Make the new VM with utm-cli create --no-autostart, start and check its application yourself, then remove \(old) with utm-cli remove")
             }
             let wasRunning = try ownedMachine(earlier)?.status == "started"
             var o = options; o.existingIsError = true
+            // The replacement's name is held from before it exists until this operation ends, whichever way: no
+            // other operation can start it while the original still runs, or between its stop and its removal
+            // in a rollback, or before the original is gone.
+            guard Names.valid(plan.name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(plan.name)", code: 2) }
+            let held = try lockName(plan.name)
+            defer { unlockName(held) }
             // Prepared while the old instance still serves: nothing of it is touched yet.
-            let created = try create(plan: plan, base: base, options: o)
+            let created = try createLocked(plan: plan, base: base, options: o)
             /// Whether the replacement's machine is seen stopped or gone. Anything else, a failed listing included, is "not confirmed".
             func replacementIsDown() -> Bool {
                 guard let machines = try? vm.list() else { return false }
@@ -1054,10 +1086,10 @@ public final class CopyManager {
             }
             func undo(_ why: Error) -> Error {
                 var notes: [String] = []
-                do { _ = try stop(plan.name, allowForce: true) } catch { if !replacementIsDown() { notes.append("stopping the replacement \(plan.name) failed (\(error))") } }
+                do { _ = try stopLocked(plan.name, allowForce: true); afterStop(plan.name) } catch { if !replacementIsDown() { notes.append("stopping the replacement \(plan.name) failed (\(error))") } }
                 let down = replacementIsDown()
                 if down {
-                    do { try remove(plan.name); notes.append("the replacement \(plan.name) was removed") }
+                    do { try removeLocked(plan.name); notes.append("the replacement \(plan.name) was removed") }
                     catch { notes.append("the replacement \(plan.name) is stopped but could not be removed (\(error)); remove it with: utm-cli remove \(plan.name)") }
                 }
                 if !wasRunning { notes.append("\(old) is kept, stopped as it was") }
@@ -1073,15 +1105,15 @@ public final class CopyManager {
             }
             var verified: StartResult?
             do {
-                if let applicationFolder { try keepApplication(plan.name, from: applicationFolder) }
+                if let applicationFolder { try keepApplicationLocked(plan.name, from: applicationFolder) }
                 try verifyOld()
                 _ = try stopLocked(old, allowForce: false)
                 afterStop(old)
-                let started = try start(plan.name, show: show, checks: wanted, readySeconds: readySeconds)
+                let started = try startLocked(plan.name, show: show, waitSeconds: 420, application: true, checks: wanted, readySeconds: readySeconds)
                 if plan.application != nil {
                     guard try ready(plan.name).applied != nil else { throw UTMError(.guest, "the application of \(plan.name) was not handed to its guest") }
                     // Every interface, each on its own: one that works does not stand for another that does not.
-                    if plan.startsAtBoot, let failed = started.connections?.first(where: { !$0.ready }) {
+                    if let failed = started.connections?.first(where: { !$0.ready }) {
                         let rest = (started.connections ?? []).filter { $0.name != failed.name }.map { "\($0.name) \($0.state.rawValue)" }
                         throw UTMError(.guest, "the replacement \(plan.name) started, but its interface \(failed.name) is not verified after \(readySeconds) s: \(failed.detail)\(rest.isEmpty ? "" : " (\(rest.joined(separator: ", ")))")\(failed.state == .reachable ? ". A replacement is kept only when every interface is seen to work: name a check for \(failed.name), as the application guide gives it" : "")")
                     }
@@ -1094,8 +1126,9 @@ public final class CopyManager {
             // instance's name is held, so no other operation can stop or remove it before the old one is gone,
             // and what is under that name now must be the machine that was created and checked above: the same
             // identifier, hardware identity and first boot, still running, still registered with that identity.
+            var oldMachineGone = false
             do {
-                try exclusively(plan.name) {
+                do {
                     let now = try ready(plan.name)
                     guard now.id == created.id, now.identity.same(as: created.identity), now.instanceID == created.instanceID, now.created == created.created, now.firstBoot != nil else {
                         throw UTMError(.identityConflict, "what is named \(plan.name) now is not the machine that was verified as the replacement")
@@ -1104,12 +1137,15 @@ public final class CopyManager {
                     try verifyRegistered(now)
                     var r = try ready(old)
                     try verifyOld()
-                    try closeTunnel(&r); closeForwards(&r); try save(r)
-                    try discard(r)
+                    try closeTunnel(&r); try closeForwards(&r); try save(r)
+                    do { try discard(r) } catch { oldMachineGone = (try? vm.list())?.contains(where: { $0.id == r.id }) == false; throw error }
                 }
             } catch {
                 let e = error as? UTMError
-                throw UTMError("\(plan.name) was verified, but \(old) was not removed: \(e?.message ?? "\(error)"). \(old) is stopped and kept; check both with utm-cli list, then remove the one you do not want with utm-cli remove", code: e?.code ?? 1, kind: e?.kind ?? .other)
+                // What is left of the old instance is said as it is: its machine may be gone while its folder or its kept identity is not.
+                let left = oldMachineGone ? "the machine of \(old) is deleted, but its removal did not finish; finish it with utm-cli remove \(old)"
+                                          : "\(old) is stopped and kept; check both with utm-cli list, then remove the one you do not want with utm-cli remove"
+                throw UTMError("\(plan.name) was verified, but \(old) was not removed: \(e?.message ?? "\(error)"). \(left)", code: e?.code ?? 1, kind: e?.kind ?? .other)
             }
             return Replacement(start: started, removed: old)
         }
@@ -1148,6 +1184,9 @@ public final class CopyManager {
         guard Names.valid(name) else { throw UTMError("no copy named \(name)") }
         let lock = try lockName(name)
         defer { unlockName(lock) }
+        try removeLocked(name)
+    }
+    func removeLocked(_ name: String) throws {
         guard Files.exists(recordFile(name)) else {
             // No record. An identity kept for the name by a creation that could neither write its record nor
             // release the identity is released here, provided no machine holds it; otherwise there is no such copy.
@@ -1160,7 +1199,7 @@ public final class CopyManager {
             return
         }
         var r = try load(name)
-        try closeTunnel(&r); closeForwards(&r); try save(r)
+        try closeTunnel(&r); try closeForwards(&r); try save(r)
         try discard(r)
     }
 

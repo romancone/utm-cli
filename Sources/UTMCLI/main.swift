@@ -29,6 +29,7 @@ Instances
       --secret NAME            mark a variable as secret. No value is taken for it: giving one with --env or
                                --env-file is refused. utm-cli keeps and delivers no secret; you set it in the
                                VM over SSH with the application's own tools, as the application guide says.
+                               The VM's environment file gets no line for it, not even the recipe's default.
                                The owner of this Mac can read everything in the VM
       --no-autostart           the guest does not start the application at boot
       --cpu-cores <n>, --memory-mib <n>   resources of this instance (default: the base's)
@@ -58,7 +59,8 @@ Instances
                                                then is the old one removed. Settings the new recipe takes are kept.
                                                Every interface of the new VM must be verified, so one whose
                                                address takes no plain request needs --check <interface>=<path>.
-                                               A VM with a drive attached from outside is not replaced
+                                               A VM with a drive attached from outside is not replaced, and
+                                               neither is one whose new plan has autostart off
   utm-cli ssh <name> [command...]
   utm-cli put <name> <file> <path in the guest>
   utm-cli bench <name> --url <url in the guest> --request <file.json> [--warm 5] [--metrics <key>]
