@@ -278,6 +278,8 @@ public final class CopyManager {
         guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
         guard verified.guest == guest, verified.pin == plan.base, verified.treeSHA256 == plan.baseTreeSHA256 else { throw UTMError(.conflictingInputs, "the plan of \(name) was made for another base than \(verified.bundle)") }
         // Before the name is reserved and so before anything is written: a plan is kept in the instance's record.
+        // A plan can be changed after planning, so its markers are checked here again.
+        try LaunchInputs.refuseMalformedSecrets(plan.secrets ?? [])
         try LaunchInputs.refuseSecretValues(settings: plan.settings, secrets: plan.secrets ?? [])
         let base = verified.bundleURL.standardizedFileURL
         guard Files.exists(base.appendingPathComponent("config.plist")) else { throw UTMError(.missingData, "not a UTM bundle: \(base.path)") }

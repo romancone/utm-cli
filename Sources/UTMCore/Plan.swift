@@ -52,6 +52,9 @@ public enum Planner {
                             secrets: [String] = [], autostart: Bool = true, resources: Resources? = nil, firstBoot: FirstBootOptions = FirstBootOptions(), hostCores: Int = ProcessInfo.processInfo.processorCount,
                             hostMemoryMiB: Int = Int(ProcessInfo.processInfo.physicalMemory >> 20)) throws -> LaunchPlan {
         guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
+        // First of all, and for a caller of the library as for the command line: a marker is the bare name of a
+        // variable. A malformed one never gets into a plan or into any message, the ones below included.
+        try LaunchInputs.refuseMalformedSecrets(secrets)
         let guest = base.guest
         if let application {
             guard application.os == guest else {

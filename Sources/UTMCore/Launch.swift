@@ -114,16 +114,31 @@ public struct LaunchInputs: Equatable {
         throw UTMError(.invalidInput, "\(k) is marked as secret and \(how) was given for it. This program delivers no secret: nothing was planned and nothing was kept. Leave the value out and set \(k) inside the VM over SSH after it has started", code: 2)
     }
 
+    /// Refuses a marker that is not the bare name of a variable, before it is put into a plan, a record or any
+    /// output. What was given is never repeated: `NAME=value` is the likely mistake, and anything in a malformed
+    /// marker may be the credential itself. Only a well-formed name in front of an `=` is named, and only the name.
+    public static func refuseMalformedSecrets(_ secrets: [String]) throws {
+        for (index, marker) in secrets.enumerated() {
+            guard !EnvFile.validKey(marker) else {
+                guard !InterfaceDeclaration.isMetadata(marker) else { throw UTMError(.invalidInput, "\(marker) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and is no secret", code: 2) }
+                continue
+            }
+            let which = secrets.count == 1 ? "the secret marker" : "secret marker \(index + 1) of \(secrets.count)"
+            if let eq = marker.firstIndex(of: "="), EnvFile.validKey(String(marker[..<eq])) {
+                let name = String(marker[..<eq])
+                throw UTMError(.invalidInput, "\(which) names \(name) and carries a value after it. A marker is a name alone: this program takes no secret, and the value is not repeated here. Nothing was planned and nothing was kept. Mark it with the name only (--secret \(name)) and set the value inside the VM over SSH. If that value is a real credential, it is now in your shell history", code: 2)
+            }
+            throw UTMError(.invalidInput, "\(which) is not the name of a variable (letters, digits and underscores, not starting with a digit). It is not repeated here, because it may hold a credential. Nothing was planned and nothing was kept", code: 2)
+        }
+    }
+
     /// - Parameters:
     ///   - file: the assignments of `--env-file`, in the file's order.
     ///   - overrides: the `--env KEY=VALUE` pairs, in the order given; a later one wins.
     ///   - secrets: the names marked as secret. None of them may be given a value.
     public static func prepare(application: ApplicationRecipe, file: [(key: String, value: String)] = [], overrides: [(key: String, value: String)] = [], secrets: [String] = []) throws -> LaunchInputs {
+        try refuseMalformedSecrets(secrets)
         let marked = Array(Set(secrets)).sorted()
-        for k in marked {
-            guard EnvFile.validKey(k) else { throw UTMError(.invalidInput, "\(k) is not a variable name", code: 2) }
-            guard !InterfaceDeclaration.isMetadata(k) else { throw UTMError(.invalidInput, "\(k) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and is no secret", code: 2) }
-        }
         // Refused before the value is put anywhere, and by where it came from.
         try refuseSecretValues(settings: Dictionary(file.map { ($0.key, "") }, uniquingKeysWith: { a, _ in a }), secrets: marked, given: "a value in the environment file")
         try refuseSecretValues(settings: Dictionary(overrides.map { ($0.key, "") }, uniquingKeysWith: { a, _ in a }), secrets: marked, given: "a value as an individual override")

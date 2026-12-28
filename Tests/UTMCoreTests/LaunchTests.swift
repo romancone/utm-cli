@@ -129,6 +129,55 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
             catch let e as UTMError { #expect(e.kind == .invalidInput && e.message.contains("PORT") && e.message.contains("API")) }
         }
     }
+    @Test func aMalformedSecretMarkerIsRefusedEverywhereAndNeverRepeated() throws {
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let s = try InstancesWithAnApplication.Setup()
+        let app = try recipe(.macos, env: "PORT=8080\n", in: dir).app
+        let dummy = "dummy-value-021"
+        func plan(_ secrets: [String], application: ApplicationRecipe? = app) throws -> LaunchPlan {
+            try Planner.plan(name: "demo", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: application, secrets: secrets, hostCores: 8, hostMemoryMiB: 16384)
+        }
+        // NAME=value, a value alone, a name with a space, an empty marker: through the command line's path, the
+        // library's planner with and without an application, and a second marker behind a good one.
+        let malformed = ["HF_TOKEN=\(dummy)", "=\(dummy)", "\(dummy)", "HF TOKEN \(dummy)", "1\(dummy)", "HF_TOKEN=\(dummy)=more", ""]
+        for marker in malformed {
+            let attempts: [(String, () throws -> Void)] = [
+                ("prepare", { _ = try LaunchInputs.prepare(application: app, secrets: [marker]) }),
+                ("prepare, second marker", { _ = try LaunchInputs.prepare(application: app, secrets: ["API_KEY", marker]) }),
+                ("plan", { _ = try plan([marker]) }),
+                ("plan, second marker", { _ = try plan(["API_KEY", marker]) }),
+                ("plan of a bare guest", { _ = try plan([marker], application: nil) }),
+            ]
+            for (how, attempt) in attempts {
+                do { try attempt(); Issue.record("\(how) took a malformed marker") }
+                catch let e as UTMError {
+                    #expect(e.kind == .invalidInput && e.code == 2, "\(how)")
+                    #expect(!e.message.contains(dummy) && !"\(e)".contains(dummy) && !String(reflecting: e).contains(dummy), "\(how): the value is in the error")
+                }
+            }
+        }
+        // The name in front of a value is named, so the user sees what to type instead; the value is not.
+        do { _ = try plan(["HF_TOKEN=\(dummy)"]); Issue.record("accepted") }
+        catch let e as UTMError { #expect(e.message.contains("--secret HF_TOKEN") && e.message.contains("not repeated") && !e.message.contains(dummy)) }
+        // A plan whose markers were changed after planning is refused before the name is reserved: no folder, no record.
+        var forged = try plan(["HF_TOKEN"]); forged.secrets = ["HF_TOKEN=\(dummy)"]
+        do { _ = try s.m.create(plan: forged, base: s.base); Issue.record("a forged marker was persisted") }
+        catch let e as UTMError { #expect(e.kind == .invalidInput && !e.message.contains(dummy)) }
+        #expect(!Files.exists(s.m.directory("demo")))
+        // Nothing of the value is anywhere under the data root: not in a record, a registry entry or a lock file.
+        let root = s.m.directory("demo").deletingLastPathComponent()
+        var hits: [String] = []
+        if let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
+            for case let u as URL in e { if let d = try? Data(contentsOf: u), d.range(of: Data(dummy.utf8)) != nil || u.lastPathComponent.contains(dummy) { hits.append(u.path) } }
+        }
+        #expect(hits.isEmpty, "\(hits)")
+        // A well-formed plan as JSON, which is what a record and --json hold: the name, and no value anywhere.
+        let good = try plan(["HF_TOKEN"])
+        let json = String(decoding: try JSONEncoder().encode(good), as: UTF8.self)
+        #expect(json.contains("\"HF_TOKEN\"") && !json.contains(dummy) && good.secrets == ["HF_TOKEN"])
+        // The reserved prefix is still said by name: it holds no value.
+        #expect(Shared.kind { _ = try plan(["UTM_VAR_API"]) } == .invalidInput)
+    }
     @Test func aBareGuestTakesNoSecretMark() throws {
         let s = try InstancesWithAnApplication.Setup()
         #expect(Shared.kind { _ = try Planner.plan(name: "bare", base: s.base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), secrets: ["TOKEN"], hostCores: 8, hostMemoryMiB: 16384) } == .invalidInput)
