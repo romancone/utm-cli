@@ -23,20 +23,30 @@ Instances
                                which needs no catalog
       --app <app>/<revision>   an application of the catalog, e.g. llama.cpp/b13499-r1; without it, a bare guest
       --app-dir <folder>       an application folder of your own: compose.yaml for Ubuntu, mise.toml for macOS
-      --set KEY=VALUE          override one of the application's settings; every other keeps its default
+      --env KEY=VALUE          override one setting of the application; every other keeps the recipe's default.
+                               Order: the recipe's .env.example, then --env-file, then each --env
       --env-file <file>        overrides read from a file of KEY=VALUE lines
+      --secret KEY             the value given for KEY is never shown or put into a printed command
+      --no-autostart           the guest does not start the application at boot
       --cpu-cores <n>, --memory-mib <n>   resources of this instance (default: the base's)
       --key <key.pub>          use this SSH key instead of a new one
       --package-update, --package-upgrade   Ubuntu first boot: refresh the package index, install upgrades (each off)
       run again with the same inputs to finish an interrupted creation
-  utm-cli start <name> [--show] [--no-app]     boots, waits for SSH and hands the application to the guest;
-                                               --no-app leaves the application for a later start
-  utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, benchmark
+  utm-cli start <name> [--port <guest>=<local>]... [--show] [--no-app]
+                                               boots, waits for SSH, hands the application to the guest, forwards
+                                               each of its interfaces to this Mac's loopback and prints the
+                                               addresses; run again to reopen a missing forward. --port fixes the
+                                               local port of a guest port; --no-app leaves the application for later
+  utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, settings,
+                                               interfaces with their addresses, guide
   utm-cli stop <name> [--force]                asks the guest to shut down; --force may cut its power if it does not
   utm-cli restart <name> [--force]             stops, waits for the confirmed stop, starts
   utm-cli remove <name>                        removes a stopped instance and its disk; never its base
   utm-cli list
-  utm-cli configure <name> [--set KEY=VALUE]... [--unset KEY]...
+  utm-cli replace <name> --as <new name> [--app <app>/<revision>] [--env KEY=VALUE]... [--unset KEY]...
+                                               other settings or another recipe revision mean a new VM: it is made,
+                                               the old one is stopped, the new one started and checked, and only
+                                               then is the old one removed. Settings the new recipe takes are kept
   utm-cli ssh <name> [command...]
   utm-cli put <name> <file> <path in the guest>
   utm-cli bench <name> --url <url in the guest> --request <file.json> [--warm 5] [--metrics <key>]
@@ -225,7 +235,8 @@ do {
     case "catalog": try catalogCommand(rest)
     case "base": try baseCommand(rest)
     case "create": try createCommand(rest)
-    case "start", "stop", "restart", "remove", "status", "list", "ssh", "put", "configure": try instanceCommand(argv[0], rest)
+    case "start", "stop", "restart", "remove", "status", "list", "ssh", "put": try instanceCommand(argv[0], rest)
+    case "replace": try replaceCommand(rest)
     case "bench": try benchCommand(rest)
     case "build": try buildCommand(rest)
     case "copy": try copyCommand(rest)

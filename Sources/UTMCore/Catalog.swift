@@ -93,7 +93,8 @@ public struct ApplicationRecipe: Codable, Equatable {
             files.append(File(name: e, sha256: try Digest.sha256(u)))
         }
         let defaults = Files.text(folder.appendingPathComponent(".env.example"))
-        var declared = defaults.map { EnvFile(text: $0).keys } ?? []
+        // The interface metadata is not a setting: it is declared for clients and never overridden.
+        var declared = defaults.map { EnvFile(text: $0).keys.filter { !InterfaceDeclaration.isMetadata($0) } } ?? []
         if os == .ubuntu, let compose = Files.text(folder.appendingPathComponent("compose.yaml")) {
             for v in ApplicationRecipe.interpolated(compose) where !declared.contains(v) { declared.append(v) }
         }
@@ -111,11 +112,18 @@ public struct ApplicationRecipe: Codable, Equatable {
         }
         return out
     }
-    /// The instance's environment file: the defaults with the overrides. An override must name a setting the
-    /// recipe declares, where it declares any.
+    /// Whether the guest's runtime hands a variable the recipe does not name to the workload. mise loads the whole
+    /// environment file into the application's environment. Compose hands a container only what its file
+    /// interpolates, so any other variable would be accepted and then do nothing.
+    public var deliversExtraVariables: Bool { os == .macos }
+    /// The defaults with the overrides, interface metadata included. An override names a setting the recipe
+    /// declares, or a variable of the user's own where the runtime delivers it. Metadata is never overridden.
     public func environment(overrides: [String: String]) throws -> EnvFile {
-        if !declared.isEmpty, let unknown = overrides.keys.sorted().first(where: { !declared.contains($0) }) {
-            throw UTMError(.invalidInput, "\(unknown) is not a setting of \(id); it declares \(declared.joined(separator: ", "))", code: 2)
+        if let reserved = overrides.keys.sorted().first(where: InterfaceDeclaration.isMetadata) {
+            throw UTMError(.invalidInput, "\(reserved) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and cannot be overridden", code: 2)
+        }
+        if !deliversExtraVariables, let unknown = overrides.keys.sorted().first(where: { !declared.contains($0) }) {
+            throw UTMError(.invalidInput, "\(unknown) is not a setting of \(id), and \(os.runtime) would not hand it to the application: its file reads only \(declared.isEmpty ? "no variables" : declared.joined(separator: ", "))", code: 2)
         }
         return try EnvFile(text: defaults ?? "").applying(overrides)
     }

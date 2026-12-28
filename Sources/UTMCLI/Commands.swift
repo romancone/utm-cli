@@ -121,24 +121,66 @@ func baseCommand(_ argv: [String]) throws {
 
 // MARK: create
 
-/// `KEY=VALUE` arguments and the assignments of an environment file, later ones winning.
-func settings(_ a: Arguments) throws -> [String: String] {
-    var out: [String: String] = [:]
-    if let file = a.value("env-file") {
-        guard let text = Files.text(URL(fileURLWithPath: file)) else { throw UTMError(.missingData, "cannot read \(file)") }
-        for e in EnvFile(text: text).entries { out[e.key] = e.value }
+let launchOptions: Set<String> = ["env-file"], launchRepeated: Set<String> = ["env", "secret"]
+let launchUsage = "[--env KEY=VALUE]... [--env-file <file>] [--secret KEY]..."
+
+/// The assignments of `--env-file` and the `--env KEY=VALUE` arguments, each in the order given.
+func launchArguments(_ a: Arguments) throws -> (file: [(key: String, value: String)], overrides: [(key: String, value: String)], secrets: [String]) {
+    var file: [(key: String, value: String)] = []
+    if let path = a.value("env-file") {
+        guard let text = Files.text(URL(fileURLWithPath: path)) else { throw UTMError(.missingData, "cannot read \(path)") }
+        file = EnvFile(text: text).entries
     }
-    for pair in a.all("set") {
-        guard let eq = pair.firstIndex(of: "="), eq != pair.startIndex else { throw UTMError("--set takes KEY=VALUE: \(pair)", code: 2) }
-        out[String(pair[..<eq])] = String(pair[pair.index(after: eq)...])
+    let overrides = try a.all("env").map { pair -> (key: String, value: String) in
+        guard let eq = pair.firstIndex(of: "="), eq != pair.startIndex else { throw UTMError("--env takes KEY=VALUE: \(pair)", code: 2) }
+        return (String(pair[..<eq]), String(pair[pair.index(after: eq)...]))
+    }
+    return (file, overrides, a.all("secret"))
+}
+/// `GUEST=CLIENT` pairs: the client port to use for a guest port. Nil when none was given.
+func portArguments(_ a: Arguments) throws -> [Int: Int]? {
+    let pairs = a.all("port")
+    guard !pairs.isEmpty else { return nil }
+    var out: [Int: Int] = [:]
+    for p in pairs {
+        let f = p.split(separator: "=").map(String.init)
+        guard f.count == 2, let g = Int(f[0]), let c = Int(f[1]) else { throw UTMError("--port takes <guest port>=<port on this Mac>: \(p)", code: 2) }
+        out[g] = c
     }
     return out
 }
+/// What the user is told before an instance with an application is made: the effective public overrides, what
+/// is known about the pair, and what becomes of its data.
+func announce(_ plan: LaunchPlan, base: VerifiedBase, inputs: LaunchInputs?, replacing: String? = nil) {
+    guard let app = plan.application else { return }
+    let c = Compatibility.evaluate(base: base, application: app, tested: Published.tested)
+    say("\(app.id) on \(base.pin.id): \(c.verdict == .verified ? c.reason : "warning: \(c.reason)")")
+    if c.verdict == .untested, !c.tested.isEmpty { say("  tested: \(c.tested.map { "\($0.application) on \($0.base)" }.joined(separator: "; "))") }
+    let shown = plan.publicSettings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+    say("settings: \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, not shown: \((plan.secrets ?? []).joined(separator: ", "))")")
+    for n in inputs?.notes ?? [] { say("warning: \(n)") }
+    if !plan.startsAtBoot { say("autostart is off: the guest does not start the application at boot") }
+    say("warning: the disk of \(plan.name) is disposable: it exists only with this VM, and removing or replacing the VM deletes what is on it, downloaded models included")
+    if let replacing { say("warning: \(replacing) is removed once \(plan.name) is verified; a model the application downloads is downloaded again in the new VM") }
+}
+/// Where the guide of a catalog application is published, for the commit the catalog was read at.
+func guideURL(_ app: ApplicationRecipe?, catalog: CatalogSnapshot?) -> String? {
+    guard let app, let catalog, let commit = catalog.commit, app.catalogPath != nil,
+          Files.exists(catalog.root.appendingPathComponent("apps/\(app.os.rawValue)/\(app.name)/README.md")) else { return nil }
+    return "https://github.com/\(Published.repository)/blob/\(commit)/apps/\(app.os.rawValue)/\(app.name)/README.md"
+}
+func showConnections(_ name: String, _ connections: [Connection]?, guide: String?) {
+    guard let connections, !connections.isEmpty else { return }
+    for c in connections { say("  \(c.name.padding(toLength: 10, withPad: " ", startingAt: 0)) \(c.address ?? "no address")  \(c.ready ? "ready" : "not ready"): \(c.detail)") }
+    if connections.allSatisfy(\.ready) { say("\(name): every interface answers on this Mac. The addresses are on this Mac's loopback only; they stay until: utm-cli stop \(name)") }
+    else { say("\(name): \(connections.filter { !$0.ready }.map(\.name).joined(separator: ", ")) not ready. The VM and SSH stay up: utm-cli status \(name) shows the state again, utm-cli ssh \(name) opens a shell in the guest, utm-cli start \(name) reopens missing forwards") }
+    if let guide { say("guide: \(guide)") }
+}
 
 func createCommand(_ argv: [String]) throws {
-    let usage = "create <name> --base <base | bundle.utm> [--app <application>/<revision> | --app-dir <folder>] [--set KEY=VALUE]... [--env-file <file>] [--cpu-cores <n>] [--memory-mib <n>] [--key <key.pub>] [--package-update] [--package-upgrade] [--skip-base-check] [--json]"
-    let a = try Arguments(argv, options: catalogOptions.union(["base", "app", "app-dir", "env-file", "cpu-cores", "memory-mib", "key"]),
-                          flags: ["package-update", "package-upgrade", "skip-base-check", "json"], repeated: ["set"])
+    let usage = "create <name> --base <base | bundle.utm> [--app <application>/<revision> | --app-dir <folder>] \(launchUsage) [--no-autostart] [--cpu-cores <n>] [--memory-mib <n>] [--key <key.pub>] [--package-update] [--package-upgrade] [--skip-base-check] [--json]"
+    let a = try Arguments(argv, options: catalogOptions.union(launchOptions).union(["base", "app", "app-dir", "cpu-cores", "memory-mib", "key"]),
+                          flags: ["package-update", "package-upgrade", "skip-base-check", "no-autostart", "json"], repeated: launchRepeated)
     let name = try one(a, usage)
     guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
     let target = try a.required("base")
@@ -166,20 +208,81 @@ func createCommand(_ argv: [String]) throws {
         application = try catalog!.application(os: base.guest, id: id)
         applicationFolder = catalog!.folder(of: application!)
     }
+    let given = try launchArguments(a)
+    var inputs: LaunchInputs?
+    if let application { inputs = try LaunchInputs.prepare(application: application, file: given.file, overrides: given.overrides, secrets: given.secrets) }
+    else if !(given.file.isEmpty && given.overrides.isEmpty && given.secrets.isEmpty) { throw UTMError(.invalidInput, "settings were given but no application: a bare guest has none", code: 2) }
     let config = try BundleConfig(bundle: base.bundleURL)
     var resources = Resources(cpuCores: config.cpuCores, memoryMiB: config.memoryMiB)
     if let n = try a.number("cpu-cores") { resources.cpuCores = n }
     if let n = try a.number("memory-mib") { resources.memoryMiB = n }
     let plan = try Planner.plan(name: name, base: base, baseResources: Resources(cpuCores: config.cpuCores, memoryMiB: config.memoryMiB), application: application,
-                                settings: try settings(a), resources: resources,
+                                settings: inputs?.settings ?? [:], secrets: inputs?.secrets ?? [], autostart: !a.flag("no-autostart"), resources: resources,
                                 firstBoot: FirstBootOptions(packageUpdate: a.flag("package-update"), packageUpgrade: a.flag("package-upgrade")))
+    announce(plan, base: base, inputs: inputs)
     var o = CopyManager.CreateOptions()
     o.skipBaseCheck = a.flag("skip-base-check"); o.publicKey = a.value("key").map { URL(fileURLWithPath: $0) }
+    o.guide = guideURL(application, catalog: catalog)
     let record = try s.copies.create(plan: plan, base: base, options: o)
     if let applicationFolder { try s.copies.keepApplication(name, from: applicationFolder) }
     if a.flag("json") { try printJSON(try s.copies.observe(name)); return }
     say("created \(name) (\(record.id)) from \(base.pin.id): \(plan.resources.cpuCores) cores, \(plan.resources.memoryMiB) MiB, \(application.map { "application \($0.id)" } ?? "no application"); state in \(s.copies.directory(name).path)")
     say("start it with: utm-cli start \(name)")
+}
+
+/// `replace <name> --as <new name>`: a new VM with other settings or another recipe revision, in place of an
+/// existing one. Whatever is not named stays: the base, the resources, the recipe and the settings it accepts.
+func replaceCommand(_ argv: [String]) throws {
+    let usage = "replace <name> --as <new name> [--app <application>/<revision> | --app-dir <folder>] \(launchUsage) [--unset KEY]... [--no-autostart | --autostart] [--cpu-cores <n>] [--memory-mib <n>] [--ready-seconds <n>] [--show] [--json]"
+    let a = try Arguments(argv, options: catalogOptions.union(launchOptions).union(["as", "app", "app-dir", "cpu-cores", "memory-mib", "ready-seconds"]),
+                          flags: ["no-autostart", "autostart", "show", "json"], repeated: launchRepeated.union(["unset"]))
+    let old = try one(a, usage), name = try a.required("as")
+    guard a.value("app") == nil || a.value("app-dir") == nil else { throw UTMError("give --app or --app-dir, not both", code: 2) }
+    guard !(a.flag("no-autostart") && a.flag("autostart")) else { throw UTMError("give --autostart or --no-autostart, not both", code: 2) }
+    try requireUTM()
+    let s = Session()
+    let earlier = try s.copies.load(old)
+    guard earlier.state == .ready, let before = earlier.plan else { throw UTMError(.state, "\(old) is not a finished instance with a plan; there is nothing to replace") }
+    let base = try s.verifier.verifyLocal(bundle: URL(fileURLWithPath: earlier.base), deep: false)
+    var catalog: CatalogSnapshot?
+    var application = before.application, applicationFolder: URL? = before.application == nil ? nil : s.copies.directory(old).appendingPathComponent("application")
+    var guide = earlier.guide
+    if let folder = a.value("app-dir") {
+        applicationFolder = URL(fileURLWithPath: folder).standardizedFileURL
+        application = try ApplicationRecipe.load(folder: applicationFolder!, os: base.guest); guide = nil
+    } else if let id = a.value("app") {
+        catalog = try s.catalog(a)
+        application = try catalog!.application(os: base.guest, id: id)
+        applicationFolder = catalog!.folder(of: application!); guide = guideURL(application, catalog: catalog)
+    }
+    guard let application else { throw UTMError(.state, "\(old) has no application and none was named with --app: there is nothing to change by replacing it") }
+    let given = try launchArguments(a)
+    var changes: [String: String?] = [:]
+    for e in given.file + given.overrides { changes[e.key] = .some(e.value) }
+    for k in a.all("unset") {
+        guard changes[k] == nil else { throw UTMError("\(k) is both set and unset", code: 2) }
+        changes[k] = .some(nil)
+    }
+    let carried = CopyManager.carried(from: before, to: application, changes: changes)
+    let inputs = try LaunchInputs.prepare(application: application, overrides: carried.settings.sorted { $0.key < $1.key }.map { (key: $0.key, value: $0.value) },
+                                          secrets: Array(Set(carried.secrets + given.secrets)))
+    var resources = before.resources
+    if let n = try a.number("cpu-cores") { resources.cpuCores = n }
+    if let n = try a.number("memory-mib") { resources.memoryMiB = n }
+    let config = try BundleConfig(bundle: base.bundleURL)
+    let autostart = a.flag("no-autostart") ? false : a.flag("autostart") ? true : before.startsAtBoot
+    let plan = try Planner.plan(name: name, base: base, baseResources: Resources(cpuCores: config.cpuCores, memoryMiB: config.memoryMiB), application: application,
+                                settings: inputs.settings, secrets: inputs.secrets, autostart: autostart, resources: resources, firstBoot: before.firstBoot)
+    guard plan.application != before.application || plan.settings != before.settings || plan.autostart != before.autostart || plan.resources != before.resources else {
+        throw UTMError(.invalidInput, "the replacement would be the same as \(old): same recipe, settings and resources. Nothing was changed", code: 2)
+    }
+    if !carried.dropped.isEmpty { say("warning: \(application.id) does not take \(carried.dropped.joined(separator: ", ")); \(carried.dropped.count == 1 ? "it is" : "they are") not carried over from \(old)") }
+    announce(plan, base: base, inputs: inputs, replacing: old)
+    var o = CopyManager.CreateOptions(); o.guide = guide
+    let r = try s.copies.replace(old, plan: plan, base: base, applicationFolder: applicationFolder, options: o, show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
+    if a.flag("json") { try printJSON(r.start); return }
+    say("\(name) replaces \(r.removed): ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s; \(r.removed) was removed after \(name) was verified")
+    showConnections(name, r.start.connections, guide: guide)
 }
 
 // MARK: lifecycle
@@ -188,13 +291,15 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
     let s = Session()
     switch verb {
     case "start":
-        let a = try Arguments(argv, options: [], flags: ["show", "no-app", "json"])
-        let name = try one(a, "start <name> [--show] [--no-app] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "json"], repeated: ["port"])
+        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--ready-seconds <n>] [--show] [--no-app] [--json]")
         try requireUTM()
-        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"))
+        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: try portArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
         if a.flag("json") { try printJSON(r); return }
         say("\(name) \(r.alreadyRunning ? "was running already and answers" : "is ready") for SSH at \(r.address):\(r.port) after \(r.seconds) s; host key \(r.hostKey)\(r.firstBoot ? "; first boot confirmed" : "")")
         if let app = r.application { say("\(name): application \(app)") }
+        showConnections(name, r.connections, guide: try s.copies.load(name).guide)
+        if r.connections?.contains(where: { !$0.ready }) == true, (try s.copies.load(name).plan?.startsAtBoot) == true { exit(1) }
     case "stop":
         let a = try Arguments(argv, options: [], flags: ["force", "json"])
         let name = try one(a, "stop <name> [--force] [--json]")
@@ -216,12 +321,24 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         let a = try Arguments(argv, options: ["service-url"], flags: ["json"])
         let name = try one(a, "status <name> [--service-url <url in the guest>] [--json]")
         let observation = try s.copies.observe(name), diagnostics = try s.copies.diagnose(name, serviceURL: a.value("service-url"))
-        if a.flag("json") { struct Status: Encodable { let observation: Observation; let diagnostics: Diagnostics }; try printJSON(Status(observation: observation, diagnostics: diagnostics)); return }
+        if a.flag("json") {
+            struct Status: Encodable { let observation: Observation; let diagnostics: Diagnostics; let settings: [String: String]; let secrets: [String]; let connections: [Connection]; let guide: String? }
+            let record = try s.copies.load(name)
+            try printJSON(Status(observation: observation, diagnostics: diagnostics, settings: record.plan?.publicSettings ?? [:], secrets: record.plan?.secrets ?? [],
+                                 connections: record.plan?.application == nil ? [] : try s.copies.connections(name), guide: record.guide)); return
+        }
         print("\(name)  \(observation.guest.rawValue)  base \(observation.base)  application \(observation.application ?? "none")")
         print("  machine \(observation.id)  \(observation.power)  identity \(observation.identity)")
         for c in diagnostics.results {
             let values = c.values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             print("  \(c.check.padding(toLength: 13, withPad: " ", startingAt: 0)) \(c.outcome.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)) \(c.detail)\(values.isEmpty ? "" : "  [\(values)]")")
+        }
+        let record = try s.copies.load(name)
+        if let plan = record.plan, plan.application != nil {
+            let shown = plan.publicSettings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+            print("  settings      \(shown.isEmpty ? "all at the recipe's defaults" : shown.joined(separator: " "))\((plan.secrets ?? []).isEmpty ? "" : "; secret, not shown: \((plan.secrets ?? []).joined(separator: ", "))")\(plan.startsAtBoot ? "" : "; autostart off")")
+            for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(c.ready ? "ready" : "not ready"): \(c.detail)") }
+            if let guide = record.guide { print("  guide         \(guide)") }
         }
     case "list":
         let a = try Arguments(argv, options: [], flags: ["json"])
@@ -251,15 +368,6 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         guard a.positional.count == 3 else { throw UTMError("usage: utm-cli put <name> <file on this Mac> <path in the guest>", code: 2) }
         try s.copies.ssh(try s.copies.load(a.positional[0])).copy(URL(fileURLWithPath: a.positional[1]), to: a.positional[2])
         say("\(a.positional[0]): \(a.positional[1]) copied to \(a.positional[2])")
-    case "configure":
-        let a = try Arguments(argv, options: ["env-file"], flags: ["json"], repeated: ["set", "unset"])
-        let name = try one(a, "configure <name> [--set KEY=VALUE]... [--unset KEY]... [--env-file <file>] [--json]")
-        var changes: [String: String?] = try settings(a).mapValues { Optional($0) }
-        for k in a.all("unset") { changes[k] = .some(nil) }
-        guard !changes.isEmpty else { throw UTMError("nothing to change: give --set KEY=VALUE or --unset KEY", code: 2) }
-        let r = try s.copies.configure(name, set: changes)
-        if a.flag("json") { try printJSON(r.settings); return }
-        say("\(name): settings \(r.settings.isEmpty ? "all at the recipe's defaults" : r.settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")); every other setting keeps its default; \(r.applied)")
     default: throw UTMError("unknown command: \(verb)", code: 2)
     }
 }

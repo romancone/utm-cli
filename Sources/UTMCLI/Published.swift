@@ -7,6 +7,16 @@ struct Published {
     static let repository = "romancone/utm-recipes"
     /// The catalog this version was tested with. `--catalog-commit` names another, `--catalog` a local folder.
     static let catalogCommit = "76d5e9ec121260059a44671c142d76eeff386337"
+    /// The pairs of base and application that were run end to end, with where the result is published. A pair
+    /// that is not here is untested as far as this program knows: it is announced as such, never refused for it.
+    static let tested: [Compatibility.Tested] = [
+        .init(base: "ubuntu-26.04-arm64-r1", application: "llama.cpp/b13499-r1", evidence: "https://github.com/romancone/utm-recipes/blob/main/docs/results/ubuntu-26.04-arm64-r1.md"),
+        .init(base: "ubuntu-26.04-arm64-r1", application: "llama.cpp/b13499-r2", evidence: "https://github.com/romancone/utm-recipes/blob/main/docs/results/ubuntu-26.04-arm64-r1.md"),
+        .init(base: "macos-27-arm64-r1", application: "llama.cpp/b13526-r1", evidence: "https://github.com/romancone/utm-recipes/blob/main/docs/results/macos-27-arm64-r1.md"),
+        .init(base: "macos-27-arm64-r1", application: "llama.cpp/b13526-r2", evidence: "https://github.com/romancone/utm-recipes/blob/main/docs/results/macos-27-arm64-r1.md"),
+        .init(base: "macos-27-arm64-r1", application: "mlx-lm/0.32.2-r1", evidence: "https://github.com/romancone/utm-recipes/blob/main/docs/results/macos-27-arm64-r1.md"),
+        .init(base: "macos-27-arm64-r1", application: "mlx-lm/0.32.2-r2", evidence: "https://github.com/romancone/utm-recipes/blob/main/docs/results/macos-27-arm64-r1.md"),
+    ]
     let runner: CommandRunner
     let data: DataRoot
     let progress: (String) -> Void

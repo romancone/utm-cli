@@ -27,16 +27,20 @@ public struct LaunchPlan: Codable, Equatable {
     public let firstBoot: FirstBootOptions
     public let application: ApplicationRecipe?      // nil: a bare guest
     public var settings: [String: String]           // the application's overridden settings, and only those
+    public var secrets: [String]? = nil             // the overridden keys whose values are never shown; nil: none
+    public var autostart: Bool? = nil               // false: the guest does not start the application at boot; nil: it does
 
     /// SHA-256 of the plan written with sorted keys.
     public var digest: String {
         let e = JSONEncoder(); e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return Digest.sha256((try? e.encode(self)) ?? Data())
     }
-    /// The plan without its settings, which are the one part that may change after creation.
-    public var identityDigest: String { var p = self; p.settings = [:]; return p.digest }
-    /// The instance's environment file, or nil for a bare guest.
-    public func environment() throws -> EnvFile? { try application?.environment(overrides: settings) }
+    /// The plan without its settings: what the instance is, apart from how its application is set.
+    public var identityDigest: String { var p = self; p.settings = [:]; p.secrets = nil; p.autostart = nil; return p.digest }
+    /// The environment file the guest's workload gets, or nil for a bare guest: the effective settings without
+    /// the interface metadata.
+    public func environment() throws -> EnvFile? { try application?.workloadEnvironment(overrides: settings) }
+    public var startsAtBoot: Bool { autostart ?? true }
 }
 
 public enum Planner {
@@ -45,7 +49,7 @@ public enum Planner {
     /// Checks that the parts go together and fixes the plan. Nothing is ranked, defaulted from a catalog or
     /// replaced: what the caller named is what the plan holds.
     public static func plan(name: String, base: VerifiedBase, baseResources: Resources, application: ApplicationRecipe? = nil, settings: [String: String] = [:],
-                            resources: Resources? = nil, firstBoot: FirstBootOptions = FirstBootOptions(), hostCores: Int = ProcessInfo.processInfo.processorCount,
+                            secrets: [String] = [], autostart: Bool = true, resources: Resources? = nil, firstBoot: FirstBootOptions = FirstBootOptions(), hostCores: Int = ProcessInfo.processInfo.processorCount,
                             hostMemoryMiB: Int = Int(ProcessInfo.processInfo.physicalMemory >> 20)) throws -> LaunchPlan {
         guard Names.valid(name) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(name)", code: 2) }
         let guest = base.guest
@@ -54,7 +58,11 @@ public enum Planner {
                 throw UTMError(.incompatible, "\(application.id) is an application for \(application.os.rawValue); the base \(base.pin.id) is \(guest.rawValue)")
             }
             guard application.files.contains(where: { $0.name == guest.applicationFile }) else { throw UTMError(.incompatible, "\(application.id) has no \(guest.applicationFile)") }
+            let c = Compatibility.evaluate(base: base, application: application)
+            guard c.verdict != .incompatible else { throw UTMError(.incompatible, "\(c.reason). \(c.remedy.map { "Remedy: \($0)" } ?? "")") }
             _ = try application.environment(overrides: settings)
+            _ = try application.interfaces(overrides: settings)
+            if let stray = secrets.first(where: { settings[$0] == nil }) { throw UTMError(.invalidInput, "\(stray) is marked as secret but has no value", code: 2) }
         } else if !settings.isEmpty {
             throw UTMError(.invalidInput, "settings were given (\(settings.keys.sorted().joined(separator: ", "))) but no application: a bare guest has none", code: 2)
         }
@@ -64,8 +72,9 @@ public enum Planner {
             throw UTMError(.invalidInput, "\(r.memoryMiB) MiB of memory: a \(guest.rawValue) guest needs at least \(minimumMemoryMiB[guest]!) and this Mac has \(hostMemoryMiB)", code: 2)
         }
         if guest != .ubuntu, firstBoot != FirstBootOptions() { throw UTMError(.incompatible, "the package switches belong to an Ubuntu guest's first boot; \(base.pin.id) has none") }
+        if application == nil, !autostart { throw UTMError(.invalidInput, "a bare guest has no application to keep from starting", code: 2) }
         return LaunchPlan(name: name, guest: guest, base: base.pin, baseTreeSHA256: base.treeSHA256, computeBackend: guest.computeBackend, resources: r, firstBoot: firstBoot,
-                          application: application, settings: settings)
+                          application: application, settings: settings, secrets: secrets.isEmpty ? nil : Array(Set(secrets)).sorted(), autostart: autostart ? nil : false)
     }
 }
 

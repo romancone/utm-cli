@@ -91,15 +91,15 @@ public enum Network {
     public static func portOpen(_ host: String, _ port: Int, timeout: Int = 3, runner: CommandRunner) -> Bool {
         runner.run("/usr/bin/nc", ["-z", "-G", String(timeout), host, String(port)], timeout: TimeInterval(timeout + 3)).ok
     }
-    public static func freeLoopbackPort(in range: ClosedRange<Int>) -> Int? {
-        for port in range {
-            let s = socket(AF_INET, SOCK_STREAM, 0); guard s >= 0 else { continue }
-            defer { close(s) }
-            var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(port).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
-            let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
-            if ok { return port }
-        }
-        return nil
+    /// Whether this account can listen on a loopback port right now: nothing else holds it.
+    public static func loopbackPortFree(_ port: Int) -> Bool {
+        let s = socket(AF_INET, SOCK_STREAM, 0); guard s >= 0 else { return false }
+        defer { close(s) }
+        var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(port).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+    }
+    public static func freeLoopbackPort(in range: ClosedRange<Int>, except taken: Set<Int> = []) -> Int? {
+        range.first { !taken.contains($0) && loopbackPortFree($0) }
     }
 }
 

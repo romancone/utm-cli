@@ -28,6 +28,9 @@ public struct CopyRecord: Codable, Equatable {
     public var plan: LaunchPlan? = nil     // what the instance was created from; its settings may change later
     public var firstBoot: String? = nil    // when the guest was seen to have finished its first boot as this instance
     public var applied: String? = nil      // digest of the application files and environment last handed to the guest
+    public var forwards: [PortForward]? = nil     // the application's interfaces as forwarded to this Mac's loopback
+    public var fixedPorts: [String: Int]? = nil   // client ports the user fixed, by guest port; a client-side choice only
+    public var guide: String? = nil        // where the application's guide is, as the caller named it at creation
 }
 
 /// What Screen Sharing in a copy is, as the guest's helper reported it, and what became of the forward.
@@ -79,6 +82,7 @@ public struct StartResult: Equatable, Codable {
     public let alreadyRunning: Bool     // the instance was running; nothing was started
     public let firstBoot: Bool          // this start was the one that set the instance up
     public let application: String?     // what was done about the selected application, or nil for a bare guest
+    public var connections: [Connection]? = nil   // the application's interfaces as reachable from this Mac
 }
 
 /// One instance as it is, read at the moment of asking: the record's side and the adapter's side, and whether
@@ -223,6 +227,8 @@ public final class CopyManager {
         public var skipBaseCheck = false
         /// A finished instance of the same name and the same inputs is an error, not the answer to a retry.
         public var existingIsError = false
+        /// Where the application's guide is, kept with the instance and shown with its addresses.
+        public var guide: String?
         public init() {}
     }
     /// Thrown by `checkpoint` to stand for a creation that stops where it is: a killed process, a crash, a power
@@ -307,6 +313,7 @@ public final class CopyManager {
                                 baseIdentity: baseIdentity, created: Stamp.iso(), address: nil, seedAttached: true, tunnel: nil,
                                 seedDrive: binding.seedDrive, suppliedKey: options.publicKey?.standardizedFileURL.path,
                                 guest: guest, sshPort: binding.sshPort, plan: plan)
+            record.guide = options.guide
             do { try save(record) } catch {
                 // Nothing was made yet. If the identity cannot be released either, the error says so: it stays
                 // kept for this name and `remove` releases it.
@@ -447,7 +454,7 @@ public final class CopyManager {
         }
         if let earlier = record.plan, earlier.settings != plan.settings {
             throw UTMError(.conflictingInputs, unfinished ? "\(what) was for other application settings. \(hint)"
-                                                          : "\(what) has other application settings; change them with: utm-cli configure \(record.name)")
+                                                          : "\(what) has other application settings. Settings are fixed at creation; a VM with other settings is a new one: utm-cli replace \(record.name) --as <new name> --env KEY=VALUE")
         }
         if let given = key?.standardizedFileURL.path, given != record.suppliedKey {
             throw UTMError(.conflictingInputs, "\(what) was started with \(record.suppliedKey.map { "the key \($0)" } ?? "a key of its own"); it is finished with that one")
@@ -551,11 +558,18 @@ public final class CopyManager {
     /// to the guest here, apart from the first boot; with `application` false that step is left for a later
     /// start, for a guest that first needs something the application reads.
     @discardableResult
-    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420, application wanted: Bool = true) throws -> StartResult {
-        try exclusively(name) { try startLocked(name, show: show, waitSeconds: waitSeconds, application: wanted) }
+    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420, application wanted: Bool = true, ports: [Int: Int]? = nil, readySeconds: Int = 0) throws -> StartResult {
+        try exclusively(name) { try startLocked(name, show: show, waitSeconds: waitSeconds, application: wanted, ports: ports, readySeconds: readySeconds) }
     }
-    func startLocked(_ name: String, show: Bool, waitSeconds: Int, application wanted: Bool) throws -> StartResult {
+    /// `ports` fixes client ports by guest port, replacing what was fixed before; nil keeps it. `readySeconds` is
+    /// how long to wait for every interface to answer; the instance stays up either way.
+    func startLocked(_ name: String, show: Bool, waitSeconds: Int, application wanted: Bool, ports: [Int: Int]? = nil, readySeconds: Int = 0) throws -> StartResult {
         var r = try ready(name)
+        if let ports {
+            // Checked before anything boots: a port that cannot be had is the user's to change first.
+            _ = try Forwarding.assign(guestPorts: orderedPorts(r), fixed: ports, isFree: { p in self.heldForward(r, client: p) || Network.loopbackPortFree(p) }, anyFree: { Network.freeLoopbackPort(in: 20000...29999, except: $0) })
+            r.fixedPorts = ports.isEmpty ? nil : Dictionary(uniqueKeysWithValues: ports.map { (String($0.key), $0.value) }); try save(r)
+        }
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         let alreadyRunning = info.status == "started"
         guard alreadyRunning || info.status == "stopped" else { throw UTMError(.state, "\(name) is not stopped (\(info.status))") }
@@ -589,8 +603,102 @@ public final class CopyManager {
                 catch let e as UTMError { throw UTMError("\(name) runs and answers on SSH, but its application did not start: \(e.message). Give the guest what the application needs, then start \(name) again", code: e.code, kind: e.kind) }
             }
         }
+        var connections: [Connection]?
+        if r.plan?.application != nil, r.applied != nil, !(try r.plan?.interfaces() ?? []).isEmpty {
+            try openForwards(&r, session: session)
+            connections = try connectionsLocked(r, session: session)
+            let end = Date().addingTimeInterval(TimeInterval(readySeconds))
+            while r.plan?.startsAtBoot == true, connections?.allSatisfy(\.ready) == false, Date() < end { sleep(3); connections = try connectionsLocked(r, session: session) }
+        }
         return StartResult(address: address, port: session.port, seconds: Int(Date().timeIntervalSince(began)), hostKey: session.hostKeyFingerprint() ?? "",
-                           alreadyRunning: alreadyRunning, firstBoot: firstBoot, application: application)
+                           alreadyRunning: alreadyRunning, firstBoot: firstBoot, application: application, connections: connections)
+    }
+
+    // MARK: Interfaces
+
+    /// The distinct guest ports of the application's interfaces, in the order of their declaration.
+    func orderedPorts(_ r: CopyRecord) -> [Int] {
+        var out: [Int] = []
+        for i in (try? r.plan?.interfaces()) ?? [] where !out.contains(i.guestPort) { out.append(i.guestPort) }
+        return out
+    }
+    func heldForward(_ r: CopyRecord, client port: Int) -> Bool { (r.forwards ?? []).contains { $0.clientPort == port && $0.process.isAlive(runner: runner) } }
+    /// How an ssh forward is started; a test replaces it.
+    public var spawnForward: (String, [String]) throws -> Int32 = CopyManager.spawnDetached
+
+    /// One ssh forward for each distinct guest port, on this Mac's loopback only. A forward that is still up and
+    /// still wanted is kept; a missing or ended one is opened again; one that is no longer wanted is closed.
+    func openForwards(_ r: inout CopyRecord, session: GuestSSH) throws {
+        let wanted = orderedPorts(r)
+        let fixed = Dictionary(uniqueKeysWithValues: (r.fixedPorts ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })
+        var kept: [PortForward] = []
+        for f in r.forwards ?? [] {
+            let stays = wanted.contains(f.guestPort) && (fixed[f.guestPort] ?? f.clientPort) == f.clientPort && !kept.contains { $0.guestPort == f.guestPort }
+                && f.process.isAlive(runner: runner) && Network.portOpen("127.0.0.1", f.clientPort, timeout: 1, runner: runner)
+            if stays { kept.append(f) } else { f.process.stop(runner: runner) }
+        }
+        r.forwards = kept.isEmpty ? nil : kept; try save(r)
+        let missing = wanted.filter { g in !kept.contains { $0.guestPort == g } }
+        guard !missing.isEmpty else { return }
+        let taken = Set(kept.map(\.clientPort))
+        let assigned = try Forwarding.assign(guestPorts: missing, fixed: fixed.filter { missing.contains($0.key) }, isFree: { !taken.contains($0) && Network.loopbackPortFree($0) },
+                                             anyFree: { Network.freeLoopbackPort(in: 20000...29999, except: $0.union(taken)) })
+        var options = session.options
+        if let i = options.firstIndex(of: "StrictHostKeyChecking=accept-new") { options[i] = "StrictHostKeyChecking=yes" }
+        for g in missing {
+            let c = assigned[g]!
+            let pid = try spawnForward("/usr/bin/ssh", ["-N", "-o", "ExitOnForwardFailure=yes"] + options + ["-L", "127.0.0.1:\(c):127.0.0.1:\(g)", session.destination])
+            var open = false
+            for _ in 0..<20 { if Network.portOpen("127.0.0.1", c, timeout: 1, runner: runner) { open = true; break }; sleep(0.5) }
+            guard open, let process = OwnedProcess.record(pid: pid, runner: runner) else {
+                _ = kill(pid, SIGTERM)
+                throw UTMError(.guest, "the forward of 127.0.0.1:\(c) to the guest port \(g) of \(r.name) did not come up; the instance runs and answers on SSH")
+            }
+            // Recorded one by one: a forward this program started is never left without a record to close it by.
+            r.forwards = (r.forwards ?? []) + [PortForward(guestPort: g, clientPort: c, process: process)]
+            do { try save(r) } catch { process.stop(runner: runner); throw error }
+        }
+    }
+    /// Ends every recorded forward of the application's interfaces.
+    func closeForwards(_ r: inout CopyRecord) {
+        for f in r.forwards ?? [] { f.process.stop(runner: runner) }
+        r.forwards = nil
+    }
+    /// Each declared interface as it is right now: whether the guest listens, whether a forward is up, and
+    /// whether the client address answers. Each is asked on its own; one that fails does not hide another.
+    func connectionsLocked(_ r: CopyRecord, session: GuestSSH) throws -> [Connection] {
+        try (r.plan?.interfaces() ?? []).map { i in
+            let listening = session.run("nc -z -w 2 127.0.0.1 \(i.guestPort)", timeout: 15).succeeded
+            guard let f = (r.forwards ?? []).first(where: { $0.guestPort == i.guestPort }), f.process.isAlive(runner: runner) else {
+                return Connection(name: i.name, address: nil, guestPort: i.guestPort, clientPort: nil, listening: listening, answers: false,
+                                  detail: listening ? "the application listens on the guest port \(i.guestPort), but no forward to this Mac is open; start the instance again to open it" : "nothing listens on the guest port \(i.guestPort) yet, and no forward is open")
+            }
+            let address = i.address(clientPort: f.clientPort)
+            guard listening else { return Connection(name: i.name, address: address, guestPort: i.guestPort, clientPort: f.clientPort, listening: false, answers: false, detail: "the forward is open, but nothing listens on the guest port \(i.guestPort) yet") }
+            var answers = false, detail = ""
+            switch i.scheme {
+            case "tcp": answers = Network.portOpen("127.0.0.1", f.clientPort, timeout: 3, runner: runner); detail = answers ? "accepts a connection" : "the forwarded port does not accept a connection"
+            default:
+                // WebSocket interfaces are asked over the HTTP they start from. A TLS certificate is the application's own.
+                let probe = address.replacingOccurrences(of: "wss://", with: "https://").replacingOccurrences(of: "ws://", with: "http://")
+                let code = runner.run("/usr/bin/curl", ["-sS", "-k", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", probe], timeout: 15).out
+                // A server error is an answer from something that cannot serve yet, such as a model still loading.
+                let status = Int(code) ?? 0
+                answers = (100..<500).contains(status)
+                detail = answers ? "answers (HTTP \(code))" : status >= 500 ? "listens, but cannot serve yet (HTTP \(code))" : "listens, but did not answer a request within 8 s"
+            }
+            return Connection(name: i.name, address: address, guestPort: i.guestPort, clientPort: f.clientPort, listening: true, answers: answers, detail: detail)
+        }
+    }
+    /// The same, as an operation of its own on the instance: refused while another one runs.
+    public func connectionsExclusively(_ name: String) throws -> [Connection] { try exclusively(name) { try connections(name) } }
+    /// The interfaces of a running instance as they are now. Nothing is opened or repaired.
+    public func connections(_ name: String) throws -> [Connection] {
+        let r = try ready(name)
+        guard r.plan?.application != nil, let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else {
+            return try (r.plan?.interfaces() ?? []).map { Connection(name: $0.name, address: nil, guestPort: $0.guestPort, clientPort: nil, listening: false, answers: false, detail: "the instance is not running") }
+        }
+        return try connectionsLocked(r, session: found.session)
     }
 
     /// The guest must have finished its first boot as this instance and no other: the instance identifier and
@@ -643,7 +751,7 @@ public final class CopyManager {
     }
     func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
-        try closeTunnel(&r); try save(r)
+        try closeTunnel(&r); closeForwards(&r); try save(r)
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         guard info.status != "stopped" else { return .alreadyStopped }
         let began = Date()
@@ -743,7 +851,7 @@ public final class CopyManager {
     func applyApplication(_ r: inout CopyRecord, session: GuestSSH, force: Bool = false) throws -> String {
         guard let plan = r.plan, let app = plan.application, let env = try plan.environment() else { return "none" }
         let folder = directory(r.name).appendingPathComponent("application")
-        let digest = CopyManager.applicationDigest(app, env)
+        let digest = CopyManager.applicationDigest(app, env) + (plan.startsAtBoot ? "" : "-manual")
         let changed = force || r.applied != digest
         let remote = ".local/share/utm-cli/application"
         if changed {
@@ -760,13 +868,22 @@ public final class CopyManager {
             for f in app.files where f.name != ".env.example" { try session.copy(folder.appendingPathComponent(f.name), to: "\(remote)/\(f.name)") }
             try session.copy(directory(r.name).appendingPathComponent("application.env"), to: "\(remote)/.env")
         }
+        let auto = plan.startsAtBoot
         switch r.kind {
         case .ubuntu:
+            // Without autostart the containers are made and left stopped: nothing starts them at boot, and the
+            // user starts them in the guest.
+            guard auto else {
+                if changed { try session.require("preparing the application with Docker Compose", "cd \(remote) && docker compose up --no-start --quiet-pull --remove-orphans", timeout: 3600) }
+                r.applied = digest; try save(r)
+                return "\(changed ? "prepared" : "unchanged"); autostart is off, start it in the guest: cd ~/\(remote) && docker compose start"
+            }
             try session.require("starting the application with Docker Compose", "cd \(remote) && docker compose up -d --quiet-pull --remove-orphans", timeout: 3600)
         case .macos:
-            guard changed else { return "unchanged; the guest starts it at login" }
+            guard changed else { return auto ? "unchanged; the guest starts it at login" : "unchanged; autostart is off, start it in the guest: utm-app-start" }
             // The selector takes the folder without hidden files and the environment file apart from it.
-            try session.require("selecting the application with mise", "cp \(remote)/.env \(remote).env && rm \(remote)/.env && utm-app-select \(remote) --env-file \(remote).env", timeout: 3600)
+            try session.require("selecting the application with mise", "cp \(remote)/.env \(remote).env && rm \(remote)/.env && utm-app-select \(remote) --env-file \(remote).env\(auto ? "" : " --no-start")", timeout: 3600)
+            if !auto { r.applied = digest; try save(r); return "prepared; autostart is off, start it in the guest: utm-app-start" }
         }
         r.applied = digest; try save(r)
         return changed ? "applied" : "started again, unchanged"
@@ -779,7 +896,7 @@ public final class CopyManager {
     func applicationIsCurrent(_ r: CopyRecord) -> Bool {
         guard let plan = r.plan, let app = plan.application else { return true }
         guard let env = try? plan.environment() else { return false }
-        return r.applied == CopyManager.applicationDigest(app, env)
+        return r.applied == CopyManager.applicationDigest(app, env) + (plan.startsAtBoot ? "" : "-manual")
     }
     /// Keeps the files of the plan's application with the instance, so later starts need no catalog.
     public func keepApplication(_ name: String, from folder: URL) throws {
@@ -796,28 +913,78 @@ public final class CopyManager {
             try Files.write(try Data(contentsOf: source), to: kept.appendingPathComponent(f.name), mode: 0o644)
         }
     }
-    /// Changes settings of the instance's application: the named keys get the given values, a key given as nil
-    /// goes back to the recipe's default, and every other setting stays as it is. A running instance takes the
-    /// change at once; a stopped one at its next start.
-    @discardableResult
-    public func configure(_ name: String, set changes: [String: String?]) throws -> (settings: [String: String], applied: String) {
-        try exclusively(name) { try configureLocked(name, set: changes) }
-    }
-    func configureLocked(_ name: String, set changes: [String: String?]) throws -> (settings: [String: String], applied: String) {
-        var r = try ready(name)
-        guard var plan = r.plan, let app = plan.application else { throw UTMError(.state, "\(name) has no application: there is nothing to configure") }
-        for (k, v) in changes {
-            guard EnvFile.validKey(k) else { throw UTMError(.invalidInput, "\(k) is not a variable name", code: 2) }
-            if let v { plan.settings[k] = v }
-            else {
-                guard app.declared.isEmpty || app.declared.contains(k) else { throw UTMError(.invalidInput, "\(k) is not a setting of \(app.id); it declares \(app.declared.joined(separator: ", "))", code: 2) }
-                plan.settings.removeValue(forKey: k)
-            }
+    /// The settings of an instance that a replacement made from another recipe can keep: every override the new
+    /// recipe accepts, with the changes on top. A key given as nil goes back to the new recipe's default. What
+    /// the new recipe does not accept is named in `dropped`, never passed on silently.
+    public static func carried(from earlier: LaunchPlan, to application: ApplicationRecipe, changes: [String: String?]) -> (settings: [String: String], secrets: [String], dropped: [String]) {
+        var settings: [String: String] = [:], dropped: [String] = []
+        for (k, v) in earlier.settings.sorted(by: { $0.key < $1.key }) {
+            if (try? application.environment(overrides: [k: v])) != nil { settings[k] = v } else { dropped.append(k) }
         }
-        _ = try app.environment(overrides: plan.settings)
-        r.plan = plan; try save(r)
-        guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { return (plan.settings, "kept for the next start") }
-        return (plan.settings, try applyApplication(&r, session: found.session))
+        for (k, v) in changes { if let v { settings[k] = v } else { settings.removeValue(forKey: k) } }
+        return (settings, (earlier.secrets ?? []).filter { settings[$0] != nil }, dropped)
+    }
+
+    /// What replacing an instance came to.
+    public struct Replacement: Equatable {
+        public let start: StartResult
+        public let removed: String          // the name of the instance that was replaced and removed
+    }
+    /// Replaces an instance by a new one made from another plan: other settings, another recipe revision or
+    /// both. The new instance is a machine of its own, with its own identity, disk and name.
+    ///
+    /// The replacement is created first and left stopped. Then the old instance is stopped, the new one is
+    /// started and its deployment is checked: its application was handed over and every interface it declares
+    /// answers. Only after that is the old instance removed. The two never run together. If anything fails,
+    /// the new instance is stopped and removed and the old one is started again if it ran: the original is never
+    /// lost to a failed replacement. Before the old instance is stopped and before it is removed, the machine
+    /// the adapter holds is verified to be the one its record names.
+    public func replace(_ old: String, plan: LaunchPlan, base: VerifiedBase, applicationFolder: URL?, options: CreateOptions = CreateOptions(),
+                        show: Bool = false, readySeconds: Int = 900) throws -> Replacement {
+        guard plan.name != old else { throw UTMError(.invalidInput, "the replacement needs a name of its own: a new instance is a new machine, and \(old) exists until the new one is verified", code: 2) }
+        return try exclusively(old) {
+            let earlier = try ready(old)
+            guard !Files.exists(directory(plan.name)) else { throw UTMError(.state, "a copy named \(plan.name) exists already; choose another name for the replacement") }
+            func verifyOld() throws {
+                guard try ownedMachine(earlier) != nil else { throw UTMError(.adapter, "UTM no longer lists \(old); nothing is replaced") }
+                do { try verifyRegistered(earlier) } catch let e as UTMError { throw UTMError("\(old) is not replaced: \(e.message)", code: e.code, kind: e.kind) }
+            }
+            try verifyOld()
+            let wasRunning = try ownedMachine(earlier)?.status == "started"
+            var o = options; o.existingIsError = true
+            // Prepared while the old instance still serves: nothing of it is touched yet.
+            try create(plan: plan, base: base, options: o)
+            func undo(_ why: Error) -> Error {
+                var notes: [String] = []
+                do { _ = try stop(plan.name, allowForce: true); try remove(plan.name); notes.append("the replacement \(plan.name) was removed") }
+                catch { notes.append("the replacement \(plan.name) could not be removed (\(error)); remove it with: utm-cli remove \(plan.name)") }
+                if wasRunning {
+                    do { _ = try startLocked(old, show: show, waitSeconds: 420, application: true); notes.append("\(old) runs again as before") }
+                    catch { notes.append("\(old) is kept but did not start again (\(error)); start it with: utm-cli start \(old)") }
+                } else { notes.append("\(old) is kept, stopped as it was") }
+                let e = why as? UTMError
+                return UTMError("\(old) was not replaced: \(e?.message ?? "\(why)"). \(notes.joined(separator: "; "))", code: e?.code ?? 1, kind: e?.kind ?? .other)
+            }
+            do {
+                if let applicationFolder { try keepApplication(plan.name, from: applicationFolder) }
+                try verifyOld()
+                _ = try stopLocked(old, allowForce: false)
+                afterStop(old)
+                let started = try start(plan.name, show: show, readySeconds: readySeconds)
+                if plan.application != nil {
+                    guard try ready(plan.name).applied != nil else { throw UTMError(.guest, "the application of \(plan.name) was not handed to its guest") }
+                    if plan.startsAtBoot, let failed = started.connections?.first(where: { !$0.ready }) {
+                        throw UTMError(.guest, "the replacement \(plan.name) started, but its interface \(failed.name) is not ready after \(readySeconds) s: \(failed.detail)")
+                    }
+                }
+                // The replacement is verified. The old machine is checked once more to be the recorded one, then removed.
+                var r = try ready(old)
+                try verifyOld()
+                try closeTunnel(&r); closeForwards(&r); try save(r)
+                try discard(r)
+                return Replacement(start: started, removed: old)
+            } catch { throw undo(error) }
+        }
     }
 
     /// Detaches the first-boot seed drive of a stopped copy, and only that drive: the one whose identifier the
@@ -865,7 +1032,7 @@ public final class CopyManager {
             return
         }
         var r = try load(name)
-        try closeTunnel(&r); try save(r)
+        try closeTunnel(&r); closeForwards(&r); try save(r)
         try discard(r)
     }
 
