@@ -81,6 +81,21 @@ The image builder works today, without the planned CLI. On an Apple Silicon Mac 
 
 `utm-cli` is a Swift program (`swift build -c release`, `swift test`). On a Mac with macOS 27, `utm-cli build macos` restores Apple's official macOS 27 image locally into one sealed base with a native desktop, SSH, first-boot setup, `mise`, `uv`, a guest firewall and a preinstalled Metal capability shim for GPU workloads. The restore image is named on the command line; one file, `builder/macos/build.toml`, pins what the builder adds (`mise`, `uv`, the shim). `utm-cli copy` makes independent copies of it without repeating the restore, each a different Mac with its own identifiers and keys, and `utm-cli verify macos` tests them. A macOS base and its restore image stay on the Mac that built them. See [docs/macos-image-builder.md](docs/macos-image-builder.md).
 
+## Install
+
+Download the archive of a [release](https://github.com/romancone/utm-cli/releases), compare its SHA-256 with the one on the release page, unpack it and put the program on your `PATH`. It needs an Apple Silicon Mac and stock [UTM](https://mac.getutm.app/) 5.0.9 or later.
+
+```sh
+V=0.4.0
+curl -fLO "https://github.com/romancone/utm-cli/releases/download/v$V/utm-cli-$V-macos-arm64.tar.gz"
+shasum -a 256 "utm-cli-$V-macos-arm64.tar.gz"
+tar -xzf "utm-cli-$V-macos-arm64.tar.gz"
+mkdir -p ~/bin && cp "utm-cli-$V-macos-arm64/utm-cli" ~/bin/ && export PATH="$HOME/bin:$PATH"
+utm-cli version
+```
+
+The commands that the [recipe catalog](https://romancone.github.io/utm-recipes/) writes need version 0.4.0 or later. Or build it from this repository with `swift build -c release`.
+
 ## 6. Run VMs locally
 
 ```sh

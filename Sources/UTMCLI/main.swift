@@ -2,7 +2,7 @@ import Foundation
 import UTMCore
 import StockUTM
 
-let version = "0.3.0"
+let version = "0.4.0"
 
 // During a build ssh starts this executable once to be told the build password: started with the variable set,
 // it prints the file the variable names and exits. Nothing else is done in that role.

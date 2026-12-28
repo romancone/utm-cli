@@ -111,7 +111,7 @@ utm-cli remove lab
 - **`restart`** stops, waits for the confirmed stop and starts. A VM keeps its identity, its disk and its data across restarts, and its first boot never runs again.
 - **`stop`** on a stopped VM succeeds and changes nothing. **`start`** on a running VM starts nothing; if the VM has an application, it is handed to the guest when that has not happened yet, and in Ubuntu Docker Compose is asked to bring it up again, which can fail like any application start.
 - **`remove`** deletes a stopped VM and its disk, after checking that the machine in UTM is still the one it created. The base, your models on the Mac and other VMs stay.
-- **One command at a time for a VM.** While `start`, `stop`, `restart`, `configure`, `bench` or `remove` runs on a VM, a second command on the same VM is refused at once and changes nothing.
+- **One command at a time for a VM.** While `start`, `stop`, `restart`, `replace`, `bench` or `remove` runs on a VM, a second command on the same VM is refused at once and changes nothing.
 - **`create`** again with the same name and the same options finishes a creation that was interrupted, or finds the finished VM. Other options under the same name are refused.
 
 Add `--json` to `create`, `start`, `stop`, `status`, `list` or `bench` to get the result as JSON.
@@ -123,7 +123,7 @@ An application is chosen when the VM is created. This example is llama.cpp; the 
 **Ubuntu**
 
 ```bash
-utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --set LLAMA_MODEL=/models/model.gguf
+utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --env LLAMA_MODEL=/models/model.gguf
 utm-cli start llama --no-app
 utm-cli ssh llama 'sudo install -d -o ubuntu -g ubuntu /srv/models'
 utm-cli put llama ~/Downloads/model.gguf /srv/models/model.gguf
@@ -134,7 +134,7 @@ utm-cli status llama --service-url http://127.0.0.1:8080/health
 **macOS**
 
 ```bash
-utm-cli create llama-mac --base macos-27-arm64-r1 --app llama.cpp/b13526-r1 --set MODEL_PATH=/Users/vmuser/models/model.gguf
+utm-cli create llama-mac --base macos-27-arm64-r1 --app llama.cpp/b13526-r1 --env MODEL_PATH=/Users/vmuser/models/model.gguf
 utm-cli start llama-mac --no-app
 utm-cli ssh llama-mac 'mkdir -p models'
 utm-cli put llama-mac ~/Downloads/model.gguf models/model.gguf
@@ -144,22 +144,50 @@ utm-cli status llama-mac --service-url http://127.0.0.1:8080/health
 
 `start --no-app` boots the VM without the application, so you can put the model in first. The next `start` hands the recipe and its settings to the guest: Docker Compose runs it in Ubuntu, mise in macOS. The service answers once the model is loaded; until then `status` shows the service check as failed with HTTP 503.
 
-The API listens inside the VM only and has no authentication. Ask it there, or forward it to your Mac with your own `ssh -L`:
+The API listens inside the VM only and has no authentication. `start` forwards every interface the recipe declares to this Mac's loopback address and prints the addresses; `status` shows them again, and a second `start` reopens a forward that ended:
+
+```
+  API        http://127.0.0.1:8080/v1  ready: answers (HTTP 404)
+  WEB_UI     http://127.0.0.1:8080/  ready: answers (HTTP 200)
+```
 
 ```bash
-utm-cli ssh llama 'curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 6 times 7?\"}]}"'
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}]}'
 ```
+
+If the port is in use on the Mac, another one is taken and printed. `utm-cli start llama --port 8080=18080` fixes the local port of a guest port; it changes nothing in the VM. A recipe declares its interfaces in `.env.example` as `UTM_VAR_<NAME>={PORT_VARIABLE}/path`. A recipe without them, such as the `r1` revisions, gets no forward: ask it in the VM with `utm-cli ssh`, or forward it with your own `ssh -L`.
+
+### A ready-to-use application
+
+The `r2` revisions need no model from you: with their defaults the application downloads a small public model in the VM on first start.
+
+```bash
+utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2
+utm-cli start llama
+```
+
+The [catalog](https://romancone.github.io/utm-recipes/) has a page for every revision that shows its settings and writes this command, with the exact catalog commit. Each application's guide says what it needs and how to check it.
 
 ### Settings
 
-A recipe declares its settings with defaults (`utm-cli catalog list` names them). Override one and every other keeps its default:
+A recipe declares its settings with defaults (`utm-cli catalog list` names them). They are given when the VM is created, in this order: the recipe's `.env.example`, then `--env-file <file>`, then each `--env KEY=VALUE`. Every setting you do not name keeps its default.
 
 ```bash
-utm-cli configure llama --set CONTEXT_SIZE=8192
-utm-cli configure llama --unset CONTEXT_SIZE
+utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2 --env CONTEXT_SIZE=8192 --env LLAMA_PORT=9090
 ```
 
-A running VM takes the change at once, a stopped one at its next start. A setting the recipe does not declare is refused. `--env-file <file>` reads several `KEY=VALUE` lines.
+- **What is accepted.** A setting the recipe declares. In a macOS guest also a variable of your own, because mise hands the whole environment file to the application. In an Ubuntu guest a variable the Compose file does not read is refused, because Compose would not hand it on. `UTM_VAR_*` is the recipe's interface metadata and cannot be overridden.
+- **Secrets.** `--secret KEY` marks a value you gave with `--env` or `--env-file`: it is never shown by `create`, `status` or in a printed command. It is still kept in plain text in the instance's folder on this Mac and in the application's environment file in the guest. No other delivery is supported.
+- **Autostart.** The guest starts the application at every boot. `--no-autostart` prepares it and leaves starting it to you, in the guest.
+
+Settings are fixed at creation. A VM with other settings, or another revision of the recipe, is a new VM with its own disk and identity:
+
+```bash
+utm-cli replace llama --as llama2 --env CONTEXT_SIZE=16384
+utm-cli replace llama2 --as llama3 --unset CONTEXT_SIZE --app llama.cpp/b13499-r2
+```
+
+`replace` makes the new VM, stops the old one, starts the new one and checks that every interface answers. Only then is the old VM removed. If anything fails, the new VM is removed and the old one runs again. The settings the new recipe accepts are carried over; the ones it does not accept are named. The new VM has a new disk: a model the application downloaded is downloaded again.
 
 ### Your own application
 
@@ -175,7 +203,7 @@ services:
     ports:
       - 127.0.0.1:${WHOAMI_PORT:-8081}:8080
 EOF
-utm-cli create web --base ubuntu-26.04-arm64-r1 --app-dir ~/whoami --set WHOAMI_NAME=web
+utm-cli create web --base ubuntu-26.04-arm64-r1 --app-dir ~/whoami --env WHOAMI_NAME=web
 utm-cli start web
 utm-cli status web --service-url http://127.0.0.1:8081/
 ```
