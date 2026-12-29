@@ -1,25 +1,32 @@
-# Run Ubuntu and macOS VMs with utm-cli
+# Run Ubuntu, Debian and macOS VMs with utm-cli
 
-This guide takes you from a checkout to a running VM of either kind, then to an application in it. Everything runs on your Mac: there is no service to sign in to and nothing runs in the background.
+This guide takes you from the program to a running VM of each kind, then to an application and a notebook in it. Everything runs on your Mac: there is no service to sign in to and nothing runs in the background.
 
 | You need | Notes |
 | --- | --- |
 | Apple Silicon Mac | A VM uses 4 cores and 6 GB of memory unless you choose otherwise. Run one such VM at a time on a 16 GB Mac. |
 | [UTM](https://mac.getutm.app/) 5.0.9 or later | The stock app, in `/Applications`. |
-| Command Line Tools | `xcode-select --install`, for `swift build`. |
-| Free disk space | About 4 GB for the Ubuntu base; a macOS VM has a 64 GB disk that fills as it is used. |
+| Command Line Tools | `xcode-select --install`, for `swift build` and for a macOS base. |
+| `qemu-img` | Only to build a Linux base, for example `brew install qemu`. |
+| Free disk space | A few GB for a Linux base; a macOS VM has a 64 GB disk that fills as it is used. |
 
 Local data goes to `~/utm-data`: downloads in `cache/`, bases in `images/`, VMs' state in `instances/`. Set `UTM_DATA` to use another folder.
 
 ## 1. Build and install
 
+Install a [release](../README.md#install), or build the program:
+
 ```bash
 git clone https://github.com/romancone/utm-cli && cd utm-cli
-swift build -c release
-mkdir -p ~/.local/bin && cp .build/release/utm-cli ~/.local/bin/
+B=$(mktemp -d)
+swift build -c release --scratch-path "$B" --manifest-cache none
+mkdir -p ~/.local/bin && cp "$B/release/utm-cli" ~/.local/bin/
+utm-cli version
 ```
 
-Put `~/.local/bin` on your `PATH`, or call the program by its path. To remove it, delete that one file.
+Put `~/.local/bin` on your `PATH`, or call the program by its path. To remove it, delete that one file. The program is complete in that file: it needs no checkout afterwards, not even to build a base.
+
+`utm-cli version` prints the version and the exact commit the program was built from, and says so if the checkout had uncommitted changes. Every base it builds records that. A build folder inside the checkout counts as a change, which is why `--scratch-path` names a folder outside it; `--manifest-cache none` keeps SwiftPM from reusing an answer of an earlier state of the checkout.
 
 The first command that talks to UTM makes macOS ask once whether your terminal may control UTM. Allow it.
 
@@ -33,7 +40,11 @@ It prints the bases and applications of the [recipe catalog](https://github.com/
 
 ```text
 ubuntu
-  base         ubuntu-26.04-arm64-r1    published archive, downloaded and verified
+  base         ubuntu-26.04-arm64-r1    published archive, downloaded and verified, or built on this Mac
+  application  llama.cpp/b13499-r1    settings: LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
+
+debian
+  base         debian-13-arm64-r1    published archive, downloaded and verified, or built on this Mac
   application  llama.cpp/b13499-r1    settings: LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
 
 macos
@@ -42,9 +53,11 @@ macos
   application  mlx-lm/0.32.2-r1    settings: MODEL_PATH, PORT, METAL_SHIM
 ```
 
-The catalog is read at the commit this version was tested with. `--catalog-commit <sha>` reads another published commit and `--catalog <folder>` a local checkout.
+Ubuntu and Debian share the Linux applications, so the same application is listed for both. `--os ubuntu`, `--os debian` or `--os macos` lists one guest. The catalog is read at the commit this version was tested with. `--catalog-commit <sha>` reads another published commit and `--catalog <folder>` a local checkout.
 
-## 3. An Ubuntu VM
+## 3. An Ubuntu or Debian VM
+
+The two Linux guests work the same way. The examples use Ubuntu; for Debian the base is `debian-13-arm64-r1`.
 
 ```bash
 utm-cli create lab --base ubuntu-26.04-arm64-r1
@@ -52,9 +65,18 @@ utm-cli start lab
 utm-cli ssh lab
 ```
 
-`create` downloads the published archive once, compares it with its manifest and the catalog's pins before it unpacks anything, and keeps the unpacked base read-only in `~/utm-data/images/`. Later VMs are made from that base without a download. Each VM is a copy with its own UTM identifier, network address, SSH key and first-boot data. `start` waits until the VM accepts its key and its first boot is finished.
+`create` looks for a published release of exactly that base. It downloads the archive once, compares it with its manifest and the catalog's pins before it unpacks anything, and keeps the unpacked base read-only in `~/utm-data/images/`. Later VMs are made from that base without a download. If there is no such release, or its files do not match the catalog's pins, nothing else stands in. Build the base on your Mac instead and name its bundle:
 
-You are `ubuntu` in the VM, with `sudo` and Docker. SSH reaches the VM through a port on your Mac's loopback address only.
+```bash
+utm-cli build --base ubuntu-26.04-arm64-r1 --output ~/utm-data/images/ubuntu-26.04-arm64/r1
+utm-cli create lab --base ~/utm-data/images/ubuntu-26.04-arm64/r1/ubuntu-26.04-arm64-r1.utm
+```
+
+`build --base` reads the official source image, its build and digest and the build document from the catalog, verifies the image before anything boots, and writes a sealed bundle, an archive and its records. [The Linux image builder](linux-image-builder.md) has the details and the form with explicit values.
+
+Each VM is a copy with its own UTM identifier, network address, SSH key and first-boot data. `start` waits until the VM accepts its key and its first boot is finished.
+
+You are `vmuser` in the VM, with `sudo` without a password and Docker. SSH takes the VM's key only, and reaches the VM through a port on your Mac's loopback address. A VM created with an earlier version keeps the account it was created with, `ubuntu`; `utm-cli ssh` uses the right one either way.
 
 Choose the resources when you create a VM; the base stays as it is:
 
@@ -62,28 +84,19 @@ Choose the resources when you create a VM; the base stays as it is:
 utm-cli create small --base ubuntu-26.04-arm64-r1 --cpu-cores 2 --memory-mib 4096
 ```
 
-Ubuntu's first boot installs no updates. `--package-update` refreshes the package index and `--package-upgrade` installs pending upgrades; each is its own switch.
+A Linux VM's first boot installs no updates. `--package-update` refreshes the package index and `--package-upgrade` installs pending upgrades; each is its own switch.
 
 ## 4. A macOS VM
 
-A macOS base is not offered as a download. Build it once on your Mac, about 40 minutes with one step at the VM's window ([details](macos-image-builder.md)).
-
-The catalog pins `macos-27-arm64-r1` to one exact builder commit, `52786ea`. That builder takes its inputs as explicit values, so r1 is built with these commands. The values are the catalog's pins, and `utm-cli catalog list` has put the catalog, with the builder's configuration file, into your data folder:
+A macOS base is not offered as a download. Build it once on your Mac ([details](macos-image-builder.md)):
 
 ```bash
-utm-cli catalog list --os macos
-git clone https://github.com/romancone/utm-cli utm-cli-52786ea && cd utm-cli-52786ea
-git checkout 52786ea08f57c7ccd033ceca11d1064a44101781 && swift build -c release
-.build/release/utm-cli build macos \
-  --restore-url https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw \
-  --build 26C62 --sha256 4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87 \
-  --config "${UTM_DATA:-$HOME/utm-data}/cache/catalog/76d5e9ec121260059a44671c142d76eeff386337/base-image/macos/27/r1/build.toml" \
-  --revision r1 --output "${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/r1"
+utm-cli build --base macos-27-arm64-r1 --output "${UTM_DATA:-$HOME/utm-data}/images/macos-27-arm64/r1"
 ```
 
-If Apple no longer lists the pinned restore image, add `--no-publisher-check`. The base must lie below `images/macos-27-arm64/` of your data folder, where `create` looks for it.
+The command reads Apple's restore image, its build and SHA-256 and the builder's `build.toml` from the catalog, verifies the restore image and installs macOS from it. The installed program does all of it; no checkout is needed. The build has one step for a person, at the build machine's window: switching Screen Sharing on. The build prints what to do and waits. `--automate-consent` is your authorization for the build to do that step itself through UTM; if it is not sure of what it sees, it stops and the step is yours again. `--no-screen-sharing` skips the step.
 
-`utm-cli build macos --base macos-27-arm64-r1 --output <folder>` reads the same pins from the catalog. It builds only from a checkout at the pinned commit; from any other, this one included, it starts nothing and prints the commands above with the catalog's values. Add `--check-inputs` to check the arguments and the builder commit without downloading a restore image or installing anything; only the small catalog is fetched, if it is not in your cache yet.
+If Apple no longer lists the pinned restore image, add `--no-publisher-check`. The base must lie below `images/macos-27-arm64/` of your data folder, where `create` looks for it. Add `--check-inputs` to check the arguments and `build.toml` without downloading a restore image or installing anything; only the small catalog is fetched, if it is not in your cache yet. `utm-cli build macos --source-url ... --build ... --sha256 ... --input build.toml --revision r1 --output <folder>` is the same build from explicit values, without a catalog.
 
 Then:
 
@@ -106,10 +119,10 @@ utm-cli stop lab
 utm-cli remove lab
 ```
 
-- **`status`** reports seven things, each on its own: power, connectivity, SSH, storage, service, acceleration and benchmark. `untested` means the check could not be made, which is not a failure. Acceleration must name `Virtio-GPU Venus` in Ubuntu and a passing Metal capability probe in macOS.
+- **`status`** reports seven things, each on its own: power, connectivity, SSH, storage, service, acceleration and benchmark. For an instance whose workspace was switched it also shows the workspace mode and, in the Web mode, its address. `untested` means the check could not be made, which is not a failure. Acceleration must name `Virtio-GPU Venus` in a Linux guest and a passing Metal capability probe in macOS.
 - **`stop`** asks the guest to shut down and reports success only once UTM shows it stopped. If the guest does not shut down, `stop` fails and the VM keeps running; `stop --force` may then cut its power.
 - **`restart`** stops, waits for the confirmed stop and starts. A VM keeps its identity, its disk and its data across restarts, and its first boot never runs again.
-- **`stop`** on a stopped VM succeeds and changes nothing. **`start`** on a running VM starts nothing; if the VM has an application, it is handed to the guest when that has not happened yet, and in Ubuntu Docker Compose is asked to bring it up again, which can fail like any application start.
+- **`stop`** on a stopped VM succeeds and changes nothing. **`start`** on a running VM starts nothing; if the VM has an application, it is handed to the guest when that has not happened yet, and in a Linux guest Docker Compose is asked to bring it up again, which can fail like any application start.
 - **`remove`** deletes a stopped VM and its disk, after checking that the machine in UTM is still the one it created. The base, your models on the Mac and other VMs stay.
 - **One command at a time for a VM.** While `start`, `stop`, `restart`, `replace`, `bench` or `remove` runs on a VM, a second command on the same VM is refused at once and changes nothing.
 - **`create`** again with the same name and the same options finishes a creation that was interrupted, or finds the finished VM. Other options under the same name are refused.
@@ -120,12 +133,12 @@ Add `--json` to `create`, `start`, `stop`, `status`, `list` or `bench` to get th
 
 An application is chosen when the VM is created. This example is llama.cpp; the CLI knows nothing about it beyond its recipe folder. Bring your own GGUF model: nothing downloads one.
 
-**Ubuntu**
+**Ubuntu or Debian**
 
 ```bash
 utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --env LLAMA_MODEL=/models/model.gguf
 utm-cli start llama --no-app
-utm-cli ssh llama 'sudo install -d -o ubuntu -g ubuntu /srv/models'
+utm-cli ssh llama 'sudo install -d -o vmuser -g vmuser /srv/models'
 utm-cli put llama ~/Downloads/model.gguf /srv/models/model.gguf
 utm-cli start llama
 utm-cli status llama --service-url http://127.0.0.1:8080/health
@@ -142,7 +155,7 @@ utm-cli start llama-mac
 utm-cli status llama-mac --service-url http://127.0.0.1:8080/health
 ```
 
-`start --no-app` boots the VM without the application, so you can put the model in first. The next `start` hands the recipe and its settings to the guest: Docker Compose runs it in Ubuntu, mise in macOS. The service answers once the model is loaded; until then `status` shows the service check as failed with HTTP 503.
+`start --no-app` boots the VM without the application, so you can put the model in first. The next `start` hands the recipe and its settings to the guest: Docker Compose runs it in a Linux guest, mise in macOS. The Linux applications are the same for Ubuntu and Debian: name either base with the same `--app`. The service answers once the model is loaded; until then `status` shows the service check as failed with HTTP 503.
 
 The API listens inside the VM only and has no authentication. The `r1` revisions above declare no interfaces, so nothing is forwarded for them: ask them in the VM with `utm-cli ssh`, or forward the port with your own `ssh -L`. The rest of this section is for a recipe that declares its interfaces, such as the `r2` revisions below (`--app llama.cpp/b13499-r2`). For those, `start` forwards every declared interface to this Mac's loopback address and prints the addresses; `status` shows them again, and a second `start` reopens a forward that ended:
 
@@ -176,7 +189,7 @@ utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2
 utm-cli start llama
 ```
 
-`create` says what is known about the combination before it makes anything. It is called tested only when the catalog records a run of exactly these recipe files on a base made from the same inputs, with the same runtime and GPU path (`docs/results/tested.toml` in the catalog); the names of a base and a recipe alone prove nothing, so a recipe you edited, a local folder or a base built from other inputs is announced as untested. A combination that cannot work, such as a macOS recipe on an Ubuntu base, is refused.
+`create` says what is known about the combination before it makes anything. It is called tested only when the catalog records a run of exactly these recipe files on a base made from the same inputs, with the same runtime and GPU path (`docs/results/tested.toml` in the catalog); the names of a base and a recipe alone prove nothing, so a recipe you edited, a local folder or a base built from other inputs is announced as untested. A combination that cannot work, such as a macOS recipe on a Linux base, is refused.
 
 The [catalog](https://romancone.github.io/utm-recipes/) has a page for every revision that shows its settings and writes this command, with the exact catalog commit. Each application's guide says what it needs and how to check it.
 
@@ -188,9 +201,9 @@ A recipe declares its settings with defaults (`utm-cli catalog list` names them)
 utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2 --env CONTEXT_SIZE=8192 --env LLAMA_PORT=9090
 ```
 
-- **What is accepted.** A setting the recipe declares. In a macOS guest also a variable of your own, because mise hands the whole environment file to the application. In an Ubuntu guest a variable the Compose file does not read is refused, because Compose would not hand it on. `UTM_VAR_*` is the recipe's interface metadata and cannot be overridden.
+- **What is accepted.** A setting the recipe declares. In a macOS guest also a variable of your own, because mise hands the whole environment file to the application. In a Linux guest a variable the Compose file does not read is refused, because Compose would not hand it on. `UTM_VAR_*` is the recipe's interface metadata and cannot be overridden.
 - **Secrets.** utm-cli takes, keeps and delivers no secret. The public default models need none. For a model that needs a credential, connect to the VM with `utm-cli ssh` and set the credential there with the application's own tools; the application's guide has the steps. `--secret NAME` only marks a variable as one you set in the VM: `create` and `status` show its name, and a value for it in `--env` or `--env-file` is refused before anything is made. A marked name gets no line at all in the application's environment file in the VM, not even the recipe's default, so an application that needs the variable does not start until you have set it there. A setting that holds the port of an interface cannot be marked. The owner of the Mac can read everything in a VM, and the VM or the application may keep a credential on its disk once you entered it. A credential is not carried to a replacement: set it again in the new VM.
-- **Autostart.** The guest starts the application at every boot. `--no-autostart` prepares it and leaves starting it to you, in the guest; `start` prints the command. It then stays off after every boot, a reboot from inside the guest included, until you start it again: in an Ubuntu guest utm-cli puts a `compose.override.yaml` next to the recipe's file that sets every service's restart policy to `no`.
+- **Autostart.** The guest starts the application at every boot. `--no-autostart` prepares it and leaves starting it to you, in the guest; `start` prints the command. It then stays off after every boot, a reboot from inside the guest included, until you start it again: in a Linux guest utm-cli puts a `compose.override.yaml` next to the recipe's file that sets every service's restart policy to `no`.
 
 Settings are fixed at creation. A VM with other settings, or another revision of the recipe, is a new VM with its own disk and identity:
 
@@ -203,7 +216,7 @@ utm-cli replace llama2 --as llama3 --unset CONTEXT_SIZE --app llama.cpp/b13499-r
 
 ### Your own application
 
-Any folder with a `compose.yaml` (Ubuntu) or a `mise.toml` with `install` and `start` tasks (macOS) is an application, with an optional `.env.example` for its settings and at most three files. For example, a small web service that has nothing to do with models:
+Any folder with a `compose.yaml` (Ubuntu and Debian) or a `mise.toml` with `install` and `start` tasks (macOS) is an application, with an optional `.env.example` for its settings and at most three files. For example, a small web service that has nothing to do with models:
 
 ```bash
 mkdir -p ~/whoami && cat > ~/whoami/compose.yaml <<'EOF'
@@ -220,7 +233,43 @@ utm-cli start web
 utm-cli status web --service-url http://127.0.0.1:8081/
 ```
 
-## 7. Measure
+## 7. Workspace
+
+Every base built with version 0.5.0 or later carries JupyterLab, installed and off. An instance has two modes. In the CLI mode, which every new instance starts in, there is SSH and the application and no JupyterLab. The Web mode adds JupyterLab. Switching changes nothing else: the instance, its settings, its files, SSH and the application stay as they are.
+
+```bash
+utm-cli workspace lab status
+utm-cli workspace lab web          # add --port <n> to fix the port on this Mac
+utm-cli workspace lab token
+utm-cli workspace lab cli
+```
+
+- **`web`** enables JupyterLab in the running VM, for the VM's account, and waits until it answers there. It listens on the VM's loopback address only. Then an SSH forward brings it to this Mac's loopback address: port 8888 when it is free, otherwise the port it had before or another free one. The command prints the address to open, `http://127.0.0.1:<port>/lab`, and what a request without the token got. A port given with `--port` that is in use is refused.
+- **`token`** prints the instance's token, and nothing else, on standard output. Paste it into the page. The token is made in the VM when the workspace is first enabled, differs for every instance and stays in the VM, in a file only the account can read. No other command prints it, and it is in no address and no log of this program.
+- **`cli`** closes the forward, then stops and disables JupyterLab in the VM. In a Linux guest it also removes kernel containers that are left.
+- **`status`** shows the mode and the service as the guest reports them, the JupyterLab version, the folder of the files and, when a forward is open, its address.
+
+The mode is kept in the VM, so it survives a restart of the guest and `stop` and `start`: `stop` ends the forward, and `start` opens it again for an instance in the Web mode and prints its address. `utm-cli status lab` shows the mode as this program last switched it. `--json` prints the result of `web`, `cli` and `status` as JSON; it never holds the token.
+
+**Files.** JupyterLab shows the folder `~/workspace` of the VM. The same folder is there over SSH, so files go both ways:
+
+```bash
+utm-cli put lab notes.txt workspace/notes.txt
+utm-cli ssh lab ls workspace
+```
+
+**Kernels.** JupyterLab has its own Python, apart from every application. A notebook that should run in an application's environment needs a kernel of that environment. Add one only for an application whose guide says it supports notebooks:
+
+```bash
+utm-cli workspace mac kernel app --python /path/in/the/guest/to/python
+utm-cli workspace lab kernel app --service <Compose service>
+```
+
+`--python` names an interpreter in the guest; it works in every guest. `--service` is for a Linux instance: the kernel runs in a one-off container of that service of the instance's application, with the same image, settings, volumes and devices, and with `~/workspace` mounted. The container publishes no port, and the image must hold Python with `pip`. In both forms `ipykernel` is installed into a folder of its own, not into the application's environment. A kernel name has lower-case letters, digits, dots, hyphens and underscores.
+
+An instance of a base built before the workspace was part of a base has none; the commands say so.
+
+## 8. Measure
 
 `bench` sends one request you declare to a service in the VM: once cold, then five times warm. It records every answer, the numbers under the key you name, the median of the warm runs, how busy the Mac's GPU was meanwhile, and what exactly was measured: the base, the recipe's files, the settings, the request and the digests of the files you list.
 
@@ -242,12 +291,12 @@ The result names two different things: what the guest offers (Vulkan through Ven
 Every input can be a local path, and then nothing is fetched:
 
 ```bash
-utm-cli create lab2 --base ~/utm-data/images/ubuntu-26.04-arm64/r1-7550bbb5/ubuntu-26.04-arm64-r1.utm --app-dir ~/whoami
+utm-cli create lab2 --base ~/utm-data/images/ubuntu-26.04-arm64/r1/ubuntu-26.04-arm64-r1.utm --app-dir ~/whoami
 ```
 
-An Ubuntu base on disk is one that `utm-cli base get ubuntu-26.04-arm64-r1` unpacked from a verified archive; its record lies next to it. A macOS base has the manifest of its build next to it. `utm-cli base verify <bundle.utm>` reads every file of a base and compares it with that record.
+A Linux base on disk is one you built, with its build report (`<base>.build.json`) next to it, or one that `utm-cli base get <base>` unpacked from a verified published archive, with the record of that verification next to it. A macOS base has the manifest of its build next to it. `utm-cli base verify <bundle.utm>` reads every file of a base and compares it with that record.
 
-To rebuild the Ubuntu base yourself instead of downloading it, see [the Ubuntu image builder](ubuntu-image-builder.md).
+A base can be built without the catalog as well: [the Linux image builder](linux-image-builder.md) and [the macOS image builder](macos-image-builder.md) show the commands with explicit values.
 
 ## Good to know
 

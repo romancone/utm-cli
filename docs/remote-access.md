@@ -1,7 +1,7 @@
 # Remote access
 
 One person per VM starts it, uses it and stops it from another computer with nothing but OpenSSH. The same steps
-and the same rules apply to an Ubuntu and a macOS guest. Local use needs none of this: no service runs unless you
+and the same rules apply to an Ubuntu, a Debian and a macOS guest. Local use needs none of this: no service runs unless you
 enable it.
 
 ## What it is made of
@@ -52,7 +52,7 @@ What must be true while people use it:
 - macOS has allowed the program to control UTM. The first request shows the question once; `diagnose` reports it.
 - The Mac is awake. The service holds it awake while it runs.
 - macOS may ask once whether `utm-cli` may find devices on your local network. Allow it: a macOS guest is
-  reached at an address of UTM's shared network. An Ubuntu guest is reached on the Mac's loopback and needs none.
+  reached at an address of UTM's shared network. A Linux guest is reached on the Mac's loopback and needs none.
 - UTM opens a window for a VM it starts. `utm-cli` minimizes it once the guest answers and closes it when the VM
   has stopped; UTM offers no start without one.
 
@@ -108,10 +108,25 @@ outside the guest.
   Every start of a macOS guest installs a small agent in its desktop session (`~/Library/LaunchAgents/utm-cli.screen-refresh.plist`)
   that alternates one corner pixel while Screen Sharing is on: without it Screen Sharing shows a typed character
   only with the next key or click.
-- **Ubuntu guest, RDP.** The published base has no desktop. Its administrator installs one, for example
+- **Ubuntu or Debian guest, RDP.** A Linux base has no desktop. Its administrator installs one, for example
   `sudo apt-get update && sudo apt-get install xrdp xorgxrdp xfce4 dbus-x11`, sets `port=tcp://127.0.0.1:3389` in `/etc/xrdp/xrdp.ini`,
-  writes `xfce4-session` to `~/.xsession`, restarts `xrdp` and sets a password with `sudo passwd ubuntu`. Then
+  writes `xfce4-session` to `~/.xsession`, restarts `xrdp` and sets a password for the guest's account with
+  `sudo passwd vmuser` (`ubuntu` in a VM created with an earlier version). Then
   `ssh -F ssh_config -N -L 127.0.0.1:13389:127.0.0.1:3389 lab` and an RDP client at `127.0.0.1:13389`.
+
+### Workspace
+
+A VM of a base built with version 0.5.0 or later carries JupyterLab, off. Like the desktop it is the guest's own,
+switched by its administrator, and it listens on the guest's loopback only.
+
+- In the guest shell: `utm-workspace on` enables it and `utm-workspace off` disables it; `utm-workspace status`
+  shows the mode. `utm-workspace token` prints the VM's own token: it is made in the guest and is not part of the
+  profile.
+- Then `ssh -F ssh_config -N -L 127.0.0.1:18888:127.0.0.1:8888 lab`, open `http://127.0.0.1:18888/lab` and paste
+  the token. Files are in `~/workspace` of the guest.
+
+On the Mac, the owner's `utm-cli workspace <name> web`, `cli`, `status` and `token` do the same for a local
+browser; see [the walkthrough](walkthrough.md#7-workspace).
 
 ## Limits
 
