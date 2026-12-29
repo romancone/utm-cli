@@ -192,7 +192,10 @@ public struct Compatibility: Equatable, Codable {
             if application.id != self.application { out.append("the application is \(application.id)") }
             if Dictionary(uniqueKeysWithValues: application.files.map { ($0.name, $0.sha256) }) != applicationFiles { out.append("the files of \(application.id) are not the tested ones") }
             if base.pin.id != self.base { out.append("the base is \(base.pin.id)") }
-            let mine = base.pin.inputs
+            // The builder of a Linux base is in the record of its verification or build, not in its pin: the pin is
+            // part of what identifies the instances made from the base, and stays as those were made with it.
+            var mine = base.pin.inputs
+            if mine["builder_commit"] == nil, let builder = base.builderCommit { mine["builder_commit"] = builder }
             // A record that leaves an input out has not shown that input to be the same: it is no exact match.
             for k in BasePin.requiredInputs(base.guest) where baseInputs[k] == nil { out.append("the record does not name the \(k) of the base it was run on") }
             for (k, v) in baseInputs.sorted(by: { $0.key < $1.key }) where mine[k] != v { out.append(mine[k] == nil ? "the base in hand does not show its \(k)" : "the \(k) of the base differs") }

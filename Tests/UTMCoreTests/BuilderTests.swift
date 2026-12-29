@@ -264,7 +264,7 @@ import Testing
         return b
     }
     /// A base built on this Mac is known by the report of its build: its inputs, its archive and its builder,
-    /// which are what a test record may name.
+    /// which are what a test record may name. The builder is not part of its pin.
     @Test func aBaseBuiltHereShowsItsInputsArchiveAndBuilder() throws {
         let dir = try Fixture.temporary(), b = try Self.bundle(dir)
         let commit = String(repeating: "5", count: 40), archive = String(repeating: "a", count: 64), source = String(repeating: "b", count: 128), document = String(repeating: "c", count: 64)
@@ -283,7 +283,17 @@ import Testing
         try JSONSerialization.data(withJSONObject: report).write(to: LinuxBuildReport.url(forBundle: b))
         let base = try ArtifactVerifier(runner: SystemRunner()).verifyLocal(bundle: b, deep: false)
         #expect(base.origin == .localBuild && base.pin.id == "debian-13-arm64-r1")
-        #expect(base.pin.inputs == ["archive_sha256": archive, "source_sha512": source, "cloud_init_sha256": document, "builder_commit": commit])
+        // The pin is what it was before a record could name the builder: instances made from the base keep their identity.
+        #expect(base.pin.inputs == ["archive_sha256": archive, "source_sha512": source, "cloud_init_sha256": document] && base.builderCommit == commit)
+        let folder = dir.appendingPathComponent("app"); try Files.makeDirectory(folder)
+        try Files.write("services: {}\n", to: folder.appendingPathComponent("compose.yaml"), mode: 0o644)
+        let app = try ApplicationRecipe.load(folder: folder, os: .linux)
+        func tested(_ builder: String) -> Compatibility.Tested {
+            Compatibility.Tested(base: "debian-13-arm64-r1", baseInputs: ["source_sha512": source, "cloud_init_sha256": document, "archive_sha256": archive, "builder_commit": builder],
+                                 application: app.id, applicationFiles: Dictionary(uniqueKeysWithValues: app.files.map { ($0.name, $0.sha256) }), runtime: "Docker Compose", backend: "vulkan-venus", evidence: "results.md")
+        }
+        #expect(tested(commit).differences(base: base, application: app).isEmpty)
+        #expect(tested(String(repeating: "6", count: 40)).differences(base: base, application: app) == ["the builder_commit of the base differs"])
     }
     @Test func aSealedBundleIsPackedTheSameWhateverTheTimeZoneAndPassesTheArchiveCheck() throws {
         let dir = try Fixture.temporary(), b = try Self.bundle(dir), runner = SystemRunner()

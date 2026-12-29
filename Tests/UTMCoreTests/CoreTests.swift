@@ -226,7 +226,11 @@ import Testing
         // The start time is kept in UTC, so the process is the same one in whatever time zone it is asked about;
         // a record of an earlier version, in local time, is still recognised.
         #expect(mine.started == OwnedProcess.startTime(of: pid, runner: runner, zone: "UTC") && mine.started != OwnedProcess.startTime(of: pid, runner: runner, zone: "Asia/Tokyo"))
-        #expect(OwnedProcess(pid: pid, started: try #require(OwnedProcess.startTime(of: pid, runner: runner, zone: nil))).isAlive(runner: runner))
+        let local = try #require(OwnedProcess.startTime(of: pid, runner: runner, zone: nil))
+        #expect(mine.utc == true && OwnedProcess(pid: pid, started: local).isAlive(runner: runner))
+        // A marked record is never matched by a time of another zone: that would be another process of the same identifier.
+        let elsewhere = try #require(OwnedProcess.startTime(of: pid, runner: runner, zone: "Asia/Tokyo"))
+        #expect(!OwnedProcess(pid: pid, started: elsewhere, utc: true).isAlive(runner: runner) && !OwnedProcess(pid: pid, started: elsewhere, utc: true).stop(runner: runner))
         #expect(mine.stop(runner: runner))
         for _ in 0..<50 where mine.isAlive(runner: runner) { usleep(100_000) }
         #expect(!mine.isAlive(runner: runner))

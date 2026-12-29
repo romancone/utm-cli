@@ -27,6 +27,15 @@ public extension CopyManager {
     static let workspaceGuestPort = 8888
     static let workspaceHelper = "/usr/local/bin/utm-workspace"
 
+    /// A command for the guest that succeeds only when the process of the workspace service itself listens on
+    /// the workspace port. Another program that holds the port, whatever it answers, is not taken for JupyterLab.
+    static func workspaceListens(_ guest: GuestKind) -> String {
+        let port = CopyManager.workspaceGuestPort
+        return guest.isLinux
+            ? "p=$(systemctl show -p MainPID --value \"utm-workspace@$(id -un).service\"); [ \"${p:-0}\" -gt 0 ] && ss -H -ltnp \"sport = :\(port)\" | grep -q \"pid=$p,\""
+            : "p=$(launchctl print gui/$(id -u)/org.utm.base.workspace 2>/dev/null | awk '$1 == \"pid\" {print $3; exit}'); [ -n \"$p\" ] && /usr/sbin/lsof -nP -a -p \"$p\" -iTCP:\(port) -sTCP:LISTEN >/dev/null 2>&1"
+    }
+
     internal func workspaceSession(_ r: CopyRecord) throws -> GuestSSH {
         guard let (_, session) = reachableSession(r) else { throw UTMError(.state, "\(r.name) does not answer on SSH; start it first: utm-cli start \(r.name)") }
         guard session.run("test -x \(CopyManager.workspaceHelper)").succeeded else {
@@ -64,10 +73,11 @@ public extension CopyManager {
                 var up = false
                 for _ in 0..<60 {
                     let service = CopyManager.fields(session.run("\(CopyManager.workspaceHelper) status").stdout)["service"]
-                    if service == "active", session.run("curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:\(CopyManager.workspaceGuestPort)/api/status").stdout == "403" { up = true; break }
+                    if service == "active", session.run(CopyManager.workspaceListens(r.kind)).succeeded,
+                       session.run("curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:\(CopyManager.workspaceGuestPort)/api/status").stdout == "403" { up = true; break }
                     sleep(2)
                 }
-                guard up else { throw UTMError(.guest, "the workspace of \(name) was enabled, but JupyterLab does not answer on the guest's loopback port \(CopyManager.workspaceGuestPort). If the application uses that port in the guest, give the application another one; utm-cli workspace \(name) status shows the service") }
+                guard up else { throw UTMError(.guest, "the workspace of \(name) was enabled, but JupyterLab does not listen and answer on the guest's loopback port \(CopyManager.workspaceGuestPort). If another program uses that port in the guest, give it another one; utm-cli workspace \(name) status shows the service") }
                 try openWorkspaceForward(&r, session: session, port: port)
             } else {
                 // The guest first: the record says CLI only once the guest has confirmed it.
