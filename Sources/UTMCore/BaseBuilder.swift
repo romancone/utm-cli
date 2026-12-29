@@ -244,17 +244,23 @@ public final class BaseBuilder {
         progress.step("preparing the guest")
         try ssh.require("clearing the staging folder", "rm -rf \(BaseBuilder.stage)")
         try ssh.copy(staged, to: BaseBuilder.stage, recursive: true)
-        // sudo reads the first line; prepare.sh reads the second to move the secure token. Loading the firewall can
-        // drop this session after the work is done, so the result is judged by its last line, once more if needed.
+        // sudo reads the first line; prepare.sh reads the second to move the secure token. Loading the firewall at the
+        // end cuts this session, so prepare.sh writes its result to a file in the guest and goes on without the
+        // session; the result is read from that file over a new connection, once it holds its last line.
+        let report = "\(BaseBuilder.stage)/prepare.out"
+        let first = ssh.run("sudo -S -p '' /bin/bash -c " + ShellQuote.quote("/bin/bash \(BaseBuilder.stage)/macos/prepare.sh \(BaseBuilder.stage) > \(report) 2>&1"),
+                            input: Data((password + "\n" + password + "\n").utf8), timeout: 1800)
         var prepared = ""
-        for attempt in 1...2 {
-            let r = ssh.sudo(["/bin/bash", "\(BaseBuilder.stage)/macos/prepare.sh", BaseBuilder.stage], password: password, moreInput: password + "\n", timeout: 1800)
-            prepared = r.output
-            try? Files.write(prepared, to: logs.appendingPathComponent("prepare.txt"), mode: 0o644)
-            if prepared.contains("\nprepared: ") || prepared.hasPrefix("prepared: ") { break }
-            guard attempt == 1, ssh.waitUntilReachable(seconds: 60, sleep: sleep) else { throw UTMError("preparing the guest failed: \(prepared)") }
-        }
-        guard prepared.contains("prepared: ") else { throw UTMError("preparing the guest failed: \(prepared)") }
+        let prepareEnd = Date().addingTimeInterval(180)
+        repeat {
+            if case .exited(0, let text, _) = ssh.run("cat \(report)", timeout: 20) { prepared = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if prepared.contains("prepared: ") { break }
+            // A script that ended with a status of its own has failed; one whose session was cut is still to finish.
+            if case .exited(let status, _, _) = first, status != 0 { break }
+            sleep(3)
+        } while Date() < prepareEnd
+        try? Files.write(prepared, to: logs.appendingPathComponent("prepare.txt"), mode: 0o644)
+        guard prepared.contains("prepared: ") else { throw UTMError("preparing the guest failed: \(prepared.isEmpty ? first.output : prepared)") }
         guard ssh.waitUntilReachable(seconds: 60, sleep: sleep) else { throw UTMError("the build machine stopped answering after prepare") }
         let installedShim = try ssh.require("reading the shim in the guest", "shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library)").split(separator: " ").first.map(String.init)
         guard installedShim == shim.libraryDigest else { throw UTMError("the shim in the guest is not the one built here") }

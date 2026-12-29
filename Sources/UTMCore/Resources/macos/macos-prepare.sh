@@ -17,6 +17,9 @@ LIB=/usr/local/libexec/utm-base
 U=vmuser
 H=imagesetup
 [ "$(id -u)" = 0 ] || { echo 'run as root' >&2; exit 1; }
+# Loading the firewall at the end cuts the SSH session this runs in. The work goes on to its last line regardless;
+# the builder reads the result from the file it names, not from the session.
+trap '' HUP
 [ -f "$S/pins.json" ] || { echo "no pins.json in $S" >&2; exit 1; }
 id "$U" >/dev/null 2>&1 || { echo "no account $U: provision the build VM with it" >&2; exit 1; }
 
@@ -53,9 +56,12 @@ ln -sf "$LIB/utm-metal-shim" /usr/local/bin/utm-metal-shim
 ln -sf "$LIB/utm-workspace" /usr/local/bin/utm-workspace
 # The workspace LaunchAgent is in every base and disabled for the account: a copy's owner enables it. The switch
 # is kept by launchd in its own file, which the seal reads again.
+# macOS loads a new agent into the running session as soon as its file is there, so it is disabled first and
+# unloaded after.
+launchctl disable "gui/$GUI_UID/org.utm.base.workspace"
 install -o root -g wheel -m 0644 "$S/macos/org.utm.base.workspace.plist" /Library/LaunchAgents/org.utm.base.workspace.plist
 plutil -lint /Library/LaunchAgents/org.utm.base.workspace.plist >/dev/null
-launchctl disable "gui/$GUI_UID/org.utm.base.workspace"
+launchctl bootout "gui/$GUI_UID/org.utm.base.workspace" 2>/dev/null || true
 
 # 1. Secure token. No password is ever an argument: feed.exp answers the prompts from the environment.
 st() { sysadminctl -secureTokenStatus "$1" 2>&1 | grep -o -E 'ENABLED|DISABLED' | head -1; }
@@ -104,6 +110,10 @@ fi
 [ "$("$WS/tools/jupyterlab/bin/jupyter-lab" --version)" = "$(jq -er .workspace.jupyterlab "$S/pins.json")" ] || { echo 'JupyterLab is not the pinned version' >&2; exit 1; }
 [ "$(/usr/libexec/PlistBuddy -c 'Print :org.utm.base.workspace' "/var/db/com.apple.xpc.launchd/disabled.$GUI_UID.plist" 2>/dev/null)" = true ] \
   || { echo 'the workspace LaunchAgent is not disabled' >&2; exit 1; }
+launchctl bootout "gui/$GUI_UID/org.utm.base.workspace" 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$GUI_UID/org.utm.base.workspace" >/dev/null 2>&1 || break; sleep 1; done
+! launchctl print "gui/$GUI_UID/org.utm.base.workspace" >/dev/null 2>&1 || { echo 'the workspace LaunchAgent is loaded in the build session' >&2; exit 1; }
+! pgrep -f 'jupyter-lab' >/dev/null || { echo 'JupyterLab runs in the build machine' >&2; exit 1; }
 
 # The Metal capability shim: library, capability probe and notices in one folder, as built and listed by the builder.
 SHIM=/usr/local/lib/utm-base/metal-shim
