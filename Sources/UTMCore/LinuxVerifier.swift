@@ -103,6 +103,7 @@ public final class LinuxVerifier {
 
     public func verify(_ request: Request) throws -> Bool {
         let fm = FileManager.default
+        lines = []      // the results of this run alone
         let (m, _) = try ReleaseManifest.load(request.manifest)
         var pin = try request.pin ?? BasePin(id: m.tag)
         guard pin.id == m.tag else { throw UTMError(.incompatible, "the manifest is of \(m.tag), not \(pin.id)") }
@@ -136,7 +137,11 @@ public final class LinuxVerifier {
         for c in checked.notCompared { record("archive", "not compared, no pin given", c) }
         pin.archiveSHA256 = checked.archiveSHA256
         var builtTree: String?, builtMemory: String?
-        if let sealed = request.sealed, let report = try? Files.readJSON(LinuxBuildReport.self, from: LinuxBuildReport.url(forBundle: sealed)) {
+        if let sealed = request.sealed {
+            // A sealed bundle is named to be compared: without the report of its build there is nothing to compare with.
+            guard let report = try? Files.readJSON(LinuxBuildReport.self, from: LinuxBuildReport.url(forBundle: sealed)) else {
+                throw UTMError(.missingData, "--sealed names \(sealed.path), but the report of its build, \(LinuxBuildReport.url(forBundle: sealed).lastPathComponent), is not next to it or cannot be read")
+            }
             builtTree = report.bundle.tree_sha256; builtMemory = String(report.hardware.memory_mib)
             check("archive", "the build report names this archive", report.archive.sha256, checked.archiveSHA256)
         }
@@ -252,7 +257,7 @@ public final class LinuxVerifier {
             // The clone's own disk: nothing of an earlier clone on it; then a marker and data.
             check(subject, "fresh disk: no marker of an earlier clone", ssh.run("cat /var/lib/clone-marker 2>/dev/null || echo none").stdout, "none")
             let written = ssh.run("echo \(subject) | sudo tee /var/lib/clone-marker >/dev/null && sudo dd if=/dev/urandom of=/var/tmp/write-test bs=1M count=64 status=none && sync && sha256sum /var/tmp/write-test | cut -c1-16", timeout: 300).stdout
-            record(subject, "64 MiB written to the clone's disk, sha256 prefix", written)
+            require(subject, "64 MiB written to the clone's disk, with a digest", written.range(of: "^[0-9a-f]{16}\\z", options: .regularExpression) != nil, written)
 
             progress.step("\(subject): restarting")
             powerOff(id, ssh: ssh)

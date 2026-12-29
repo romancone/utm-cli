@@ -10,6 +10,8 @@ public struct LinuxSource: Equatable {
     public let build: String        // Ubuntu: the serial, 20261212. Debian: the build with its suffix, 20261217-2695
     public let digest: String       // Ubuntu: SHA-256. Debian: SHA-512
     public static let releases: [GuestKind: [String]] = [.ubuntu: ["26.04"], .debian: ["13"]]
+    /// The suite a Debian release takes its kernel from.
+    static let backports = ["13": "trixie-backports"]
 
     public init(os: GuestKind, release: String, url: String, build: String, digest: String) throws {
         guard os.isLinux else { throw UTMError("a Linux base is ubuntu or debian", code: 2) }
@@ -65,7 +67,7 @@ public struct LinuxSource: Equatable {
             if serial.isEmpty { notes.append("the booted image names no build of its own; its identity rests on the verified SHA-512 and the address") }
             else { guard serial == build else { throw UTMError("the booted image reports build '\(serial)', not --build \(build)") } }
             // The kernel of a Debian base comes from trixie-backports, and the guest must be running it.
-            guard (facts["kernel_archive"] ?? "").contains("backports") else {
+            guard let archive = facts["kernel_archive"], archive.split(separator: "/").first.map(String.init) == LinuxSource.backports[release] else {
                 throw UTMError("the Debian guest runs kernel \(facts["kernel"] ?? "?") from \(facts["kernel_archive"] ?? "an unknown archive"), not one from trixie-backports; the build document must install it")
             }
             notes.append("kernel from \(facts["kernel_archive"] ?? ""): package \(facts["kernel_package"] ?? "") \(facts["kernel_package_version"] ?? "")")

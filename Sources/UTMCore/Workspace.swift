@@ -52,21 +52,29 @@ public extension CopyManager {
 
     /// Switches the mode of a running instance. `port` fixes the port on this Mac for the Web mode.
     func workspace(_ name: String, web: Bool, port: Int? = nil) throws -> WorkspaceStatus {
-        try exclusively(name) {
+        if let port, !(1...65535).contains(port) { throw UTMError(.invalidInput, "--port is a port number from 1 to 65535: \(port)", code: 2) }
+        return try exclusively(name) {
             var r = try ready(name)
             let session = try workspaceSession(r)
             if web {
                 try session.require("enabling the workspace", "\(CopyManager.workspaceHelper) on", timeout: 120)
                 r.workspace = WorkspaceState(web: true, forward: r.workspace?.forward, lastPort: r.workspace?.lastPort); try save(r)
-                // The service answers once JupyterLab has started; the forward is opened to a listener that is there.
+                // JupyterLab itself must answer: its service is up, and a request without the token is refused the
+                // way JupyterLab refuses it. Another program on that port of the guest is not taken for it.
                 var up = false
-                for _ in 0..<60 { if session.run("curl -s -o /dev/null --max-time 2 http://127.0.0.1:\(CopyManager.workspaceGuestPort)/api/status").succeeded { up = true; break }; sleep(2) }
-                guard up else { throw UTMError(.guest, "the workspace of \(name) was enabled but JupyterLab does not answer on the guest's loopback address; utm-cli workspace \(name) status shows its service") }
+                for _ in 0..<60 {
+                    let service = CopyManager.fields(session.run("\(CopyManager.workspaceHelper) status").stdout)["service"]
+                    if service == "active", session.run("curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:\(CopyManager.workspaceGuestPort)/api/status").stdout == "403" { up = true; break }
+                    sleep(2)
+                }
+                guard up else { throw UTMError(.guest, "the workspace of \(name) was enabled, but JupyterLab does not answer on the guest's loopback port \(CopyManager.workspaceGuestPort). If the application uses that port in the guest, give the application another one; utm-cli workspace \(name) status shows the service") }
                 try openWorkspaceForward(&r, session: session, port: port)
             } else {
+                // The guest first: the record says CLI only once the guest has confirmed it.
+                let off = try session.require("disabling the workspace", "\(CopyManager.workspaceHelper) off", timeout: 120)
+                guard off.contains("mode=cli") else { throw UTMError(.guest, "the guest did not confirm the CLI mode: \(off)") }
                 try closeWorkspaceForward(&r)
                 r.workspace = WorkspaceState(web: false, forward: nil, lastPort: r.workspace?.lastPort); try save(r)
-                try session.require("disabling the workspace", "\(CopyManager.workspaceHelper) off", timeout: 120)
             }
             return try workspaceReport(r, session: session)
         }
@@ -95,7 +103,7 @@ public extension CopyManager {
         var state = r.workspace ?? WorkspaceState(web: true)
         if let f = state.forward {
             if f.process.isAlive(runner: runner), port == nil || port == f.clientPort, Network.portOpen("127.0.0.1", f.clientPort, timeout: 1, runner: runner) { return }
-            try closeWorkspaceForward(&r); state = r.workspace ?? state
+            try closeWorkspaceForward(&r); try save(r); state = r.workspace ?? state
         }
         // The port the user fixed, else the one it had, else JupyterLab's own, else any free one.
         let taken = Set((r.forwards ?? []).map(\.clientPort))

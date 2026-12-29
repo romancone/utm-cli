@@ -123,7 +123,11 @@ let built = try LinuxBuilder(runner: runner, vm: adapter, data: data, progress: 
 
 // The same archive, checked the way its user would use it
 let verifier = LinuxVerifier(runner: runner, vm: adapter, data: data, progress: progress)
-let passed = try verifier.verify(.init(archive: built.archive, manifest: built.manifest!))
+// A build without a recorded recipe commit, or with a library built from changed sources, writes no public
+// manifest; such an archive has nothing to be checked against.
+if let manifest = built.manifest {
+    let passed = try verifier.verify(.init(archive: built.archive, manifest: manifest))
+}
 ```
 
 | Type | What it does |

@@ -42,6 +42,7 @@ import Testing
         let notes = try d.checkGuest(deb)
         #expect(notes.contains { $0.contains("trixie-backports") && $0.contains("6.18.5-1~bpo13+1") } && notes.contains { $0.contains("names no build") })
         #expect(throws: UTMError.self) { try d.checkGuest(deb.merging(["kernel_archive": "trixie/main"]) { $1 }) }
+        #expect(throws: UTMError.self) { try d.checkGuest(deb.merging(["kernel_archive": "bookworm-backports/main"]) { $1 }) }
         #expect(throws: UTMError.self) { try d.checkGuest(deb.merging(["kernel": "6.12.1+deb13-arm64"]) { $1 }) }
     }
 }
@@ -201,6 +202,34 @@ import Testing
         #expect(id.version == BuilderIdentity.version && id.version.split(separator: ".").count == 3)
         if let c = id.commit { #expect(Names.commit(c)) }
         #expect(id.summary.contains(id.version))
+    }
+}
+
+@Suite struct WorkspaceRules {
+    @Test func theWorkspacePinsAreExactThreePartVersions() throws {
+        let dir = try Fixture.temporary()
+        #expect(try BuildConfig.load(try Fixture.writeConfig(Fixture.config, in: dir)).pins.workspace.python == "3.12.16")
+        for (key, value) in [("python", "3.12"), ("jupyterlab", "4.7"), ("jupyterlab", "4.7.0.1"), ("python", "latest")] {
+            #expect(throws: UTMError.self, "accepted workspace.\(key) = \(value)") { try BuildConfig.load(try Fixture.writeConfig(Fixture.changed(["workspace", key], to: value), in: dir)) }
+        }
+    }
+    @Test func bothHelpersMakeOneTokenTakeFullInterpreterPathsAndTheKernelRunsPythonWhateverTheEntrypoint() {
+        let linux = String(decoding: GuestAssets.named("utm-workspace", in: GuestAssets.linux).bytes, as: UTF8.self)
+        let mac = String(decoding: GuestAssets.named("utm-workspace", in: GuestAssets.macos).bytes, as: UTF8.self)
+        for helper in [linux, mac] {
+            #expect(helper.contains("ln \"$t\" \"$conf/token\"") && helper.contains("name the interpreter by its full path"))
+        }
+        #expect(linux.contains("--entrypoint python kernel -c"))
+        #expect(mac.contains("the workspace service is still loaded"))
+    }
+    /// Two callers at once get one token: run against the real helper's function in a scratch home.
+    @Test func concurrentCallersGetTheSameToken() throws {
+        let home = try Fixture.temporary()
+        let helper = Fixture.linuxAssets.appendingPathComponent("utm-workspace").path
+        let script = "for i in 1 2 3 4 5 6 7 8; do HOME=\(home.path) sh \(helper) token & done; wait"
+        let out = SystemRunner().run("/bin/sh", ["-c", script]).stdout.split(separator: "\n").map(String.init)
+        #expect(out.count == 8 && Set(out).count == 1 && out[0].count == 48)
+        #expect(Files.text(home.appendingPathComponent(".config/utm-workspace/token")) == out[0])
     }
 }
 

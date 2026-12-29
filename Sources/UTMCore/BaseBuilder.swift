@@ -254,13 +254,13 @@ public final class BaseBuilder {
         let prepareEnd = Date().addingTimeInterval(180)
         repeat {
             if case .exited(0, let text, _) = ssh.run("cat \(report)", timeout: 20) { prepared = text.trimmingCharacters(in: .whitespacesAndNewlines) }
-            if prepared.contains("prepared: ") { break }
+            if prepared.hasSuffix("prepare=complete") { break }
             // A script that ended with a status of its own has failed; one whose session was cut is still to finish.
             if case .exited(let status, _, _) = first, status != 0 { break }
             sleep(3)
         } while Date() < prepareEnd
         try? Files.write(prepared, to: logs.appendingPathComponent("prepare.txt"), mode: 0o644)
-        guard prepared.contains("prepared: ") else { throw UTMError("preparing the guest failed: \(prepared.isEmpty ? first.output : prepared)") }
+        guard prepared.contains("prepared: "), prepared.hasSuffix("prepare=complete") else { throw UTMError("preparing the guest failed: \(prepared.isEmpty ? first.output : prepared)") }
         guard ssh.waitUntilReachable(seconds: 60, sleep: sleep) else { throw UTMError("the build machine stopped answering after prepare") }
         let installedShim = try ssh.require("reading the shim in the guest", "shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library)").split(separator: " ").first.map(String.init)
         guard installedShim == shim.libraryDigest else { throw UTMError("the shim in the guest is not the one built here") }
@@ -344,7 +344,13 @@ public final class BaseBuilder {
                     clipboard("")
                     consentNote = "automated through stock UTM's console input with the owner's authorization, \(Int(Date().timeIntervalSince(began))) s"
                 case .stopped(let reason, let inputs):
-                    consentNote = "automation stopped after \(inputs) inputs (\(reason)); finished by a person"
+                    // A stop after the permission is there means something else is not as expected, another
+                    // service changed for example. Nobody is left to finish the step, and such a guest is not sealed.
+                    if permission() == "granted" {
+                        clipboard("")
+                        throw UTMError("the automated Screen Sharing step stopped after macOS had granted the permission: \(reason). The guest is not in the expected state and was not sealed; build again, or without --automate-consent")
+                    }
+                    consentNote = "automation stopped after \(inputs) inputs (\(reason)); left to a person"
                     progress.note("the automated Screen Sharing step stopped: \(reason). It is now a person's step")
                 }
                 consent.append(consentNote)

@@ -338,7 +338,7 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         if let app = r.application { say("\(name): application \(app)") }
         showConnections(name, r.connections, guide: try s.copies.load(name).guide)
         if let w = try s.copies.load(name).workspace, w.web {
-            say(w.forward.map { "\(name): workspace (web mode) at http://127.0.0.1:\($0.clientPort)/lab on this Mac; token: utm-cli workspace \(name) token" } ?? "\(name): the workspace is in web mode, but its forward is not open: utm-cli workspace \(name) web")
+            say(w.forward.flatMap { $0.process.isAlive(runner: s.runner) ? "\(name): workspace (web mode) at http://127.0.0.1:\($0.clientPort)/lab on this Mac; token: utm-cli workspace \(name) token" : nil } ?? "\(name): the workspace is in web mode, but its forward is not open: utm-cli workspace \(name) web")
         }
         if unready { exit(1) }
     case "stop":
@@ -386,7 +386,7 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
             if let guide = record.guide { print("  guide         \(guide)") }
         }
         if let w = record.workspace {
-            let forward = w.forward.flatMap { s.runner.run("/bin/ps", ["-p", String($0.process.pid)]).ok ? "http://127.0.0.1:\($0.clientPort)/lab (asks for the token: utm-cli workspace \(name) token)" : nil }
+            let forward = w.forward.flatMap { $0.process.isAlive(runner: s.runner) ? "http://127.0.0.1:\($0.clientPort)/lab (asks for the token: utm-cli workspace \(name) token)" : nil }
             print("  workspace     \(w.web ? "web" : "cli")\(w.web ? ": \(forward ?? "no forward open on this Mac; utm-cli workspace \(name) web opens it")" : ": JupyterLab is off; utm-cli workspace \(name) web switches it on")")
         }
     case "list":

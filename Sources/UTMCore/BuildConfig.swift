@@ -90,7 +90,7 @@ public struct BuilderPins: Codable, Equatable {
             guard Names.relativePath(t.archive_binary) else { throw UTMError("builder.tools.\(name).archive_binary must be a path inside the archive", code: 2) }
         }
         for (name, v) in [("jupyterlab", workspace.jupyterlab), ("python", workspace.python)] {
-            guard v.range(of: "^[0-9]+(\\.[0-9]+){1,3}\\z", options: .regularExpression) != nil else { throw UTMError("workspace.\(name) must be an exact version, like 4.7.0", code: 2) }
+            guard v.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+\\z", options: .regularExpression) != nil else { throw UTMError("workspace.\(name) must be an exact version, like 4.7.0", code: 2) }
         }
         guard metal_shim.repository.hasPrefix("https://") else { throw UTMError("metal_shim.repository must be an https:// address", code: 2) }
         guard Names.commit(metal_shim.commit) else { throw UTMError("metal_shim.commit must be a full commit (40 hexadecimal digits), not a branch or tag", code: 2) }

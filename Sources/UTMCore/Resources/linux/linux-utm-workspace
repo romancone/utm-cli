@@ -23,7 +23,17 @@ unit="utm-workspace@$(id -un).service"
 label=utm.workspace.kernel
 launcher='import sys; sys.path.append(sys.argv.pop(1)); from ipykernel.kernelapp import launch_new_instance; launch_new_instance()'
 
-token() { [ -s "$conf/token" ] || { mkdir -p "$conf"; (umask 077; od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$conf/token"); }; }
+# The token is made once. Two callers at the same moment get the same one: each writes its own file and only the
+# first is given the name.
+token() {
+  [ -s "$conf/token" ] && return 0
+  mkdir -p "$conf"
+  t=$(umask 077; mktemp "$conf/.token.XXXXXX")
+  od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$t"
+  ln "$t" "$conf/token" 2>/dev/null || true
+  rm -f "$t"
+  [ -s "$conf/token" ]
+}
 spec() { # <name> <display name> <argv items...>
   n=$1; d=$2; shift 2; mkdir -p "$kernels/$n"
   { printf '{"display_name": "%s", "language": "python", "interrupt_mode": "message", "argv": [' "$d"; sep=
@@ -64,6 +74,7 @@ kernel)
   overlay=$data/overlay/$name; mkdir -p "$overlay" "$runtime"
   case $kind in
   --python)
+    case $target in /*) ;; *) echo "name the interpreter by its full path: $target" >&2; exit 2 ;; esac
     [ -x "$target" ] || { echo "no interpreter at $target" >&2; exit 1; }
     "$target" -m pip install -q --no-cache-dir --target "$overlay" "ipykernel==$IPYKERNEL"
     spec "$name" "$name" "$target" -c "$launcher" "$overlay" -f '{connection_file}' ;;
@@ -90,7 +101,7 @@ services:
       - $runtime:$runtime:ro
       - $files:$files
 YAML
-    spec "$name" "$name (container of $target)" docker compose --project-directory "$dir" -f "$dir/compose.yaml" -f "$k/compose.yaml" run --rm -T --no-deps kernel python -c "$launcher" /opt/kernel-overlay -f '{connection_file}' ;;
+    spec "$name" "$name (container of $target)" docker compose --project-directory "$dir" -f "$dir/compose.yaml" -f "$k/compose.yaml" run --rm -T --no-deps --entrypoint python kernel -c "$launcher" /opt/kernel-overlay -f '{connection_file}' ;;
   *) sed -n '2,10p' "$0"; exit 2 ;;
   esac ;;
 *) sed -n '2,10p' "$0"; exit 2 ;;

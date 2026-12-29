@@ -105,7 +105,7 @@ git clone https://github.com/romancone/utm-cli && cd utm-cli
 B=$(mktemp -d)
 swift build -c release --scratch-path "$B" --manifest-cache none
 mkdir -p ~/bin && cp "$B/release/utm-cli" ~/bin/
-utm-cli version
+~/bin/utm-cli version
 ```
 
 `utm-cli version` prints the version and the exact commit the program was built from, and every base it builds records them. The build folder is outside the checkout because one inside it counts as an uncommitted change; `--manifest-cache none` keeps SwiftPM from reusing an answer of an earlier state of the checkout.

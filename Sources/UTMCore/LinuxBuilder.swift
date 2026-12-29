@@ -377,6 +377,14 @@ public final class LinuxBuilder {
         try Files.makeDirectory(output, mode: 0o755)
         let bundle = output.appendingPathComponent("\(name).utm"), zip = output.appendingPathComponent("\(name)-utm.zip")
         let manifestFile = output.appendingPathComponent("\(name).manifest.json"), reportFile = LinuxBuildReport.url(forBundle: bundle)
+        // Only what this build put there is ever taken away again. Another build may have finished in the same
+        // folder since the check: its outputs are then found here, and they stay.
+        for existing in LinuxBuilder.outputs(name, in: output) where Files.exists(existing) {
+            if createdOutput { _ = rmdir(output.path) }
+            throw UTMError("\(existing.path) appeared while this build ran; another build wrote to the same --output. Nothing of it was changed")
+        }
+        do { try fm.moveItem(at: exported, to: bundle) }
+        catch { if createdOutput { _ = rmdir(output.path) }; throw error }
         var recorded = false
         defer {
             if !recorded {
@@ -385,7 +393,6 @@ public final class LinuxBuilder {
                 if createdOutput { _ = rmdir(output.path) }
             }
         }
-        try fm.moveItem(at: exported, to: bundle)
         Files.setWritable(bundle, false)
         progress.step("computing the bundle digest")
         let tree = try Digest.tree(bundle)

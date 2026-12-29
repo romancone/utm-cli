@@ -136,3 +136,5 @@ echo "firewall rules: $(pfctl -s rules 2>/dev/null | wc -l | tr -d ' ')"
 echo "autologin: $(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || echo off)"
 echo "workspace: jupyterlab=$("$WS/tools/jupyterlab/bin/jupyter-lab" --version) python=$("$WS/tools/jupyterlab/bin/python" --version | cut -d ' ' -f 2) disk_kib=$(du -sk "$WS" | cut -f 1) agent=disabled"
 echo "metal_shim: $(shasum -a 256 "$SHIM/LumeMetalCapabilities-arm64.dylib" | cut -d ' ' -f 1)"
+# The last line: the builder reads the report only once it is whole.
+echo "prepare=complete"

@@ -121,7 +121,8 @@ public struct ScreenSharingConsent {
         if let asked {
             log("authorization dialog \(asked.width)x\(asked.height) at \(asked.x),\(asked.y)")
             // Inputs 2 and 3: paste the guest's clipboard into the focused password field, then Return.
-            guard console.ready(), guest.frontApplication() == layout.bundle else { return stop("focus changed before the password") }
+            // Looked at again right before the password leaves the clipboard: the dialog is still there and in front.
+            guard console.ready(), guest.frontApplication() == layout.bundle, let now = guest.screen(), dialog(now, over: main) != nil else { return stop("focus changed or the dialog went away before the password") }
             guard console.paste() else { return stop("UTM refused the paste") }
             inputs += 1; sleep(1)
             guard let s = guest.screen(), dialog(s, over: main) != nil, guest.frontApplication() == layout.bundle else { return stop("the dialog went away before Return") }
