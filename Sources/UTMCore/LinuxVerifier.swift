@@ -286,12 +286,16 @@ public final class LinuxVerifier {
             var answer: (status: Int32?, output: String) = (nil, "")
             for _ in 0..<60 {
                 sleep(5)
-                if let r = try? vm.guestRun(id, "/bin/sh", ["-c", "cloud-init status --wait >/dev/null 2>&1; echo \"system=$(systemctl is-system-running)\"; echo \"accounts=$(getent passwd vmuser builder ubuntu debian | wc -l | tr -d ' ')\"; echo \"keys=$(find / -xdev -name authorized_keys 2>/dev/null | wc -l | tr -d ' ')\""], timeout: 600), r.status == 0 { answer = r; break }
+                if let r = try? vm.guestRun(id, "/bin/sh", ["-c", "cloud-init status --wait >/dev/null 2>&1; echo \"system=$(systemctl is-system-running)\"; echo \"accounts=$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1}' /etc/passwd | tr '\\n' ' ' | sed 's/ $//')\"; echo \"passwords=$(awk -F: '$2 != \"\" && $2 !~ /^[!*]/ {print $1}' /etc/shadow | wc -l | tr -d ' ')\"; echo \"empty_passwords=$(awk -F: '$2 == \"\" {print $1}' /etc/shadow | wc -l | tr -d ' ')\"; echo \"keys=$(find / -xdev -name 'authorized_keys*' -exec cat {} + 2>/dev/null | grep -c -v -e '^$' -e '^#')\"; echo \"build_account=$(getent passwd builder >/dev/null && echo present || echo absent)\""], timeout: 600), r.status == 0 { answer = r; break }
             }
             let b = parse(answer.output)
             require("bare", "boots without first-boot data (the guest agent answers)", answer.status == 0, b["system"] ?? "no answer")
-            check("bare", "no login account without first-boot data", b["accounts"] ?? "?", "0")
+            // The distribution's own cloud-init may make its default account when it finds no first-boot data. What
+            // counts is that nobody can log in: no password that opens an account, no authorized key, no build account.
+            record("bare", "accounts the distribution made without first-boot data", b["accounts"] ?? "")
+            check("bare", "no account has a password without first-boot data", "\(b["passwords"] ?? "?") \(b["empty_passwords"] ?? "?")", "0 0")
             check("bare", "no authorized key without first-boot data", b["keys"] ?? "?", "0")
+            check("bare", "no build account", b["build_account"] ?? "?", "absent")
             try? vm.stop(id, by: .request)
             if !vm.wait(id, status: "stopped", seconds: 120, sleep: sleep) { try? vm.stop(id, by: .force); _ = vm.wait(id, status: "stopped", seconds: 30, sleep: sleep) }
             try vm.delete(id)
