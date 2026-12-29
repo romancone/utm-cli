@@ -3,10 +3,10 @@ import Testing
 @testable import UTMCore
 
 /// A recipe written for one test: a folder with the guest's file and an example environment.
-func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app") throws -> (app: ApplicationRecipe, folder: URL) {
+func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app") throws -> (app: ApplicationRecipe, folder: URL) {
     let folder = dir.appendingPathComponent("recipes/\(UUID().uuidString)/\(name)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let body = os == .ubuntu ? "services:\n  a:\n    image: x@sha256:\(String(repeating: "0", count: 64))\n    ports: [\"127.0.0.1:${APP_PORT:-8080}:80\", \"127.0.0.1:${ADMIN_PORT:-9000}:90\"]\n    environment:\n      TEXT: ${APP_TEXT:-hi}\n"
+    let body = os == .linux ? "services:\n  a:\n    image: x@sha256:\(String(repeating: "0", count: 64))\n    ports: [\"127.0.0.1:${APP_PORT:-8080}:80\", \"127.0.0.1:${ADMIN_PORT:-9000}:90\"]\n    environment:\n      TEXT: ${APP_TEXT:-hi}\n"
                              : "[env]\n_.file = \".env\"\n[tasks.install]\nrun = \"true\"\n[tasks.start]\nrun = \"true\"\n"
     try body.write(to: folder.appendingPathComponent(os.applicationFile), atomically: true, encoding: .utf8)
     try env.write(to: folder.appendingPathComponent(".env.example"), atomically: true, encoding: .utf8)
@@ -30,25 +30,25 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
     }
     @Test func thePortIsResolvedAfterTheOverridesAndTheAddressUsesTheForwardedPort() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
-        let app = try recipe(.ubuntu, env: Self.env, in: dir).app
+        let app = try recipe(.linux, env: Self.env, in: dir).app
         #expect(try app.interfaces(overrides: [:]).map(\.guestPort) == [8080, 8080, 9000, 9000])
         let moved = try app.interfaces(overrides: ["APP_PORT": "8181"])
         #expect(moved.map(\.guestPort) == [8181, 8181, 9000, 9000])
         #expect(moved[0].address(clientPort: 20001) == "http://127.0.0.1:20001/v1" && moved[3].address(clientPort: 9000) == "tcp://127.0.0.1:9000")
         // Shared ports need one forward each, distinct ports one each; a recipe without interfaces needs none.
         #expect(Set(moved.map(\.guestPort)).count == 2)
-        #expect(try recipe(.ubuntu, env: "APP_PORT=8080\n", in: dir).app.interfaces(overrides: [:]).isEmpty)
+        #expect(try recipe(.linux, env: "APP_PORT=8080\n", in: dir).app.interfaces(overrides: [:]).isEmpty)
     }
     @Test func aMissingReferenceOrAnInvalidPortIsRefused() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let missing = try recipe(.macos, env: "PORT=1\nUTM_VAR_API={OTHER}/\n", in: dir).app
         #expect(Shared.kind { _ = try missing.interfaces(overrides: [:]) } == .invalidInput)
-        let app = try recipe(.ubuntu, env: Self.env, in: dir).app
+        let app = try recipe(.linux, env: Self.env, in: dir).app
         for bad in ["0", "65536", "http", "", "080", " 80"] { #expect(Shared.kind { _ = try app.interfaces(overrides: ["APP_PORT": bad]) } == .invalidInput, "\(bad)") }
     }
     @Test func metadataIsNeitherASettingNorPartOfTheWorkloadEnvironment() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
-        let app = try recipe(.ubuntu, env: Self.env, in: dir).app
+        let app = try recipe(.linux, env: Self.env, in: dir).app
         #expect(app.declared == ["APP_PORT", "ADMIN_PORT", "APP_TEXT"])
         let env = try app.workloadEnvironment(overrides: ["APP_TEXT": "x"])
         #expect(!env.text.contains("UTM_VAR_") && env.value("APP_TEXT") == "x" && env.text.contains("# metadata"))
@@ -60,7 +60,7 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
 @Suite struct LaunchInputOrder {
     @Test func theFileComesBeforeTheIndividualOverridesAndDefaultsStay() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
-        let app = try recipe(.ubuntu, env: NamedInterfaces.env, in: dir).app
+        let app = try recipe(.linux, env: NamedInterfaces.env, in: dir).app
         let inputs = try LaunchInputs.prepare(application: app, file: [("APP_TEXT", "file"), ("APP_PORT", "8100")], overrides: [("APP_TEXT", "first"), ("APP_TEXT", "last")])
         #expect(inputs.settings == ["APP_TEXT": "last", "APP_PORT": "8100"])
         let env = try app.workloadEnvironment(overrides: inputs.settings)
@@ -68,7 +68,7 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
     }
     @Test func anExtraVariableIsTakenOnlyWhereTheRuntimeDeliversIt() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
-        let compose = try recipe(.ubuntu, env: NamedInterfaces.env, in: dir).app, mise = try recipe(.macos, env: "PORT=8080\n", in: dir).app
+        let compose = try recipe(.linux, env: NamedInterfaces.env, in: dir).app, mise = try recipe(.macos, env: "PORT=8080\n", in: dir).app
         #expect(Shared.kind { _ = try LaunchInputs.prepare(application: compose, overrides: [("HF_TOKEN_FILE", "x")]) } == .invalidInput)
         #expect(try LaunchInputs.prepare(application: mise, overrides: [("OMP_NUM_THREADS", "2")]).settings == ["OMP_NUM_THREADS": "2"])
         #expect(try mise.workloadEnvironment(overrides: ["OMP_NUM_THREADS": "2"]).value("OMP_NUM_THREADS") == "2")
@@ -216,7 +216,7 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
     @Test func aCombinationIsVerifiedUntestedOrIncompatibleAndNeverGuessed() throws {
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let s = try InstancesWithAnApplication.Setup(), base = Self.pinned(s.base)
-        let mise = try recipe(.macos, env: "PORT=8080\n", in: dir).app, compose = try recipe(.ubuntu, env: NamedInterfaces.env, in: dir).app
+        let mise = try recipe(.macos, env: "PORT=8080\n", in: dir).app, compose = try recipe(.linux, env: NamedInterfaces.env, in: dir).app
         let evidence = [Self.record(base, mise)]
         let yes = Compatibility.evaluate(base: base, application: mise, tested: evidence)
         #expect(yes.verdict == .verified && yes.reason.contains("example.invalid") && yes.tested.count == 1)
@@ -719,7 +719,7 @@ func recipe(_ os: GuestKind, env: String, in dir: URL, name: String = "demo-app"
         let marked = LaunchPlan(name: old.name, guest: old.guest, base: old.base, baseTreeSHA256: old.baseTreeSHA256, computeBackend: old.computeBackend, resources: old.resources,
                                 firstBoot: old.firstBoot, application: old.application, settings: old.settings, secrets: ["GONE"])
         // A Compose recipe takes only what its file reads: GONE is dropped and said so, PORT goes back to the default on request.
-        let compose = try recipe(.ubuntu, env: NamedInterfaces.env, in: w.dir).app
+        let compose = try recipe(.linux, env: NamedInterfaces.env, in: w.dir).app
         let carried = CopyManager.carried(from: marked, to: compose, changes: ["APP_TEXT": "new"])
         // The value an earlier version kept for the marked name is not looked at: only the name goes over.
         #expect(carried.settings == ["APP_TEXT": "new"] && carried.dropped == ["PORT"] && carried.secrets == ["GONE"])

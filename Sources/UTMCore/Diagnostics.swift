@@ -44,14 +44,14 @@ public extension CopyManager {
         out.append(ReadinessCheck("boot", .passed, "the machine is started", values: ["power": power]))
 
         let host: String?, port: Int
-        if r.kind == .ubuntu { host = "127.0.0.1"; port = r.sshPort ?? 0 } else { host = vm.ipv4(r.id); port = 22 }
+        if r.kind.isLinux { host = "127.0.0.1"; port = r.sshPort ?? 0 } else { host = vm.ipv4(r.id); port = 22 }
         guard let host, Network.portOpen(host, port, timeout: 3, runner: runner) else {
             out.append(ReadinessCheck("connectivity", .failed, host == nil ? "the adapter reports no address for the guest" : "nothing answers on \(host!):\(port)"))
             skip(rest.dropFirst(2), "the guest is not reachable"); return done()
         }
         out.append(ReadinessCheck("connectivity", .passed, "the guest's SSH port answers", values: ["address": host, "port": String(port)]))
 
-        let session = GuestSSH(user: r.kind.login, host: host, port: port, key: keyFile(name), knownHosts: knownHosts(name), runner: runner)
+        let session = GuestSSH(user: r.account, host: host, port: port, key: keyFile(name), knownHosts: knownHosts(name), runner: runner)
         guard session.reachable() else {
             out.append(ReadinessCheck("ssh", .failed, "the guest does not accept the instance's key"))
             skip(rest.dropFirst(3), "no SSH session"); return done()
@@ -59,7 +59,7 @@ public extension CopyManager {
         out.append(ReadinessCheck("ssh", .passed, "the guest accepts the instance's key", values: ["host_key": session.hostKeyFingerprint() ?? ""]))
 
         // Storage: the owner can write to the instance's own disk, and how much of it is free.
-        let volume = r.kind == .ubuntu ? "/" : "/System/Volumes/Data"
+        let volume = r.kind.isLinux ? "/" : "/System/Volumes/Data"
         // A file of the probe's own, so nothing that is already there is written over or removed.
         let storage = session.run("t=$(mktemp \"$HOME/.utm-cli-write-test.XXXXXX\") && date > \"$t\" && rm \"$t\" && df -Pk \(volume) | tail -1", timeout: 30)
         let fields = storage.stdout.split(separator: "\n").last?.split(separator: " ").map(String.init) ?? []
@@ -102,12 +102,12 @@ public extension CopyManager {
         switch r.kind {
         // Every service the declaration names is expected; a service with no container at all is listed as missing.
         // One line for each service: its name, how many containers the declaration wants, and the state of every one it has.
-        case .ubuntu: runs = session.run("cd .local/share/utm-cli/application && c=$(docker compose config --format json) && for s in $(docker compose config --services); do echo \"$s $(printf '%s' \"$c\" | jq -r --arg s \"$s\" '.services[$s] | (.deploy.replicas // .scale // 1)') $(docker compose ps --all --format '{{.State}}' \"$s\" | tr '\\n' ' ')\"; done", timeout: 60)
+        case .ubuntu, .debian: runs = session.run("cd .local/share/utm-cli/application && c=$(docker compose config --format json) && for s in $(docker compose config --services); do echo \"$s $(printf '%s' \"$c\" | jq -r --arg s \"$s\" '.services[$s] | (.deploy.replicas // .scale // 1)') $(docker compose ps --all --format '{{.State}}' \"$s\" | tr '\\n' ' ')\"; done", timeout: 60)
         case .macos: runs = session.run("launchctl print gui/$(id -u)/org.utm.base.app | sed -n 's/^[[:space:]]*state = //p' | head -1", timeout: 30)
         }
         let state = runs.stdout
         values["state"] = state.replacingOccurrences(of: "\n", with: "; ")
-        let running = r.kind == .ubuntu ? CopyManager.composeRuns(state) : state == "running"
+        let running = r.kind.isLinux ? CopyManager.composeRuns(state) : state == "running"
         if let lost = CopyManager.notAsked("service", runs) { return lost }
         guard runs.succeeded, running else { return ReadinessCheck("service", .failed, "\(app.id) is not running: \(runs.output)", values: values) }
         guard let url else { return ReadinessCheck("service", .passed, "\(app.id) runs; no address was given to ask", values: values) }
@@ -125,7 +125,7 @@ public extension CopyManager {
     /// benchmark's evidence.
     internal func accelerationCheck(_ r: CopyRecord, session: GuestSSH) -> ReadinessCheck {
         switch r.kind {
-        case .ubuntu:
+        case .ubuntu, .debian:
             let v = session.run("vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|deviceType|driverName'", timeout: 60)
             if let lost = CopyManager.notAsked("acceleration", v) { return lost }
             var values: [String: String] = ["offers": r.kind.computeBackend]

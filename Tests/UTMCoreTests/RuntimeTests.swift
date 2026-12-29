@@ -70,11 +70,15 @@ enum Shared {
         let ubuntu = try catalog.base("ubuntu-26.04-arm64-r1"), mac = try catalog.base("macos-27-arm64-r1")
         #expect(ubuntu.sourceSHA256 == String(repeating: "1", count: 64) && ubuntu.archiveSHA256 == nil)
         #expect(ubuntu.cloudInitSHA256 == (try Digest.sha256(catalog.root.appendingPathComponent("base-image/ubuntu/26.04/r1/cloud-init.yaml"))))
-        #expect(mac.restoreBuild == "26C62" && mac.restoreSHA256 == String(repeating: "2", count: 64) && mac.builderCommit == String(repeating: "3", count: 40))
+        #expect(mac.restoreBuild == "26C62" && mac.restoreSHA256 == String(repeating: "2", count: 64) && mac.builderCommit == nil)
+        let debian = try catalog.base("debian-13-arm64-r1")
+        #expect(debian.sourceSHA512 == String(repeating: "4", count: 128) && debian.sourceSHA256 == nil && debian.sourceDigest == debian.sourceSHA512)
+        #expect(debian.cloudInitSHA256 == (try Digest.sha256(catalog.root.appendingPathComponent("base-image/debian/13/r1/cloud-init.yaml"))))
         #expect(mac.buildConfigSHA256 == (try Digest.sha256(catalog.root.appendingPathComponent("base-image/macos/27/r1/build.toml"))))
-        let inputs = try catalog.macosBuildInputs("macos-27-arm64-r1")
-        #expect(inputs.source.url.hasSuffix("_Restore.ipsw") && inputs.config.lastPathComponent == "build.toml")
-        #expect(Shared.kind { _ = try catalog.macosBuildInputs("ubuntu-26.04-arm64-r1") } == .incompatible)
+        let inputs = try catalog.pinnedBuild("macos-27-arm64-r1")
+        #expect(inputs.source.url.hasSuffix("_Restore.ipsw") && inputs.input.lastPathComponent == "build.toml" && inputs.source.build == "26C62")
+        let linux = try catalog.pinnedBuild("debian-13-arm64-r1")
+        #expect(linux.input.lastPathComponent == "cloud-init.yaml" && linux.source.build == "20261217-2695" && linux.source.digest.count == 128)
         #expect(Shared.kind { _ = try catalog.base("ubuntu-26.04-arm64-r9") } == .missingData)
     }
     @Test func anApplicationIsFoundByItsExactNameAndCarriesItsFilesDigests() throws {
@@ -82,7 +86,7 @@ enum Shared {
         let echo = try catalog.application(os: .macos, id: "echo/1.0-r1")
         #expect(echo.files.map(\.name) == [".env.example", "mise.toml"] && echo.catalogPath == "apps/macos/echo/1.0-r1" && echo.catalogCommit == catalog.commit)
         #expect(echo.declared == ["ECHO_PORT", "ECHO_TEXT"])
-        #expect(try catalog.applications(os: .ubuntu).map(\.id) == ["echo/1.0-r1"])
+        #expect(try catalog.applications(os: .linux).map(\.id) == ["echo/1.0-r1"])
         #expect(Shared.kind { _ = try catalog.application(os: .macos, id: "echo") } == .missingData)        // no "latest"
     }
     @Test func aFolderThatIsNotARecipeIsRefused() throws {
@@ -94,11 +98,11 @@ enum Shared {
             if nested { try FileManager.default.createDirectory(at: u.appendingPathComponent("scripts"), withIntermediateDirectories: true) }
             return u
         }
-        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["mise.toml": ""]), os: .ubuntu) } == .incompatible)
-        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "", "a": "", "b": "", ".c": ""]), os: .ubuntu) } == .invalidInput)
-        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["compose.yaml": ""], nested: true), os: .ubuntu) } == .invalidInput)
+        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["mise.toml": ""]), os: .linux) } == .incompatible)
+        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "", "a": "", "b": "", ".c": ""]), os: .linux) } == .invalidInput)
+        #expect(Shared.kind { _ = try ApplicationRecipe.load(folder: try folder(["compose.yaml": ""], nested: true), os: .linux) } == .invalidInput)
         // A folder outside a catalog is an application too: named after its folder, with no revision.
-        let own = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "services: {}\n"]), os: .ubuntu)
+        let own = try ApplicationRecipe.load(folder: try folder(["compose.yaml": "services: {}\n"]), os: .linux)
         #expect(own.revision == nil && own.catalogPath == nil && own.declared.isEmpty)
         // Compose hands a container only what its file reads, so a variable it never reads is refused, not dropped silently.
         #expect(Shared.kind { _ = try own.environment(overrides: ["ANYTHING": "1"]) } == .invalidInput)
@@ -883,26 +887,51 @@ enum Shared {
     }
 }
 
-@Suite struct PinnedBuilds {
-    @Test func aCatalogBuildNeedsThePinnedBuilderAndSaysHowToUseIt() throws {
-        let build = try Shared.catalog().pinnedBuild("macos-27-arm64-r1")
-        #expect(build.revision == "r1" && build.source.builder_commit == String(repeating: "3", count: 40) && build.config.lastPathComponent == "build.toml")
-        // The pinned commit without local changes passes.
-        try build.require(checkout: BuilderRevision(commit: String(repeating: "3", count: 40), uncommitted: 0))
-        // Another commit, local changes, and no checkout at all are refused, each with the commands for the pinned builder.
-        for other in [BuilderRevision(commit: String(repeating: "9", count: 40), uncommitted: 0), BuilderRevision(commit: String(repeating: "3", count: 40), uncommitted: 2), BuilderRevision(commit: nil, uncommitted: nil)] {
-            do { try build.require(checkout: other); Issue.record("a checkout that is not the pinned builder was accepted") }
-            catch let e as UTMError {
-                #expect(e.kind == .incompatible && e.message.contains("Nothing was started"))
-                #expect(e.message.contains("git checkout \(String(repeating: "3", count: 40))") && e.message.contains("--restore-url https://updates.example.invalid/UniversalMac_27.3_26C62_Restore.ipsw"))
-                #expect(e.message.contains("--build 26C62 --sha256 \(String(repeating: "2", count: 64))") && e.message.contains("--revision r1") && e.message.contains("base-image/macos/27/r1/build.toml"))
-            }
+@Suite struct SourceRecords {
+    /// A catalog with one `sources` file of the given text for one guest.
+    func catalog(_ os: String, _ text: String, input: String = "cloud-init.yaml", release: String = "13") throws -> CatalogSnapshot {
+        let root = try Fixture.temporary()
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("apps"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("base-image/\(os)/\(release)/r1"), withIntermediateDirectories: true)
+        try Files.write(text, to: root.appendingPathComponent("base-image/\(os)/sources"), mode: 0o644)
+        try Files.write("#cloud-config\n", to: root.appendingPathComponent("base-image/\(os)/\(release)/r1/\(input)"), mode: 0o644)
+        return try CatalogSnapshot(root: root)
+    }
+    static let sha512 = String(repeating: "4", count: 128), sha256 = String(repeating: "1", count: 64)
+    static let debian = "build = \"20261217-2695\"\nurl = \"https://cloud.example.invalid/debian-13-generic-arm64-20261217-2695.qcow2\"\n"
+
+    @Test func aSourceIsOneQuotedTableWithBuildAddressAndTheDigestOfItsDistribution() throws {
+        let c = try catalog("debian", "[\"13-arm64-r1\"]\n\(Self.debian)sha512 = \"\(Self.sha512)\"\n")
+        let s = try c.sources(.debian)
+        #expect(s.count == 1 && s[0].key == "13-arm64-r1" && s[0].release == "13" && s[0].revision == "r1" && s[0].digest == Self.sha512)
+        #expect(try c.base("debian-13-arm64-r1").sourceSHA512 == Self.sha512)
+        // A dotted release stays one key because the table name is quoted.
+        let u = try catalog("ubuntu", "[\"26.04-arm64-r1\"]\nbuild = \"20261212\"\nurl = \"https://x.example.invalid/a.img\"\nsha256 = \"\(Self.sha256)\"\n", release: "26.04")
+        #expect(try u.bases().map(\.id) == ["ubuntu-26.04-arm64-r1"])
+    }
+    @Test func missingConflictingAndMalformedPinsAreRefused() throws {
+        let header = "[\"13-arm64-r1\"]\n"
+        let bad: [(String, String)] = [
+            ("no digest", header + Self.debian),
+            ("the other distribution's digest", header + Self.debian + "sha256 = \"\(Self.sha256)\"\n"),
+            ("both digests", header + Self.debian + "sha512 = \"\(Self.sha512)\"\nsha256 = \"\(Self.sha256)\"\n"),
+            ("a digest of the wrong length", header + Self.debian + "sha512 = \"\(Self.sha256)\"\n"),
+            ("no build", header + "url = \"https://x.example.invalid/a.qcow2\"\nsha512 = \"\(Self.sha512)\"\n"),
+            ("an address that is not https", header + "build = \"1\"\nurl = \"http://x.example.invalid/a.qcow2\"\nsha512 = \"\(Self.sha512)\"\n"),
+            ("a builder pin", header + Self.debian + "sha512 = \"\(Self.sha512)\"\nbuilder_commit = \"\(String(repeating: "3", count: 40))\"\n"),
+            ("a key of another form", "[\"13-r1\"]\n" + Self.debian + "sha512 = \"\(Self.sha512)\"\n"),
+            ("the same base twice", header + Self.debian + "sha512 = \"\(Self.sha512)\"\n" + header + Self.debian + "sha512 = \"\(Self.sha512)\"\n"),
+            ("the earlier line format", "13-arm64-r1=20261217-2695 https://x.example.invalid/a.qcow2 sha512:\(Self.sha512)\n"),
+        ]
+        for (what, text) in bad {
+            let c = try catalog("debian", text)
+            #expect(Shared.kind { _ = try c.sources(.debian) } == .invalidInput, "accepted \(what)")
+            #expect(Shared.kind { _ = try c.bases() } == .invalidInput, "listed bases with \(what)")
         }
-        #expect(Shared.kind { _ = try Shared.catalog().pinnedBuild("ubuntu-26.04-arm64-r1") } == .incompatible)
-        // Every value is one shell argument: a catalog folder or an output folder with a space stays whole.
-        let spaced = CatalogSnapshot.PinnedBuild(base: build.base, revision: build.revision, source: build.source, config: URL(fileURLWithPath: "/tmp/my catalog/build.toml"))
-        let line = spaced.commands(output: "/Volumes/My Disk/out")[1]
-        #expect(line.contains("--config '/tmp/my catalog/build.toml'") && line.contains("--output '/Volumes/My Disk/out'") && line.contains("--build 26C62 "))
+    }
+    @Test func aPinnedBaseNeedsItsOneInputFile() throws {
+        let c = try catalog("debian", "[\"13-arm64-r1\"]\n\(Self.debian)sha512 = \"\(Self.sha512)\"\n", input: "other.yaml")
+        #expect(Shared.kind { _ = try c.bases() } == .missingData)
     }
 }
 
@@ -936,7 +965,7 @@ enum Shared {
                                 archiveSHA256: pin.archiveSHA256, manifestSHA256: String(repeating: "4", count: 64), builderCommit: String(repeating: "8", count: 40),
                                 recipeCommit: String(repeating: "6", count: 40), compared: ["archive SHA-256 with the manifest", "source image SHA-256", "build cloud-init SHA-256", "archive entries"],
                                 notCompared: ["archive SHA-256"])
-        let plan = try Planner.plan(name: "demo", base: base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: try catalog.application(os: .ubuntu, id: "echo/1.0-r1"),
+        let plan = try Planner.plan(name: "demo", base: base, baseResources: Resources(cpuCores: 4, memoryMiB: 6144), application: try catalog.application(os: .linux, id: "echo/1.0-r1"),
                                     settings: ["ECHO_EXTRA": "x"], resources: Resources(cpuCores: 2, memoryMiB: 4096), hostCores: 8, hostMemoryMiB: 16384)
         try Self.check("verified-base.json", base)
         try Self.check("launch-plan.json", plan)

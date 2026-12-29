@@ -209,7 +209,7 @@ public struct Compatibility: Equatable, Codable {
     public static func evaluate(base: VerifiedBase, application: ApplicationRecipe, hostArchitecture: String = Host.architecture, tested: [Tested] = []) -> Compatibility {
         let pin = base.pin, mine = tested.filter { $0.application == application.id }
         func no(_ reason: String, _ remedy: String) -> Compatibility { Compatibility(verdict: .incompatible, reason: reason, remedy: remedy, tested: mine) }
-        guard application.os == base.guest else {
+        guard application.os == base.guest.platform else {
             return no("\(application.id) is an application for \(application.os.rawValue); the base \(pin.id) is \(base.guest.rawValue)", "choose a \(application.os.rawValue) base, or the \(base.guest.rawValue) recipe of the application")
         }
         guard pin.arch == "arm64", hostArchitecture == "arm64" else {
@@ -231,13 +231,13 @@ public struct Compatibility: Equatable, Codable {
 public extension BasePin {
     /// The inputs that together say what a base of that guest was made from. A test record must name them all.
     static func requiredInputs(_ guest: GuestKind) -> [String] {
-        guest == .ubuntu ? ["source_sha256", "cloud_init_sha256"] : ["restore_build", "restore_sha256", "builder_commit", "build_config_sha256"]
+        guest.isLinux ? ["source_\(guest.sourceDigest)", "cloud_init_sha256"] : ["restore_build", "restore_sha256", "build_config_sha256"]
     }
     /// What this base was made from, as far as its pin says, by name. These are the values a test record is
     /// compared with.
     var inputs: [String: String] {
         var out: [String: String] = [:]
-        out["archive_sha256"] = archiveSHA256; out["source_sha256"] = sourceSHA256; out["cloud_init_sha256"] = cloudInitSHA256
+        out["archive_sha256"] = archiveSHA256; out["source_sha256"] = sourceSHA256; out["source_sha512"] = sourceSHA512; out["cloud_init_sha256"] = cloudInitSHA256
         out["restore_build"] = restoreBuild; out["restore_sha256"] = restoreSHA256; out["builder_commit"] = builderCommit; out["build_config_sha256"] = buildConfigSHA256
         return out
     }

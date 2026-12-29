@@ -70,9 +70,9 @@ import UTMCore
         let catalog = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog"))
         #expect(try catalog.bases().map(\.id) == ["ubuntu-26.04-arm64-r1", "macos-27-arm64-r1"])
         #expect(try catalog.base("ubuntu-26.04-arm64-r1").sourceSHA256 == Scratch.sourceDigest)
-        let echo = try catalog.application(os: .ubuntu, id: "echo/1.0-r1")
+        let echo = try catalog.application(os: .linux, id: "echo/1.0-r1")
         #expect(echo.declared == ["ECHO_TEXT", "ECHO_PORT", "ECHO_EXTRA"])
-        #expect(kind { _ = try catalog.application(os: .ubuntu, id: "echo/9.9-r1") } == .missingData)
+        #expect(kind { _ = try catalog.application(os: .linux, id: "echo/9.9-r1") } == .missingData)
         let manifest = try ReleaseManifest.load(Scratch.fixtures.appendingPathComponent("contracts/release-manifest.json")).manifest
         #expect(manifest.tag == Scratch.tag)
     }
@@ -81,7 +81,7 @@ import UTMCore
 @Suite struct Preparation {
     @Test func thePlanIsDeterministicAndKeepsResourcesApartFromSettings() throws {
         let host = try Host()
-        let echo = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog")).application(os: .ubuntu, id: "echo/1.0-r1")
+        let echo = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog")).application(os: .linux, id: "echo/1.0-r1")
         let a = try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "x"]), b = try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "x"])
         #expect(a == b && a.digest == b.digest)
         #expect(a.resources == Resources(cpuCores: 2, memoryMiB: 2048) && a.settings == ["ECHO_EXTRA": "x"] && a.computeBackend == "vulkan-venus")
@@ -97,7 +97,7 @@ import UTMCore
     @Test func whatDoesNotGoTogetherIsRefusedBeforeAnythingIsMade() throws {
         let host = try Host()
         let catalog = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog"))
-        let forMac = try catalog.application(os: .macos, id: "echo/1.0-r1"), echo = try catalog.application(os: .ubuntu, id: "echo/1.0-r1")
+        let forMac = try catalog.application(os: .macos, id: "echo/1.0-r1"), echo = try catalog.application(os: .linux, id: "echo/1.0-r1")
         #expect(kind { _ = try host.plan("demo", application: forMac) } == .incompatible)
         #expect(kind { _ = try host.plan("demo", application: echo, settings: ["NOT_DECLARED": "1"]) } == .invalidInput)
         #expect(kind { _ = try host.plan("demo", settings: ["ECHO_TEXT": "1"]) } == .invalidInput)       // a bare guest has no settings
@@ -189,7 +189,7 @@ import UTMCore
         let record = try host.create("demo")
         #expect(kind { _ = try host.manager.create(plan: try host.plan("demo", cores: 4), base: host.base) } == .conflictingInputs)
         #expect(kind { _ = try host.manager.create(plan: try host.plan("demo", memory: 4096), base: host.base) } == .conflictingInputs)
-        let echo = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog")).application(os: .ubuntu, id: "echo/1.0-r1")
+        let echo = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog")).application(os: .linux, id: "echo/1.0-r1")
         #expect(kind { _ = try host.manager.create(plan: try host.plan("demo", application: echo, settings: ["ECHO_EXTRA": "x"]), base: host.base) } == .conflictingInputs)
         #expect(try host.manager.load("demo") == record && host.adapter.count("import") == 1)
     }

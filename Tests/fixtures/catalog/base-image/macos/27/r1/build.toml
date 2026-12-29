@@ -14,3 +14,7 @@ archive_binary = "uv/uv"
 repository = "https://example.invalid/shim"
 commit = "cccccccccccccccccccccccccccccccccccccccc"
 path = "libs/shim"
+
+[workspace]
+jupyterlab = "4.7.0"
+python = "3.12.16"

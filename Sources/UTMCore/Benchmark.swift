@@ -138,10 +138,10 @@ public extension CopyManager {
 
         var artifacts: [String: String] = [:]
         for path in request.artifacts {
-            let d = session.run("\(r.kind == .ubuntu ? "sha256sum" : "shasum -a 256") \(ShellQuote.quote(path)) | cut -d' ' -f1", timeout: 600)
+            let d = session.run("\(r.kind.isLinux ? "sha256sum" : "shasum -a 256") \(ShellQuote.quote(path)) | cut -d' ' -f1", timeout: 600)
             if d.succeeded, Names.sha256(d.stdout) { artifacts[path] = d.stdout } else { artifacts[path] = "unreadable: \(d.output)"; failures.append("the workload file \(path) could not be read in the guest") }
         }
-        let system = session.run(r.kind == .ubuntu ? ". /etc/os-release; echo \"$PRETTY_NAME, kernel $(uname -r), $(uname -m)\"" : "echo \"macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)\"", timeout: 30).stdout
+        let system = session.run(r.kind.isLinux ? ". /etc/os-release; echo \"$PRETTY_NAME, kernel $(uname -r), $(uname -m)\"" : "echo \"macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)\"", timeout: 30).stdout
         let plan = r.plan
         let workload = BenchmarkReport.Workload(
             base: plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest,
@@ -210,7 +210,7 @@ public extension CopyManager {
         // The application's own log, for the lines the caller asked for.
         var evidence: [String: [String]] = [:]
         if !request.evidence.isEmpty {
-            let log = session.run(r.kind == .ubuntu ? "cd .local/share/utm-cli/application 2>/dev/null && docker compose logs --no-color 2>&1" : "cat Library/Logs/utm-base-app.log", timeout: 120)
+            let log = session.run(r.kind.isLinux ? "cd .local/share/utm-cli/application 2>/dev/null && docker compose logs --no-color 2>&1" : "cat Library/Logs/utm-base-app.log", timeout: 120)
             if case .exited(0, let text, _) = log {
                 // Only what the application wrote is evidence: never the words of a command that failed.
                 let lines = text.split(separator: "\n").map(String.init)
@@ -222,7 +222,7 @@ public extension CopyManager {
             } else { failures.append("the application log could not be read (\(log.output)); no evidence was taken from it") }
         }
         var memory: [String: String] = [:]
-        let facts = r.kind == .ubuntu ? "grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo | tr -s ' '" : "sysctl -n hw.memsize vm.swapusage; vm_stat | sed -n '2,6p' | tr -s ' '"
+        let facts = r.kind.isLinux ? "grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo | tr -s ' '" : "sysctl -n hw.memsize vm.swapusage; vm_stat | sed -n '2,6p' | tr -s ' '"
         memory["guest"] = session.run(facts, timeout: 30).stdout.replacingOccurrences(of: "\n", with: "; ")
         memory["largest_processes_rss_kib"] = session.run("ps axo rss=,comm= | sort -rn | head -3 | tr -s ' '", timeout: 30).stdout.replacingOccurrences(of: "\n", with: "; ")
 

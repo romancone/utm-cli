@@ -1,0 +1,97 @@
+#!/bin/sh
+# utm-workspace: the Web mode of one Linux instance. Off is the CLI mode: SSH and the application, no JupyterLab.
+#   utm-workspace on | off | status   switch the mode or print it; the mode survives restarts
+#   utm-workspace token               print this instance's token (made on the first `on`, kept in a 0600 file)
+#   utm-workspace kernel <name> --python <interpreter>
+#                                     a kernel of an environment in the guest
+#   utm-workspace kernel <name> --service <service> [--dir <folder with compose.yaml>]
+#                                     a kernel in a one-off container of a Compose service: the same image,
+#                                     settings, volumes and devices (default folder: the instance's application)
+#   utm-workspace run | reap          what the service runs, and what it does when it stops
+# JupyterLab listens on 127.0.0.1:8888 of the guest and is reached through an SSH forward. Its own environment is
+# /opt/jupyterlab; a kernel gets ipykernel in a folder of its own, appended to the interpreter's path, so nothing
+# is installed into an application's environment.
+set -eu
+PORT=8888
+IPYKERNEL=${IPYKERNEL_VERSION:-7.4.0}
+conf=$HOME/.config/utm-workspace
+data=$HOME/.local/share/utm-workspace
+files=$HOME/workspace
+kernels=$HOME/.local/share/jupyter/kernels
+runtime=$HOME/.local/share/jupyter/runtime
+unit="utm-workspace@$(id -un).service"
+label=utm.workspace.kernel
+launcher='import sys; sys.path.append(sys.argv.pop(1)); from ipykernel.kernelapp import launch_new_instance; launch_new_instance()'
+
+token() { [ -s "$conf/token" ] || { mkdir -p "$conf"; (umask 077; od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$conf/token"); }; }
+spec() { # <name> <display name> <argv items...>
+  n=$1; d=$2; shift 2; mkdir -p "$kernels/$n"
+  { printf '{"display_name": "%s", "language": "python", "interrupt_mode": "message", "argv": [' "$d"; sep=
+    for a in "$@"; do printf '%s"%s"' "$sep" "$(printf '%s' "$a" | sed 's/\\/\\\\/g; s/"/\\"/g')"; sep=', '; done; printf ']}\n'; } > "$kernels/$n/kernel.json"
+  echo "kernel $n registered"
+}
+reap() { # kernel containers whose client is gone
+  command -v docker >/dev/null 2>&1 || return 0
+  ids=$(docker ps -aq --filter "label=$label" 2>/dev/null || true)
+  [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true
+}
+name_ok() { case $1 in ''|*[!a-z0-9._-]*) echo "a kernel name has lower-case letters, digits, dots, hyphens and underscores: $1" >&2; exit 2 ;; esac; }
+
+case ${1:-status} in
+run)
+  token; mkdir -p "$files" "$runtime"
+  JUPYTER_TOKEN=$(cat "$conf/token"); export JUPYTER_TOKEN
+  # Programs started from the workspace keep their temporary files where a kernel container can read them.
+  TMPDIR=$runtime; export TMPDIR
+  exec /opt/jupyterlab/bin/jupyter-lab --no-browser --ServerApp.ip=127.0.0.1 --ServerApp.port="$PORT" --ServerApp.port_retries=0 --ServerApp.root_dir="$files" ;;
+reap) reap ;;
+on)
+  token; mkdir -p "$files"
+  sudo systemctl enable -q --now "$unit"
+  echo "mode=web" ;;
+off)
+  sudo systemctl disable -q --now "$unit"
+  reap
+  echo "mode=cli" ;;
+status)
+  [ "$(systemctl is-enabled "$unit" 2>/dev/null)" = enabled ] && m=web || m=cli
+  echo "mode=$m service=$(systemctl is-active "$unit" 2>/dev/null || true) port=$PORT jupyterlab=$(/opt/jupyterlab/bin/jupyter-lab --version 2>/dev/null) files=$files" ;;
+token) token; cat "$conf/token"; echo ;;
+kernel)
+  name=${2:-}; name_ok "$name"; kind=${3:-}; target=${4:-}; dir=$HOME/.local/share/utm-cli/application
+  [ -n "$target" ] || { sed -n '2,10p' "$0"; exit 2; }
+  [ "${5:-}" != --dir ] || dir=${6:?--dir needs a folder}
+  overlay=$data/overlay/$name; mkdir -p "$overlay" "$runtime"
+  case $kind in
+  --python)
+    [ -x "$target" ] || { echo "no interpreter at $target" >&2; exit 1; }
+    "$target" -m pip install -q --no-cache-dir --target "$overlay" "ipykernel==$IPYKERNEL"
+    spec "$name" "$name" "$target" -c "$launcher" "$overlay" -f '{connection_file}' ;;
+  --service)
+    dir=$(cd "$dir" && pwd); k=$conf/kernels/$name; mkdir -p "$k"
+    image=$(cd "$dir" && docker compose config --format json | /opt/jupyterlab/bin/python -c "import json,sys; print(json.load(sys.stdin)['services'][sys.argv[1]]['image'])" "$target")
+    docker run --rm --entrypoint python -v "$overlay:/opt/kernel-overlay" "$image" -m pip install -q --no-cache-dir --root-user-action=ignore --target /opt/kernel-overlay "ipykernel==$IPYKERNEL" \
+      || { echo "the image of $target has no Python with pip: a kernel cannot run in it" >&2; exit 1; }
+    cat > "$k/compose.yaml" <<YAML
+# A one-off kernel container of the application's own service: its image, settings, volumes and devices.
+# On the guest's network, so that JupyterLab reaches the kernel's loopback ports; it publishes nothing.
+services:
+  kernel:
+    extends:
+      file: $dir/compose.yaml
+      service: $target
+    network_mode: host
+    ports: !reset []
+    restart: "no"
+    labels:
+      $label: $name
+    volumes:
+      - $overlay:/opt/kernel-overlay:ro
+      - $runtime:$runtime:ro
+      - $files:$files
+YAML
+    spec "$name" "$name (container of $target)" docker compose --project-directory "$dir" -f "$dir/compose.yaml" -f "$k/compose.yaml" run --rm -T --no-deps kernel python -c "$launcher" /opt/kernel-overlay -f '{connection_file}' ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+  esac ;;
+*) sed -n '2,10p' "$0"; exit 2 ;;
+esac

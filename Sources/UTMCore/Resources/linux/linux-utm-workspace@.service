@@ -1,0 +1,14 @@
+# The Web mode of an instance: JupyterLab for one account, on the guest's loopback address only.
+# Installed in every base and off. `utm-workspace on` enables it for the account that asks.
+[Unit]
+Description=JupyterLab workspace of %i on loopback (off unless enabled)
+After=network.target docker.service
+
+[Service]
+User=%i
+ExecStart=/usr/local/bin/utm-workspace run
+ExecStopPost=/usr/local/bin/utm-workspace reap
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

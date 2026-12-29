@@ -35,7 +35,7 @@ public enum Identities {
     public static func generate(name: String, guest: GuestKind, adapters: Int, takenPorts: Set<Int>, portFree: (Int) -> Bool = { Network.freeLoopbackPort(in: $0...$0) != nil }) throws -> IdentityBinding {
         let machine = guest == .macos ? BundleConfig.newMachineIdentifier() : nil
         var port: Int?
-        if guest == .ubuntu {
+        if guest.isLinux {
             guard let free = sshPorts.first(where: { !takenPorts.contains($0) && portFree($0) }) else { throw UTMError(.state, "no free loopback port between \(sshPorts.lowerBound) and \(sshPorts.upperBound) for the instance's SSH") }
             port = free
         }

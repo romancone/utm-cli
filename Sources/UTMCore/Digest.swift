@@ -20,6 +20,9 @@ public enum Digest {
     public static func sha1(_ url: URL) throws -> String {
         var h = Insecure.SHA1(); try stream(url) { h.update(data: $0) }; return hex(h.finalize())
     }
+    public static func sha512(_ url: URL) throws -> String {
+        var h = SHA512(); try stream(url) { h.update(data: $0) }; return hex(h.finalize())
+    }
     public static func sha256(_ data: Data) -> String { hex(SHA256.hash(data: data)) }
 
     public struct TreeEntry: Codable, Equatable { public let path: String; public let sha256: String }

@@ -4,8 +4,8 @@ Plain files that show the formats `UTMCore` reads and writes. They are data, not
 
 | Path | What it is |
 | --- | --- |
-| `catalog/` | A small recipe catalog laid out like `romancone/utm-recipes`: one Ubuntu base, one macOS base and one application for each guest. The digests and addresses are made up. |
-| `contracts/release-manifest.json` | The public manifest of a released Ubuntu archive: exactly ten values. |
+| `catalog/` | A small recipe catalog laid out like `romancone/utm-recipes`: one Ubuntu, one Debian and one macOS base, and one application for Linux and one for macOS. The digests and addresses are made up. |
+| `contracts/release-manifest.json` | The public manifest of a released Linux archive: exactly ten values. This one is of an Ubuntu base; a Debian one holds `recipe.source_sha512` in place of `recipe.source_sha256`. |
 | `contracts/launch-plan.json` | A resolved plan, as `LaunchPlan` is written. |
 | `contracts/identity-binding.json` | One instance's identity, as an identity registry keeps it. |
 | `contracts/observation.json` | One instance as observed. |

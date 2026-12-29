@@ -1,7 +1,7 @@
 {
   "application" : {
     "catalogCommit" : "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-    "catalogPath" : "apps/ubuntu/echo/1.0-r1",
+    "catalogPath" : "apps/linux/echo/1.0-r1",
     "declared" : [
       "ECHO_TEXT",
       "ECHO_PORT",
@@ -19,7 +19,7 @@
       }
     ],
     "name" : "echo",
-    "os" : "ubuntu",
+    "os" : "linux",
     "revision" : "1.0-r1"
   },
   "base" : {

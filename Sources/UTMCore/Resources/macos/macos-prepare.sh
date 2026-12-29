@@ -21,7 +21,7 @@ H=imagesetup
 id "$U" >/dev/null 2>&1 || { echo "no account $U: provision the build VM with it" >&2; exit 1; }
 
 install -d -o root -g wheel -m 0755 "$LIB" /usr/local/bin
-for f in firstboot boot session app-select app-start utm-base-desktop utm-metal-shim; do
+for f in firstboot boot session app-select app-start utm-base-desktop utm-metal-shim utm-workspace; do
   install -o root -g wheel -m 0755 "$S/macos/$f" "$LIB/$f"
 done
 for f in seed.sh feed.exp guard.pf.conf sshd.conf; do
@@ -50,6 +50,12 @@ mv "$SUDO_RULE.pending" "$SUDO_RULE"
 ln -sf "$LIB/app-select" /usr/local/bin/utm-app-select
 ln -sf "$LIB/app-start" /usr/local/bin/utm-app-start
 ln -sf "$LIB/utm-metal-shim" /usr/local/bin/utm-metal-shim
+ln -sf "$LIB/utm-workspace" /usr/local/bin/utm-workspace
+# The workspace LaunchAgent is in every base and disabled for the account: a copy's owner enables it. The switch
+# is kept by launchd in its own file, which the seal reads again.
+install -o root -g wheel -m 0644 "$S/macos/org.utm.base.workspace.plist" /Library/LaunchAgents/org.utm.base.workspace.plist
+plutil -lint /Library/LaunchAgents/org.utm.base.workspace.plist >/dev/null
+launchctl disable "gui/$GUI_UID/org.utm.base.workspace"
 
 # 1. Secure token. No password is ever an argument: feed.exp answers the prompts from the environment.
 st() { sysadminctl -secureTokenStatus "$1" 2>&1 | grep -o -E 'ENABLED|DISABLED' | head -1; }
@@ -84,6 +90,21 @@ for tool in mise uv; do
   rm -rf "$t"
 done
 
+# JupyterLab in an environment of its own, with its own Python, both at the pinned versions. Nothing of it is in
+# the account's home or in any application's environment.
+WS=/usr/local/lib/utm-base/workspace
+if [ ! -x "$WS/tools/jupyterlab/bin/jupyter-lab" ]; then
+  install -d -o root -g wheel -m 0755 /usr/local/lib/utm-base "$WS"
+  UVC=$(mktemp -d)
+  UV_TOOL_DIR="$WS/tools" UV_TOOL_BIN_DIR="$WS/bin" UV_PYTHON_INSTALL_DIR="$WS/python" UV_CACHE_DIR="$UVC" UV_NO_PROGRESS=1 \
+    /usr/local/bin/uv tool install -q --python "$(jq -er .workspace.python "$S/pins.json")" "jupyterlab==$(jq -er .workspace.jupyterlab "$S/pins.json")" \
+    || { echo 'JupyterLab could not be installed' >&2; exit 1; }
+  rm -rf "$UVC"
+fi
+[ "$("$WS/tools/jupyterlab/bin/jupyter-lab" --version)" = "$(jq -er .workspace.jupyterlab "$S/pins.json")" ] || { echo 'JupyterLab is not the pinned version' >&2; exit 1; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :org.utm.base.workspace' "/var/db/com.apple.xpc.launchd/disabled.$GUI_UID.plist" 2>/dev/null)" = true ] \
+  || { echo 'the workspace LaunchAgent is not disabled' >&2; exit 1; }
+
 # The Metal capability shim: library, capability probe and notices in one folder, as built and listed by the builder.
 SHIM=/usr/local/lib/utm-base/metal-shim
 (cd "$S/metal-shim" && shasum -a 256 -c SHA256SUMS >/dev/null) || { echo 'the Metal capability shim does not match its SHA256SUMS' >&2; exit 1; }
@@ -103,4 +124,5 @@ echo "mise: $(/usr/local/bin/mise --version 2>/dev/null | head -1) [$(file -b /u
 echo "uv: $(/usr/local/bin/uv --version) [$(file -b /usr/local/bin/uv | sed 's/.*executable //')]"
 echo "firewall rules: $(pfctl -s rules 2>/dev/null | wc -l | tr -d ' ')"
 echo "autologin: $(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || echo off)"
+echo "workspace: jupyterlab=$("$WS/tools/jupyterlab/bin/jupyter-lab" --version) python=$("$WS/tools/jupyterlab/bin/python" --version | cut -d ' ' -f 2) disk_kib=$(du -sk "$WS" | cut -f 1) agent=disabled"
 echo "metal_shim: $(shasum -a 256 "$SHIM/LumeMetalCapabilities-arm64.dylib" | cut -d ' ' -f 1)"

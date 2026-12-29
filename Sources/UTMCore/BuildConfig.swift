@@ -4,10 +4,11 @@ import TOMLDecoder
 /// The one declarative input of a macOS build, read from build.toml: what the builder adds to macOS, each pinned.
 ///   [tools.mise], [tools.uv]   version, url, sha256, archive_binary
 ///   [metal_shim]               repository, commit, path
+///   [workspace]                jupyterlab, python: the versions of the shared workspace and its own Python
 /// It holds exactly these values; anything else in the document is an error. Which macOS is installed is not in
 /// it: Apple's restore image, its build and its SHA-256 are given to the build separately, by the caller.
 public enum BuildConfig {
-    public static let hint = "build.toml must hold exactly [tools.mise], [tools.uv] (version, url, sha256, archive_binary) and [metal_shim] (repository, commit, path)"
+    public static let hint = "this version builds a macOS base from a build.toml that holds exactly [tools.mise], [tools.uv] (version, url, sha256, archive_binary), [metal_shim] (repository, commit, path) and [workspace] (jupyterlab, python); a document with other requirements needs the version of utm-cli it was written for"
 
     public static func load(_ url: URL) throws -> (pins: BuilderPins, sha256: String) {
         guard let data = try? Data(contentsOf: url) else { throw UTMError("cannot read the build configuration \(url.path)", code: 2) }
@@ -61,14 +62,25 @@ public struct BuilderPins: Codable, Equatable {
         }
         public init(repository: String, commit: String, path: String) { self.repository = repository; self.commit = commit; self.path = path }
     }
+    /// The shared workspace: JupyterLab and the Python it runs on, in an environment of their own.
+    public struct Workspace: Codable, Equatable {
+        public let jupyterlab: String, python: String
+        enum CodingKeys: String, CodingKey, CaseIterable { case jupyterlab, python }
+        public init(from decoder: Decoder) throws {
+            let c = try Strict.container(decoder, CodingKeys.self, "workspace")
+            jupyterlab = try c.decode(String.self, forKey: .jupyterlab); python = try c.decode(String.self, forKey: .python)
+        }
+        public init(jupyterlab: String, python: String) { self.jupyterlab = jupyterlab; self.python = python }
+    }
     public let tools: Tools
     public let metal_shim: Shim
-    enum CodingKeys: String, CodingKey, CaseIterable { case tools, metal_shim }
+    public let workspace: Workspace
+    enum CodingKeys: String, CodingKey, CaseIterable { case tools, metal_shim, workspace }
     public init(from decoder: Decoder) throws {
         let c = try Strict.container(decoder, CodingKeys.self, "the document")
-        tools = try c.decode(Tools.self, forKey: .tools); metal_shim = try c.decode(Shim.self, forKey: .metal_shim)
+        tools = try c.decode(Tools.self, forKey: .tools); metal_shim = try c.decode(Shim.self, forKey: .metal_shim); workspace = try c.decode(Workspace.self, forKey: .workspace)
     }
-    public init(tools: Tools, metal_shim: Shim) { self.tools = tools; self.metal_shim = metal_shim }
+    public init(tools: Tools, metal_shim: Shim, workspace: Workspace) { self.tools = tools; self.metal_shim = metal_shim; self.workspace = workspace }
 
     public func validate() throws {
         for (name, t) in [("mise", tools.mise), ("uv", tools.uv)] {
@@ -76,6 +88,9 @@ public struct BuilderPins: Codable, Equatable {
             guard Names.sha256(t.sha256) else { throw UTMError("builder.tools.\(name).sha256 must be 64 lower-case hexadecimal digits", code: 2) }
             guard t.version.range(of: "^[A-Za-z0-9._-]+\\z", options: .regularExpression) != nil else { throw UTMError("builder.tools.\(name).version has unexpected characters", code: 2) }
             guard Names.relativePath(t.archive_binary) else { throw UTMError("builder.tools.\(name).archive_binary must be a path inside the archive", code: 2) }
+        }
+        for (name, v) in [("jupyterlab", workspace.jupyterlab), ("python", workspace.python)] {
+            guard v.range(of: "^[0-9]+(\\.[0-9]+){1,3}\\z", options: .regularExpression) != nil else { throw UTMError("workspace.\(name) must be an exact version, like 4.7.0", code: 2) }
         }
         guard metal_shim.repository.hasPrefix("https://") else { throw UTMError("metal_shim.repository must be an https:// address", code: 2) }
         guard Names.commit(metal_shim.commit) else { throw UTMError("metal_shim.commit must be a full commit (40 hexadecimal digits), not a branch or tag", code: 2) }
@@ -87,8 +102,8 @@ public struct BuilderPins: Codable, Equatable {
 public struct RestoreSource: Equatable {
     public let url: String, build: String, sha256: String
     public init(url: String, build: String, sha256: String) throws {
-        guard url.hasPrefix("https://") || url.hasPrefix("file:///") else { throw UTMError("--restore-url must be an https:// address (or file:/// for a local mirror)", code: 2) }
-        guard url.hasSuffix(".ipsw") else { throw UTMError("--restore-url must name a restore image ending in .ipsw", code: 2) }
+        guard url.hasPrefix("https://") || url.hasPrefix("file:///") else { throw UTMError("--source-url must be an https:// address (or file:/// for a local mirror)", code: 2) }
+        guard url.hasSuffix(".ipsw") else { throw UTMError("--source-url must name a restore image ending in .ipsw", code: 2) }
         guard build.range(of: "^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?\\z", options: .regularExpression) != nil else { throw UTMError("--build must look like 26C62", code: 2) }
         let sha = sha256.lowercased()
         guard Names.sha256(sha) else { throw UTMError("--sha256 must be 64 hexadecimal digits", code: 2) }

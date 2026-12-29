@@ -33,6 +33,8 @@ public struct CopyRecord: Codable, Equatable {
     public var guide: String? = nil        // where the application's guide is, as the caller named it at creation
     public var lastPorts: [Int: Int]? = nil       // the client port each guest port last had, tried first when a forward is opened again
     public var checks: [String: String]? = nil    // the caller's check of an interface, by its name: a path under its address
+    public var login: String? = nil        // the instance's account; nil in a record written before every guest used the same name
+    public var workspace: WorkspaceState? = nil   // the Web mode as last switched through this program; the guest holds the truth
 }
 
 /// What Screen Sharing in a copy is, as the guest's helper reported it, and what became of the forward.
@@ -69,6 +71,8 @@ public struct ScreenSharingStatus: Equatable {
 public extension CopyRecord {
     var identity: HardwareIdentity { HardwareIdentity(uuid: id, mac: mac, machineIdentifier: machineIdentifier) }
     var kind: GuestKind { guest ?? .macos }
+    /// The account of the instance. An instance made before every guest used the same name keeps the one it has.
+    var account: String { login ?? kind.earlierLogin }
     /// The record's identity as a binding. The Apple machine identifier itself is in it only until the machine is registered.
     var binding: IdentityBinding {
         IdentityBinding(name: name, guest: kind, instanceID: instanceID, hardware: identity, machineIdentifier: plannedMachineIdentifier, seedDrive: seedDrive ?? "", sshPort: sshPort)
@@ -214,12 +218,12 @@ public final class CopyManager {
         return out
     }
     public func ssh(_ r: CopyRecord) throws -> GuestSSH {
-        if r.kind == .ubuntu {
+        if r.kind.isLinux {
             guard let port = r.sshPort else { throw UTMError(.missingData, "the record of \(r.name) names no SSH port") }
-            return GuestSSH(user: r.kind.login, host: "127.0.0.1", port: port, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
+            return GuestSSH(user: r.account, host: "127.0.0.1", port: port, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
         }
         guard let address = r.address else { throw UTMError(.state, "\(r.name) has not been started yet") }
-        return GuestSSH(user: r.kind.login, host: address, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
+        return GuestSSH(user: r.account, host: address, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
     }
 
     // MARK: Create
@@ -326,6 +330,7 @@ public final class CopyManager {
                                 seedDrive: binding.seedDrive, suppliedKey: options.publicKey?.standardizedFileURL.path,
                                 guest: guest, sshPort: binding.sshPort, plan: plan)
             record.guide = options.guide
+            record.login = GuestKind.login
             do { try save(record) } catch {
                 // Nothing was made yet. If the identity cannot be released either, the error says so: it stays
                 // kept for this name and `remove` releases it.
@@ -374,7 +379,7 @@ public final class CopyManager {
             // The first-boot document is made, and so validated, before anything is cloned.
             let keyText = Files.text(publicKey) ?? ""
             let macSeed = guest == .macos ? try Seed(hostname: name, publicKey: keyText, instanceID: record.instanceID) : nil
-            let cloudSeed = guest == .ubuntu ? try NoCloudSeed(hostname: name, publicKey: keyText, instanceID: record.instanceID, options: plan.firstBoot) : nil
+            let cloudSeed = guest.isLinux ? try { var seed = try NoCloudSeed(hostname: name, publicKey: keyText, instanceID: record.instanceID, options: plan.firstBoot); seed.login = record.account; return seed }() : nil
 
             if !reservedNow, try ownedMachine(record) != nil {
                 adapterAsked = true
@@ -404,7 +409,7 @@ public final class CopyManager {
                 var config = try BundleConfig(bundle: stage)
                 try config.apply(name: name, uuid: record.id, mac: record.mac, machineIdentifier: record.plannedMachineIdentifier)
                 config.setResources(cpuCores: plan.resources.cpuCores, memoryMiB: plan.resources.memoryMiB)
-                if guest == .ubuntu {
+                if guest.isLinux {
                     guard let port = record.sshPort else { throw UTMError(.identityConflict, "the record of \(name) names no SSH port") }
                     try config.setLoopbackSSHForward(hostPort: port)
                 }
@@ -517,7 +522,7 @@ public final class CopyManager {
             if effective.machineIdentifier.lowercased() != r.machineIdentifier.lowercased() { changed.append("Apple machine identifier") }
             throw UTMError(.identityConflict, "the machine UTM holds for \(r.name) does not have the identity the copy was given: \(changed.joined(separator: ", ")) differ")
         }
-        if r.kind == .ubuntu {
+        if r.kind.isLinux {
             // The one way in is the loopback forward of the recorded port; anything else would open the guest elsewhere.
             guard let port = r.sshPort, config.forwards == [BundleConfig.Forward(hostAddress: "127.0.0.1", hostPort: port, guestPort: 22)] else {
                 throw UTMError(.identityConflict, "the machine UTM holds for \(r.name) does not forward exactly 127.0.0.1:\(r.sshPort ?? 0) to its SSH port")
@@ -560,10 +565,10 @@ public final class CopyManager {
     /// guest on the address the adapter reports, which can change across the guest's own restart.
     func reachableSession(_ r: CopyRecord) -> (address: String, session: GuestSSH)? {
         let host: String, port: Int
-        if r.kind == .ubuntu { guard let p = r.sshPort else { return nil }; host = "127.0.0.1"; port = p }
+        if r.kind.isLinux { guard let p = r.sshPort else { return nil }; host = "127.0.0.1"; port = p }
         else { guard let ip = vm.ipv4(r.id) else { return nil }; host = ip; port = 22 }
         guard Network.portOpen(host, port, timeout: 2, runner: runner) else { return nil }
-        let s = GuestSSH(user: r.kind.login, host: host, port: port, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
+        let s = GuestSSH(user: r.account, host: host, port: port, key: keyFile(r.name), knownHosts: knownHosts(r.name), runner: runner)
         return s.reachable() ? (host, s) : nil
     }
 
@@ -603,6 +608,7 @@ public final class CopyManager {
         if !alreadyRunning {
             // A forward recorded for an earlier run leads nowhere once the machine has stopped, however it stopped.
             if r.forwards != nil { try closeForwards(&r); try save(r) }
+            if r.workspace?.forward != nil { try closeWorkspaceForward(&r); try save(r) }
             // Before every boot: the identity this instance was given is still its own alone, no other
             // instance's identity is unknown, and the machine the adapter holds still has exactly that identity.
             if let why = Identities.refusal(r.binding, base: r.baseIdentity, others: try others(except: name)) { throw UTMError(.identityConflict, "\(name) is not started: \(why)") }
@@ -621,7 +627,7 @@ public final class CopyManager {
         if firstBoot { try confirmFirstBoot(&r, session: session) }
         // A macOS guest's desktop gets the agent that keeps Screen Sharing's picture current; a guest that does not
         // take it is still started.
-        if r.kind == .macos, let agent = ScreenRefresh.ensure(session, login: r.kind.login), agent.hasPrefix("installed") { log("\(name): screen refresh agent \(agent)") }
+        if r.kind == .macos, let agent = ScreenRefresh.ensure(session, login: r.account), agent.hasPrefix("installed") { log("\(name): screen refresh agent \(agent)") }
         if !alreadyRunning && !show { afterStart(name) }
         var application: String?
         if r.plan?.application != nil {
@@ -646,6 +652,11 @@ public final class CopyManager {
             // not known here and is not waited for: more time would not show it.
             let end = Date().addingTimeInterval(TimeInterval(readySeconds))
             while r.plan?.startsAtBoot == true, connections?.allSatisfy(\.reached) == false, Date() < end { sleep(3); connections = try connectionsLocked(r, session: session) }
+        }
+        // An instance in the Web mode gets its workspace forward back; the guest kept the mode over the restart.
+        if r.workspace?.web == true {
+            do { try openWorkspaceForward(&r, session: session, port: nil) }
+            catch let e as UTMError { log("\(name): the workspace forward was not opened: \(e.message). The instance runs; utm-cli workspace \(name) web opens it") }
         }
         return StartResult(address: address, port: session.port, seconds: Int(Date().timeIntervalSince(began)), hostKey: session.hostKeyFingerprint() ?? "",
                            alreadyRunning: alreadyRunning, firstBoot: firstBoot, application: application, connections: connections)
@@ -769,7 +780,7 @@ public final class CopyManager {
         let name = r.name
         let seen: (id: String, host: String)
         switch r.kind {
-        case .ubuntu:
+        case .ubuntu, .debian:
             // cloud-init reports when the first boot is over; its exit status also says whether it went well.
             let status = session.run("cloud-init status --wait", timeout: 900)
             guard status.stdout.contains("status: done") else { throw UTMError(.guest, "the first boot of \(name) did not finish: \(status.output)") }
@@ -793,7 +804,7 @@ public final class CopyManager {
     /// which the guest keeps for its owner.
     func shutdownCommand(_ r: CopyRecord) -> String {
         switch r.kind {
-        case .ubuntu: return "sudo -n systemctl poweroff"
+        case .ubuntu, .debian: return "sudo -n systemctl poweroff"
         case .macos: return "if sudo -n true 2>/dev/null; then sudo -n /sbin/shutdown -h now; else sudo -S -p '' /sbin/shutdown -h now < /var/db/utm-base/credential; fi"
         }
     }
@@ -813,7 +824,7 @@ public final class CopyManager {
     }
     func stopLocked(_ name: String, allowForce: Bool, graceSeconds: Int = 120) throws -> StopOutcome {
         var r = try ready(name)
-        try closeTunnel(&r); try closeForwards(&r); try save(r)
+        try closeTunnel(&r); try closeForwards(&r); try closeWorkspaceForward(&r); try save(r)
         guard let info = try ownedMachine(r) else { throw UTMError(.adapter, "UTM no longer lists \(name)") }
         guard info.status != "stopped" else { return .alreadyStopped }
         let began = Date()
@@ -932,7 +943,7 @@ public final class CopyManager {
         }
         let auto = plan.startsAtBoot
         switch r.kind {
-        case .ubuntu:
+        case .ubuntu, .debian:
             // Without autostart the containers are made and left stopped, and every service is told not to
             // restart: Docker would otherwise start again at boot whatever ran when the guest went down, by the
             // recipe's own restart policy. The override stands next to the recipe's file, where Compose reads it
@@ -964,7 +975,7 @@ public final class CopyManager {
     /// is run directly, under the same lock the base's starter holds: a second start is refused while one runs.
     /// It stays in the foreground.
     public static func manualStart(_ guest: GuestKind) -> String {
-        guest == .ubuntu ? "cd ~/.local/share/utm-cli/application && docker compose start"
+        guest.isLinux ? "cd ~/.local/share/utm-cli/application && docker compose start"
             : "cd -P ~/.local/share/utm-base/current && lockf -k -t 0 ~/.local/share/utm-base/app.lock sh -c 'if [ -f start-command ]; then exec mise exec -- /bin/sh ./start-command; else exec mise run start; fi'"
     }
     /// What marks a hand-over made for a manual start. It names how that is done, so a guest prepared the earlier
@@ -1139,7 +1150,7 @@ public final class CopyManager {
                     try verifyRegistered(now)
                     var r = try ready(old)
                     try verifyOld()
-                    try closeTunnel(&r); try closeForwards(&r); try save(r)
+                    try closeTunnel(&r); try closeForwards(&r); try closeWorkspaceForward(&r); try save(r)
                     do { try discard(r) } catch { oldMachineGone = (try? vm.list())?.contains(where: { $0.id == r.id }) == false; throw error }
                 }
             } catch {
@@ -1201,7 +1212,7 @@ public final class CopyManager {
             return
         }
         var r = try load(name)
-        try closeTunnel(&r); try closeForwards(&r); try save(r)
+        try closeTunnel(&r); try closeForwards(&r); try closeWorkspaceForward(&r); try save(r)
         try discard(r)
     }
 

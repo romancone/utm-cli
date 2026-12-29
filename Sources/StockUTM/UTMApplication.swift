@@ -4,7 +4,7 @@ import UTMCore
 /// Stock UTM through its documented scripting interface: one Apple Event exchange per operation, sent with
 /// osascript. No modified build and no private interface. Values travel as arguments of the script's run handler,
 /// never spliced into its text. macOS asks once whether the calling program may control UTM.
-public struct UTMApplication: BuildAdapter {
+public struct UTMApplication: BuildAdapter, LinuxBuildAdapter {
     public static let application = "/Applications/UTM.app"
     let runner: CommandRunner
     public init(runner: CommandRunner = SystemRunner()) { self.runner = runner }
@@ -90,6 +90,60 @@ public struct UTMApplication: BuildAdapter {
         guard path.hasPrefix("/") else { throw UTMError("UTM: no bundle for machine \(id)") }
         return URL(fileURLWithPath: path)
     }
+    // MARK: Linux builds and clones
+
+    public func createLinux(name: String, memoryMiB: Int, cpuCores: Int, disk: URL, seed: URL, sshPort: Int) throws -> String {
+        try tell(["set vm to make new virtual machine with properties {backend:qemu, configuration:{name:(item 1 of argv), architecture:\"aarch64\", memory:((item 2 of argv) as integer), cpu cores:((item 3 of argv) as integer), hypervisor:true, uefi:true, drives:{{interface:VirtIO, source:d}, {interface:VirtIO, source:s}}, network interfaces:{{mode:emulated, port forwards:{{protocol:TCP, host address:\"127.0.0.1\", host port:((item 6 of argv) as integer), guest port:22}}}}, displays:{{hardware:\"virtio-gpu-gl-pci\"}}}}",
+                  "return id of vm"],
+                 before: ["set d to POSIX file (item 4 of argv)", "set s to POSIX file (item 5 of argv)"],
+                 [name, String(memoryMiB), String(cpuCores), disk.path, seed.path, String(sshPort)], timeout: 1800)
+    }
+    /// One program through the QEMU guest agent. UTM hands back a process to ask about; the script asks until it
+    /// has exited or the given time is up, which is the caller's limit and not a choice made here.
+    public func guestRun(_ id: String, _ executable: String, _ arguments: [String], timeout: Int) throws -> (status: Int32?, output: String) {
+        let out = try tell(["set vm to virtual machine id (item 1 of argv)", "set limit to (item 2 of argv) as integer", "set args to {}",
+                            "if (count of argv) > 3 then set args to items 4 thru -1 of argv",
+                            "set p to execute of vm at (item 3 of argv) with arguments args with output capturing",
+                            "set t0 to current date", "repeat", "set r to get result of p", "if exited of r then exit repeat",
+                            "if ((current date) - t0) > limit then error \"the guest program did not finish within \" & limit & \" seconds\"", "delay 1", "end repeat",
+                            "set code to \"none\"", "try", "set code to (exit code of r) as text", "end try",
+                            "set outText to \"\"", "try", "set outText to output text of r", "end try",
+                            "set errText to \"\"", "try", "set errText to error text of r", "end try",
+                            "return \"exit=\" & code & linefeed & outText & errText"],
+                           [id, String(timeout), executable] + arguments, timeout: TimeInterval(timeout + 60))
+        let lines = out.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let status = lines.first.flatMap { $0.hasPrefix("exit=") ? Int32($0.dropFirst(5)) : nil }
+        return (status, lines.count > 1 ? lines[1] : "")
+    }
+    public func finalize(_ id: String, name: String) throws {
+        _ = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set name of cfg to (item 2 of argv)",
+                      "set drives of cfg to {item 1 of (drives of cfg)}", "set nic to item 1 of (network interfaces of cfg)", "set port forwards of nic to {}",
+                      "set network interfaces of cfg to {nic}", "update configuration of vm with cfg"], [id, name])
+    }
+    public func describe(_ id: String) throws -> [String: String] {
+        let out = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set nic to item 1 of (network interfaces of cfg)",
+                            "return \"name=\" & (name of cfg) & linefeed & \"architecture=\" & (architecture of cfg) & linefeed & \"memory_mib=\" & (memory of cfg) & linefeed & \"cpu_cores=\" & (cpu cores of cfg) & linefeed & \"uefi=\" & (uefi of cfg) & linefeed & \"hypervisor=\" & (hypervisor of cfg) & linefeed & \"display=\" & (hardware of item 1 of (displays of cfg)) & linefeed & \"network_mode=\" & ((mode of nic) as text) & linefeed & \"mac_address=\" & (address of nic) & linefeed & \"port_forwards=\" & (count of (port forwards of nic)) & linefeed & \"drives=\" & (count of (drives of cfg))"], [id], timeout: 60)
+        var d: [String: String] = [:]
+        for line in out.split(separator: "\n") { if let eq = line.firstIndex(of: "=") { d[String(line[..<eq])] = String(line[line.index(after: eq)...]) } }
+        return d
+    }
+    public func duplicate(_ id: String) throws { _ = try tell(["duplicate virtual machine id (item 1 of argv)"], [id], timeout: 1800) }
+    public func macs(_ id: String) throws -> [String] {
+        let out = try tell(["set cfg to configuration of virtual machine id (item 1 of argv)", "set o to \"\"", "repeat with n in (network interfaces of cfg)", "set o to o & (address of n) & linefeed", "end repeat", "return o"], [id], timeout: 60)
+        return out.split(separator: "\n").map(String.init)
+    }
+    public func setMAC(_ id: String, adapter: Int, to address: String) throws {
+        _ = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set nics to network interfaces of cfg", "set k to (item 2 of argv) as integer",
+                      "set nic to item k of nics", "set address of nic to (item 3 of argv)", "set item k of nics to nic", "set network interfaces of cfg to nics", "update configuration of vm with cfg"],
+                     [id, String(adapter), address])
+    }
+    public func personalize(_ id: String, name: String, mac: String, sshPort: Int, seed: URL) throws {
+        _ = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set name of cfg to (item 2 of argv)", "set nic to item 1 of (network interfaces of cfg)",
+                      "set address of nic to (item 3 of argv)", "set port forwards of nic to {{protocol:TCP, host address:\"127.0.0.1\", host port:((item 4 of argv) as integer), guest port:22}}",
+                      "set network interfaces of cfg to {nic}", "set drives of cfg to {item 1 of (drives of cfg), {interface:VirtIO, source:s}}", "update configuration of vm with cfg"],
+                     before: ["set s to POSIX file (item 5 of argv)"], [id, name, mac, String(sshPort), seed.path])
+    }
+
     public func minimizeWindow(named name: String) throws -> Bool {
         try tell(["set miniaturized of window (item 1 of argv) to true", "return miniaturized of window (item 1 of argv)"], [name], timeout: 20) == "true"
     }
@@ -98,4 +152,29 @@ public struct UTMApplication: BuildAdapter {
     public func closeWindow(named name: String) throws -> Bool {
         try tell(["if exists window (item 1 of argv) then", "close window (item 1 of argv)", "return \"closed\"", "end if", "return \"none\""], [name], timeout: 20) == "closed"
     }
+}
+
+/// Input to an Apple guest through stock UTM's Input Automation suite. One script per operation; the machine is
+/// addressed by its exact name. The calling program needs macOS's Automation permission for UTM and nothing else:
+/// no Accessibility and no Screen Recording.
+public struct UTMConsole: ConsoleInput {
+    public let machine: String
+    let runner: CommandRunner
+    public init(machine: String, runner: CommandRunner = SystemRunner()) { self.machine = machine; self.runner = runner }
+
+    func tell(_ lines: [String]) -> ProcessResult {
+        var a: [String] = []
+        for l in ["on run argv", "with timeout of 20 seconds", "tell application \"UTM\""] + lines + ["end tell", "end timeout", "end run"] { a += ["-e", l] }
+        return runner.run("/usr/bin/osascript", a + [machine], timeout: 40)
+    }
+    public func ready() -> Bool {
+        tell(["if (count of (virtual machines whose name is (item 1 of argv))) is not 1 then return \"no machine\"",
+              "if (status of virtual machine named (item 1 of argv)) is not started then return \"not started\"",
+              "if not (exists window (item 1 of argv)) then return \"no window\"",
+              "return \"ready\""]).out == "ready"
+    }
+    public func click(x: Int, y: Int) -> Bool { tell(["input mouse click (virtual machine named (item 1 of argv)) at {\(x), \(y)}"]).ok }
+    public func paste() -> Bool { tell(["input keystroke (virtual machine named (item 1 of argv)) text \"v\" with modifiers {command}"]).ok }
+    public func pressReturn() -> Bool { tell(["input keystroke (virtual machine named (item 1 of argv)) text return"]).ok }
+    public func pressEscape() -> Bool { tell(["input keystroke (virtual machine named (item 1 of argv)) text (ASCII character 27)"]).ok }
 }
