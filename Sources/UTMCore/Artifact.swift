@@ -261,6 +261,7 @@ public struct ArtifactVerifier {
         // The record holds what the base is, whatever the caller pinned: the digests of its archive and its inputs.
         var actual = pin
         actual.archiveSHA256 = checked.archiveSHA256; actual.sourceDigest = checked.manifest.recipe.sourceDigest; actual.cloudInitSHA256 = checked.manifest.recipe.cloud_init_sha256
+        actual.builderCommit = checked.manifest.builder.commit
         let verified = VerifiedBase(pin: actual, origin: .downloadedArchive, bundle: bundle.path, treeSHA256: tree.digest, archiveSHA256: checked.archiveSHA256,
                                     manifestSHA256: checked.manifestSHA256, builderCommit: checked.manifest.builder.commit, recipeCommit: checked.manifest.recipe.commit,
                                     compared: checked.compared, notCompared: checked.notCompared)
@@ -297,6 +298,8 @@ public struct ArtifactVerifier {
                 guard let os = GuestKind(rawValue: built.os), os.isLinux, built.bundle.name == bundle.lastPathComponent else { throw UTMError(.invalidInput, "\(report.lastPathComponent) is not the report of this bundle") }
                 var own = BasePin(os: os, release: built.release, arch: built.arch, revision: built.revision)
                 own.archiveSHA256 = built.archive.sha256; own.sourceDigest = built.source.digest; own.cloudInitSHA256 = built.inputs.sha256
+                // The builder is part of what the base is: a test record may name it, as it may for a macOS base.
+                own.builderCommit = built.builder.commit
                 found = VerifiedBase(pin: own, origin: .localBuild, bundle: bundle.path, treeSHA256: built.bundle.tree_sha256, archiveSHA256: built.archive.sha256,
                                      manifestSHA256: try Digest.sha256(report), builderCommit: built.builder.commit, recipeCommit: built.inputs.recipe_commit, compared: [], notCompared: [])
             } else {

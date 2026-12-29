@@ -263,6 +263,28 @@ import Testing
         Files.setWritable(b, false)
         return b
     }
+    /// A base built on this Mac is known by the report of its build: its inputs, its archive and its builder,
+    /// which are what a test record may name.
+    @Test func aBaseBuiltHereShowsItsInputsArchiveAndBuilder() throws {
+        let dir = try Fixture.temporary(), b = try Self.bundle(dir)
+        let commit = String(repeating: "5", count: 40), archive = String(repeating: "a", count: 64), source = String(repeating: "b", count: 128), document = String(repeating: "c", count: 64)
+        let report: [String: Any] = [
+            "name": "debian-13-arm64-r1", "os": "debian", "release": "13", "arch": "arm64", "revision": "r1", "built_utc": "2026-12-29T12:00:00Z", "build_seconds": 1, "timings": [String: Int](),
+            "source": ["url": "https://example.invalid/debian-13-generic-arm64-20261217-2695.qcow2", "build": "20261217-2695", "digest_algorithm": "sha512", "digest": source, "bytes": 1, "checksum_check": "equal"],
+            "inputs": ["file": "cloud-init.yaml", "sha256": document, "builder_access_part_sha256": document, "recipe_commit": commit],
+            "builder": ["version": "0.5.0", "commit": commit, "clean": true, "guest_helpers_sha256": document, "guest_helpers": [String: String]()],
+            "tools": [String: String](),
+            "hardware": ["architecture": "aarch64", "cpu_cores": 4, "memory_mib": 6144, "disk_gib": 24, "display": "virtio-gpu-gl-pci", "network": "emulated", "backend": "QEMU", "uefi": true, "hypervisor": true],
+            "bundle": ["name": b.lastPathComponent, "tree_sha256": try Digest.tree(b).digest, "bytes": 1, "digest_method": "tree", "files": [[String: String]]()],
+            "archive": ["file": "debian-13-arm64-r1-utm.zip", "sha256": archive, "bytes": 1, "compression": "stored", "entries": [String]()],
+            "public_manifest": "none: test", "utm_configuration": [String: String](), "guest": [String: String](), "seal": [String](),
+            "workspace": ["jupyterlab": "4.7.0", "python": "3.13.5", "disk_kib": 1, "service": "off", "packages": [String: String]()],
+            "resources": ["root_used_kib": 1, "memory_used_mib": 1], "packages": [String: String]()]
+        try JSONSerialization.data(withJSONObject: report).write(to: LinuxBuildReport.url(forBundle: b))
+        let base = try ArtifactVerifier(runner: SystemRunner()).verifyLocal(bundle: b, deep: false)
+        #expect(base.origin == .localBuild && base.pin.id == "debian-13-arm64-r1")
+        #expect(base.pin.inputs == ["archive_sha256": archive, "source_sha512": source, "cloud_init_sha256": document, "builder_commit": commit])
+    }
     @Test func aSealedBundleIsPackedTheSameWhateverTheTimeZoneAndPassesTheArchiveCheck() throws {
         let dir = try Fixture.temporary(), b = try Self.bundle(dir), runner = SystemRunner()
         let one = dir.appendingPathComponent("one.zip"), two = dir.appendingPathComponent("two.zip")
