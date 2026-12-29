@@ -71,7 +71,7 @@ public final class LinuxVerifier {
         echo "vulkan_device=$(vulkaninfo --summary 2>/dev/null | awk -F'= ' '/deviceName/ {print $2; exit}')"
         echo "kernel=$(uname -r)"
         echo "firewall_active=$( (ufw status 2>/dev/null | grep -q '^Status: active' && echo ufw; systemctl is-active --quiet firewalld 2>/dev/null && echo firewalld; systemctl is-active --quiet nftables 2>/dev/null && echo nftables) | tr '\\n' ' ' | sed 's/ $//')"
-        echo "firewall_tables=$(nft list tables 2>/dev/null | while read -r _ family name; do nft list table "$family" "$name" 2>/dev/null | grep -q DOCKER || echo "$family/$name"; done | tr '\\n' ' ' | sed 's/ $//')"
+        echo "firewall_tables=$(nft list tables 2>/dev/null | while read -r _ family name; do t=$(nft list table "$family" "$name" 2>/dev/null); printf '%s' "$t" | grep -q -E 'DOCKER|docker0|br-[0-9a-f]' && continue; printf '%s\\n' "$t" | grep -v -E '^[[:space:]]*(table|chain|type|policy|\\}|$)' | grep -q . && echo "$family/$name"; done | tr '\\n' ' ' | sed 's/ $//')"
         echo "workspace=$(/usr/local/bin/utm-workspace status 2>/dev/null | awk '{print $1, $2}')"
         echo "workspace_enabled=$(systemctl list-unit-files 'utm-workspace@*' --state=enabled --no-legend | wc -l | tr -d ' ')"
         echo "workspace_state=$(find /home /root -xdev \\( -path '*/.config/utm-workspace' -o -path '*/share/jupyter' -o -path '*/.jupyter' -o -name '*.ipynb' -o -name .ipynb_checkpoints \\) 2>/dev/null | wc -l | tr -d ' ')"
@@ -93,7 +93,7 @@ public final class LinuxVerifier {
         let image = ShellQuote.quote(request.containerImage)
         check(subject, "\(when): a container reaches a public HTTPS address",
               ssh.run("docker run --rm \(image) sh -c \"wget -q -S -O /dev/null \(ShellQuote.quote(request.probeURL)) 2>&1 | awk '/HTTP\\\\// {s=\\$2} END {print s}'\"", timeout: 600).stdout, "200")
-        let published = ssh.run("docker rm -f utm-verify-publish >/dev/null 2>&1; docker run -d --name utm-verify-publish -p 127.0.0.1:18080:80 \(image) sh -c 'mkdir /w && echo published > /w/index.html && httpd -f -p 80 -h /w' >/dev/null && sleep 3 && curl -sS --max-time 10 http://127.0.0.1:18080/; echo; a=$(hostname -I | awk '{print $1}'); curl -s -o /dev/null --max-time 5 http://$a:18080/ && echo outside=answered || echo outside=refused; docker rm -f utm-verify-publish >/dev/null 2>&1", timeout: 300).stdout
+        let published = ssh.run("docker rm -f utm-verify-publish >/dev/null 2>&1; docker run -d --name utm-verify-publish -p 127.0.0.1:18080:80 \(image) sh -c 'while true; do printf \"HTTP/1.0 200 OK\\r\\n\\r\\npublished\\n\" | nc -l -p 80; done' >/dev/null && sleep 3 && curl -sS --max-time 10 http://127.0.0.1:18080/; echo; a=$(hostname -I | awk '{print $1}'); curl -s -o /dev/null --max-time 5 http://$a:18080/ && echo outside=answered || echo outside=refused; docker rm -f utm-verify-publish >/dev/null 2>&1", timeout: 300).stdout
         require(subject, "\(when): a port published on the guest's loopback address answers there", published.contains("published"), published.replacingOccurrences(of: "\n", with: " "))
         require(subject, "\(when): the published port does not answer on the guest's network address", published.contains("outside=refused"), published.contains("outside=answered") ? "answered" : "refused")
         let f = parse(ssh.run("sudo sh -c \(ShellQuote.quote(LinuxVerifier.facts))", timeout: 120).stdout)

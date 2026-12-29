@@ -21,8 +21,8 @@ echo "render_node=$(ls /dev/dri/renderD* 2>/dev/null | head -1)"
 echo "docker_images=$(docker image ls -q 2>/dev/null | wc -l | tr -d ' ')"
 # A firewall of the distribution may be installed, as Ubuntu's ufw is; what counts is that none is in effect.
 echo "firewall_active=$( (ufw status 2>/dev/null | grep -q '^Status: active' && echo ufw; systemctl is-active --quiet firewalld 2>/dev/null && echo firewalld; systemctl is-active --quiet nftables 2>/dev/null && echo nftables) | tr '\n' ' ' | sed 's/ $//')"
-# Docker keeps its own tables for the networks of its containers; any other table would be a firewall of the base.
-echo "firewall_tables=$(nft list tables 2>/dev/null | while read -r _ family name; do nft list table "$family" "$name" 2>/dev/null | grep -q DOCKER || echo "$family/$name"; done | tr '\n' ' ' | sed 's/ $//')"
+# Docker keeps its own tables for the networks of its containers; any other table with a rule would be a firewall of the base.
+echo "firewall_tables=$(nft list tables 2>/dev/null | while read -r _ family name; do t=$(nft list table "$family" "$name" 2>/dev/null); printf '%s' "$t" | grep -q -E 'DOCKER|docker0|br-[0-9a-f]' && continue; printf '%s\n' "$t" | grep -v -E '^[[:space:]]*(table|chain|type|policy|\}|$)' | grep -q . && echo "$family/$name"; done | tr '\n' ' ' | sed 's/ $//')"
 echo "jupyterlab=$(/opt/jupyterlab/bin/jupyter-lab --version 2>/dev/null)"
 echo "workspace_python=$(/opt/jupyterlab/bin/python --version 2>/dev/null | cut -d' ' -f2)"
 echo "workspace_disk_kib=$(du -sk /opt/jupyterlab 2>/dev/null | cut -f1)"
