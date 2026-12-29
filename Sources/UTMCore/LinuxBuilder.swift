@@ -315,7 +315,9 @@ public final class LinuxBuilder {
         try need("render_node", "no GPU render node in the guest")
         guard (facts["vulkan_device"] ?? "").contains("Venus") else { throw UTMError("Vulkan does not see the virtual GPU (Venus): '\(facts["vulkan_device"] ?? "")'") }
         guard facts["docker_images"] == "0" else { throw UTMError("container images are present after provisioning; the base must not carry any") }
-        guard (facts["firewall_packages"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty else { throw UTMError("the build document installed a firewall (\(facts["firewall_packages"] ?? "")); a base carries none") }
+        guard (facts["firewall_active"] ?? "?").isEmpty, (facts["firewall_tables"] ?? "?").isEmpty else {
+            throw UTMError("a firewall is in effect in the build machine (\([facts["firewall_active"] ?? "", facts["firewall_tables"] ?? ""].joined(separator: " ").trimmingCharacters(in: .whitespaces))); a base adds none to its distribution's networking")
+        }
         try need("jupyterlab", "JupyterLab is missing from /opt/jupyterlab; the build document must install it in its own environment")
         guard facts["workspace_service_enabled"] == "0", facts["workspace_service_active"] == "0" else { throw UTMError("the workspace service is enabled or running in the build machine; a base carries it off") }
         guard facts["workspace_helper"] == GuestAssets.named("utm-workspace", in: GuestAssets.linux).sha256 else { throw UTMError("the workspace helper in the guest is not the builder's") }

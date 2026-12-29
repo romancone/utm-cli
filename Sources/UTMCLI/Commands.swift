@@ -337,6 +337,9 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         say("\(name) \(r.alreadyRunning ? "was running already and answers" : "is ready") for SSH at \(r.address):\(r.port) after \(r.seconds) s; host key \(r.hostKey)\(r.firstBoot ? "; first boot confirmed" : "")")
         if let app = r.application { say("\(name): application \(app)") }
         showConnections(name, r.connections, guide: try s.copies.load(name).guide)
+        if let w = try s.copies.load(name).workspace, w.web {
+            say(w.forward.map { "\(name): workspace (web mode) at http://127.0.0.1:\($0.clientPort)/lab on this Mac; token: utm-cli workspace \(name) token" } ?? "\(name): the workspace is in web mode, but its forward is not open: utm-cli workspace \(name) web")
+        }
         if unready { exit(1) }
     case "stop":
         let a = try Arguments(argv, options: [], flags: ["force", "json"])
@@ -381,6 +384,10 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
             if record.state != .ready { print("  interface     not asked: the creation of \(name) was interrupted") }
             else { for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(interfaceWord(c)): \(c.detail)") } }
             if let guide = record.guide { print("  guide         \(guide)") }
+        }
+        if let w = record.workspace {
+            let forward = w.forward.flatMap { s.runner.run("/bin/ps", ["-p", String($0.process.pid)]).ok ? "http://127.0.0.1:\($0.clientPort)/lab (asks for the token: utm-cli workspace \(name) token)" : nil }
+            print("  workspace     \(w.web ? "web" : "cli")\(w.web ? ": \(forward ?? "no forward open on this Mac; utm-cli workspace \(name) web opens it")" : ": JupyterLab is off; utm-cli workspace \(name) web switches it on")")
         }
     case "list":
         let a = try Arguments(argv, options: [], flags: ["json"])

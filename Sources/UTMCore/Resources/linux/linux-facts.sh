@@ -19,8 +19,10 @@ echo "vulkan_device_type=$(vulkaninfo --summary 2>/dev/null | awk -F'= ' '/devic
 echo "mesa=$(dpkg-query -W -f '${Version}' mesa-vulkan-drivers 2>/dev/null)"
 echo "render_node=$(ls /dev/dri/renderD* 2>/dev/null | head -1)"
 echo "docker_images=$(docker image ls -q 2>/dev/null | wc -l | tr -d ' ')"
-echo "firewall_rules=$(nft list ruleset 2>/dev/null | grep -c -v -e '^$' -e DOCKER -e docker || true)"
-echo "firewall_packages=$(dpkg-query -W -f '${Package} ' ufw firewalld 2>/dev/null)"
+# A firewall of the distribution may be installed, as Ubuntu's ufw is; what counts is that none is in effect.
+echo "firewall_active=$( (ufw status 2>/dev/null | grep -q '^Status: active' && echo ufw; systemctl is-active --quiet firewalld 2>/dev/null && echo firewalld; systemctl is-active --quiet nftables 2>/dev/null && echo nftables) | tr '\n' ' ' | sed 's/ $//')"
+# Docker keeps its own tables for the networks of its containers; any other table would be a firewall of the base.
+echo "firewall_tables=$(nft list tables 2>/dev/null | while read -r _ family name; do nft list table "$family" "$name" 2>/dev/null | grep -q DOCKER || echo "$family/$name"; done | tr '\n' ' ' | sed 's/ $//')"
 echo "jupyterlab=$(/opt/jupyterlab/bin/jupyter-lab --version 2>/dev/null)"
 echo "workspace_python=$(/opt/jupyterlab/bin/python --version 2>/dev/null | cut -d' ' -f2)"
 echo "workspace_disk_kib=$(du -sk /opt/jupyterlab 2>/dev/null | cut -f1)"

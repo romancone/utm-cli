@@ -70,8 +70,8 @@ public final class LinuxVerifier {
         echo "password_ssh=$(sshd -T 2>/dev/null | awk '$1 == "passwordauthentication" {print $2}')"
         echo "vulkan_device=$(vulkaninfo --summary 2>/dev/null | awk -F'= ' '/deviceName/ {print $2; exit}')"
         echo "kernel=$(uname -r)"
-        echo "firewall_packages=$(dpkg-query -W -f '${Package} ' ufw firewalld 2>/dev/null)"
-        echo "firewall_tables=$(nft list tables 2>/dev/null | grep -v -i docker | tr '\\n' ' ' | sed 's/ $//')"
+        echo "firewall_active=$( (ufw status 2>/dev/null | grep -q '^Status: active' && echo ufw; systemctl is-active --quiet firewalld 2>/dev/null && echo firewalld; systemctl is-active --quiet nftables 2>/dev/null && echo nftables) | tr '\\n' ' ' | sed 's/ $//')"
+        echo "firewall_tables=$(nft list tables 2>/dev/null | while read -r _ family name; do nft list table "$family" "$name" 2>/dev/null | grep -q DOCKER || echo "$family/$name"; done | tr '\\n' ' ' | sed 's/ $//')"
         echo "workspace=$(/usr/local/bin/utm-workspace status 2>/dev/null | awk '{print $1, $2}')"
         echo "workspace_enabled=$(systemctl list-unit-files 'utm-workspace@*' --state=enabled --no-legend | wc -l | tr -d ' ')"
         echo "workspace_state=$(find /home /root -xdev \\( -path '*/.config/utm-workspace' -o -path '*/share/jupyter' -o -path '*/.jupyter' -o -name '*.ipynb' -o -name .ipynb_checkpoints \\) 2>/dev/null | wc -l | tr -d ' ')"
@@ -97,7 +97,7 @@ public final class LinuxVerifier {
         require(subject, "\(when): a port published on the guest's loopback address answers there", published.contains("published"), published.replacingOccurrences(of: "\n", with: " "))
         require(subject, "\(when): the published port does not answer on the guest's network address", published.contains("outside=refused"), published.contains("outside=answered") ? "answered" : "refused")
         let f = parse(ssh.run("sudo sh -c \(ShellQuote.quote(LinuxVerifier.facts))", timeout: 120).stdout)
-        check(subject, "\(when): no firewall package", (f["firewall_packages"] ?? "?").trimmingCharacters(in: .whitespaces), "")
+        check(subject, "\(when): no firewall in effect", f["firewall_active"] ?? "?", "")
         check(subject, "\(when): no firewall table besides Docker's own", f["firewall_tables"] ?? "?", "")
     }
 
