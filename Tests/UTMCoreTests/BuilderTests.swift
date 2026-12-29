@@ -266,11 +266,17 @@ import Testing
     @Test func aSealedBundleIsPackedTheSameWhateverTheTimeZoneAndPassesTheArchiveCheck() throws {
         let dir = try Fixture.temporary(), b = try Self.bundle(dir), runner = SystemRunner()
         let one = dir.appendingPathComponent("one.zip"), two = dir.appendingPathComponent("two.zip")
-        setenv("TZ", "America/Los_Angeles", 1)
-        let entries = try Archive(runner: runner).pack(bundle: b, to: one, entryTime: "202612170000", scratch: dir)
-        setenv("TZ", "Asia/Tokyo", 1)
-        try Archive(runner: runner).pack(bundle: b, to: two, entryTime: "202612170000", scratch: dir)
-        unsetenv("TZ")
+        // The caller's time zone is given to the tools the way a process hands its own on: wherever a command
+        // names no environment of its own. This process's zone is left alone: other tests run beside this one.
+        struct In: CommandRunner {
+            let zone: String
+            func run(_ executable: String, _ arguments: [String], input: Data?, timeout: TimeInterval?, environment: [String: String]?, directory: String?) -> ProcessResult {
+                var inherited = ProcessInfo.processInfo.environment; inherited["TZ"] = zone
+                return SystemRunner().run(executable, arguments, input: input, timeout: timeout, environment: environment ?? inherited, directory: directory)
+            }
+        }
+        let entries = try Archive(runner: In(zone: "America/Los_Angeles")).pack(bundle: b, to: one, entryTime: "202612170000", scratch: dir)
+        try Archive(runner: In(zone: "Asia/Tokyo")).pack(bundle: b, to: two, entryTime: "202612170000", scratch: dir)
         #expect(try Digest.sha256(one) == Digest.sha256(two))
         #expect(entries == ["debian-13-arm64-r1.utm/", "debian-13-arm64-r1.utm/config.plist", "debian-13-arm64-r1.utm/Data/", "debian-13-arm64-r1.utm/Data/disk.qcow2", "debian-13-arm64-r1.utm/Data/efi_vars.fd"])
         let times = Set(runner.run("/usr/bin/zipinfo", ["-T", "-l", one.path]).stdout.split(separator: "\n").filter { $0.hasPrefix("-") || $0.hasPrefix("d") }.compactMap { $0.split(separator: " ", omittingEmptySubsequences: true).dropLast().last.map(String.init) })

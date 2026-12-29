@@ -129,15 +129,21 @@ public enum Network {
 /// it started, so an identifier that the system gave to another process afterwards is never signalled.
 public struct OwnedProcess: Codable, Equatable {
     public let pid: Int32
-    public let started: String      // `ps -o lstart=` of the process when it was recorded
-    public static func startTime(of pid: Int32, runner: CommandRunner) -> String? {
-        let r = runner.run("/bin/ps", ["-o", "lstart=", "-p", String(pid)])
+    public let started: String      // `ps -o lstart=` of the process when it was recorded, in UTC
+    /// The start time as `ps` prints it. It is asked for in UTC: `ps` prints local time, and the same process
+    /// would otherwise look like another one after a change of the time zone or of daylight saving time.
+    public static func startTime(of pid: Int32, runner: CommandRunner, zone: String? = "UTC") -> String? {
+        let r = runner.run("/bin/ps", ["-o", "lstart=", "-p", String(pid)], input: nil, timeout: nil, environment: zone.map { ["TZ": $0] }, directory: nil)
         return r.ok && !r.out.isEmpty ? r.out : nil
     }
     public static func record(pid: Int32, runner: CommandRunner) -> OwnedProcess? {
         startTime(of: pid, runner: runner).map { OwnedProcess(pid: pid, started: $0) }
     }
-    public func isAlive(runner: CommandRunner) -> Bool { OwnedProcess.startTime(of: pid, runner: runner) == started }
+    public func isAlive(runner: CommandRunner) -> Bool {
+        if OwnedProcess.startTime(of: pid, runner: runner) == started { return true }
+        // A record written by an earlier version holds the local time of its day.
+        return OwnedProcess.startTime(of: pid, runner: runner, zone: nil) == started
+    }
     /// Stops the process if it is still the one that was recorded. Returns whether a signal was sent.
     @discardableResult
     public func stop(runner: CommandRunner, signal: (Int32, Int32) -> Void = { _ = kill($0, $1) }) -> Bool {

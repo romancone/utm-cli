@@ -404,7 +404,11 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         close(held)
         #expect(accepts)
         #expect(!free)
-        #expect(Network.loopbackPortFree(port))
+        // Free again once the listener is gone. A child process that another test starts at that moment holds a
+        // copy of the listener until its own program is loaded, so the port is given a moment to be released.
+        var released = false
+        for _ in 0..<60 where !released { released = Network.loopbackPortFree(port); if !released { usleep(50_000) } }
+        #expect(released)
     }
     @Test func aStartThatBootsTheMachineDropsTheForwardsOfTheEarlierRun() throws {
         let w = try World()

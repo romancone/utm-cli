@@ -223,6 +223,10 @@ import Testing
         let reused = OwnedProcess(pid: pid, started: "Mon Jan  1 00:00:00 2001")
         #expect(!reused.stop(runner: runner))
         #expect(mine.isAlive(runner: runner))
+        // The start time is kept in UTC, so the process is the same one in whatever time zone it is asked about;
+        // a record of an earlier version, in local time, is still recognised.
+        #expect(mine.started == OwnedProcess.startTime(of: pid, runner: runner, zone: "UTC") && mine.started != OwnedProcess.startTime(of: pid, runner: runner, zone: "Asia/Tokyo"))
+        #expect(OwnedProcess(pid: pid, started: try #require(OwnedProcess.startTime(of: pid, runner: runner, zone: nil))).isAlive(runner: runner))
         #expect(mine.stop(runner: runner))
         for _ in 0..<50 where mine.isAlive(runner: runner) { usleep(100_000) }
         #expect(!mine.isAlive(runner: runner))
