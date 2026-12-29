@@ -122,7 +122,9 @@ public struct UTMApplication: BuildAdapter, LinuxBuildAdapter {
     }
     public func describe(_ id: String) throws -> [String: String] {
         let out = try tell(["set vm to virtual machine id (item 1 of argv)", "set cfg to configuration of vm", "set nic to item 1 of (network interfaces of cfg)",
-                            "return \"name=\" & (name of cfg) & linefeed & \"architecture=\" & (architecture of cfg) & linefeed & \"memory_mib=\" & (memory of cfg) & linefeed & \"cpu_cores=\" & (cpu cores of cfg) & linefeed & \"uefi=\" & (uefi of cfg) & linefeed & \"hypervisor=\" & (hypervisor of cfg) & linefeed & \"display=\" & (hardware of item 1 of (displays of cfg)) & linefeed & \"network_mode=\" & ((mode of nic) as text) & linefeed & \"mac_address=\" & (address of nic) & linefeed & \"port_forwards=\" & (count of (port forwards of nic)) & linefeed & \"drives=\" & (count of (drives of cfg))"], [id], timeout: 60)
+                            // Read into variables first: UTM does not answer for a count of "drives of" or "port forwards of".
+                            "set fwd to port forwards of nic", "set drv to drives of cfg",
+                            "return \"name=\" & (name of cfg) & linefeed & \"architecture=\" & (architecture of cfg) & linefeed & \"memory_mib=\" & (memory of cfg) & linefeed & \"cpu_cores=\" & (cpu cores of cfg) & linefeed & \"uefi=\" & (uefi of cfg) & linefeed & \"hypervisor=\" & (hypervisor of cfg) & linefeed & \"display=\" & (hardware of item 1 of (displays of cfg)) & linefeed & \"network_mode=\" & ((mode of nic) as text) & linefeed & \"mac_address=\" & (address of nic) & linefeed & \"port_forwards=\" & (count of fwd) & linefeed & \"drives=\" & (count of drv)"], [id], timeout: 60)
         var d: [String: String] = [:]
         for line in out.split(separator: "\n") { if let eq = line.firstIndex(of: "=") { d[String(line[..<eq])] = String(line[line.index(after: eq)...]) } }
         return d

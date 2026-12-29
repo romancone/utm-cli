@@ -120,6 +120,7 @@ Bases
                              when it is not sure of what it sees, and the step is then yours as without it
       --no-screen-sharing    skip that step: the base then has no Screen Sharing permission
   utm-cli verify linux --archive <tag>-utm.zip --manifest <tag>.manifest.json [--sealed <tag>.utm] [--clones 2]
+                [--base <base>] [--work <folder>] [--probe-url <https address>] [--container-image <image>]
                                                the archive before extraction, one template that never starts, UTM
                                                clones with fresh identities and first-boot data, one after another
   utm-cli verify macos --base <base.utm> [--report <folder>] [--keep-failed]

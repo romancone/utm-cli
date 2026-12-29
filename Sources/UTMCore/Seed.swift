@@ -2,7 +2,7 @@ import Foundation
 
 /// The first-boot seed of a copy: four lines of data. The guest reads them and owns every action. Every copy is the
 /// same macOS base with an administrator account and a native desktop; the seed only says which copy this is.
-/// The rules are the ones the guest's reader (builder/macos/guest/seed.sh) applies.
+/// The rules are the ones the guest's reader (seed.sh among the macOS guest helpers) applies.
 public struct Seed: Equatable {
     public static let volumeName = "UTMSEED"
     public static let fileName = "first-boot.seed"

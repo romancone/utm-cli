@@ -283,7 +283,8 @@ public final class Verifier {
             let on = (try? copies.setScreenSharing(copy, on: true))?.line ?? "failed"
             save("screen-sharing-on", on)
             check(name, "Screen Sharing switched on over SSH", expected: "screen_sharing=enabled service=loaded", observed: on.split(separator: " ").prefix(2).joined(separator: " "))
-            if !manifest.manual_actions.isEmpty {
+            // A base whose build did the Screen Sharing step, by a person or with the owner's authorization, hands the permission to its copies.
+            if manifest.guest.screen_sharing.hasPrefix("permission granted") {
                 check(name, "Screen Sharing permission from the build is in the copy", expected: "permission=granted", observed: on.split(separator: " ").first { $0.hasPrefix("permission=") }.map(String.init) ?? "")
             }
             check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: listening(remote, at: address))

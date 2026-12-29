@@ -1,0 +1,21 @@
+# A test application for notebook kernels: a Python workload on the GPU in a container. Not a catalog recipe:
+# it builds its image in the guest, which a catalog recipe may not.
+name: notebook-app
+services:
+  app:
+    build: .
+    image: notebook-app:0.3.38-vulkan
+    restart: unless-stopped
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    ports:
+      # Loopback of the VM only: the API has no authentication.
+      - 127.0.0.1:${APP_PORT:-8080}:8080
+    volumes:
+      - type: bind
+        source: ${MODELS_DIR:-/srv/models}
+        target: /models
+        read_only: true
+    environment:
+      MODEL_FILE: ${MODEL_FILE:-model.gguf}
+      CONTEXT_SIZE: ${CONTEXT_SIZE:-4096}
