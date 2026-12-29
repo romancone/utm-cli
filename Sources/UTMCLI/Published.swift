@@ -6,7 +6,7 @@ import UTMCore
 struct Published {
     static let repository = "romancone/utm-recipes"
     /// The catalog this version was tested with. `--catalog-commit` names another, `--catalog` a local folder.
-    static let catalogCommit = "76d5e9ec121260059a44671c142d76eeff386337"
+    static let catalogCommit = "b8ccb0fb89c469d4ab1f681cbee3c26e8d9c8e7b"
     let runner: CommandRunner
     let data: DataRoot
     let progress: (String) -> Void
@@ -65,7 +65,7 @@ struct Published {
         catch let e as UTMError where e.kind == .digestMismatch {
             // Bytes that are not the published ones are not kept, so the next run downloads again.
             try? FileManager.default.removeItem(at: zip); try? FileManager.default.removeItem(at: manifest)
-            throw UTMError(.digestMismatch, "\(e.message). The downloaded files were removed")
+            throw UTMError(.digestMismatch, "\(e.message). The downloaded files were removed. The published release of \(pin.id) is not what this catalog pins, and nothing else stands in for it. Build the base on this Mac: utm-cli build --base \(pin.id) --output <folder>, then name its bundle with --base <bundle.utm>")
         }
         progress("archive SHA-256 \(checked.archiveSHA256); extracting")
         let base = try verifier.extract(zip, checked: checked, pin: pin, into: releaseFolder(pin, archiveSHA256: checked.archiveSHA256))
