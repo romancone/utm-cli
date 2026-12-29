@@ -226,10 +226,26 @@ import Testing
     @Test func concurrentCallersGetTheSameToken() throws {
         let home = try Fixture.temporary()
         let helper = Fixture.linuxAssets.appendingPathComponent("utm-workspace").path
-        let script = "for i in 1 2 3 4 5 6 7 8; do HOME=\(home.path) sh \(helper) token & done; wait"
-        let out = SystemRunner().run("/bin/sh", ["-c", script]).stdout.split(separator: "\n").map(String.init)
-        #expect(out.count == 8 && Set(out).count == 1 && out[0].count == 48)
-        #expect(Files.text(home.appendingPathComponent(".config/utm-workspace/token")) == out[0])
+        let results = try Fixture.temporary()
+        // Each caller writes to a file of its own: on one shared output their lines would mix.
+        let script = "for i in 1 2 3 4 5 6 7 8; do (HOME=\(ShellQuote.quote(home.path)) sh \(ShellQuote.quote(helper)) token > \(ShellQuote.quote(results.path))/$i.out; echo $? > \(ShellQuote.quote(results.path))/$i.status) & done; wait"
+        _ = SystemRunner().run("/bin/sh", ["-c", script])
+        let out = (1...8).map { (Files.text(results.appendingPathComponent("\($0).out")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        let status = (1...8).map { (Files.text(results.appendingPathComponent("\($0).status")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        #expect(status == Array(repeating: "0", count: 8))
+        #expect(Set(out).count == 1 && out[0].count == 48)
+        #expect(Files.text(home.appendingPathComponent(".config/utm-workspace/token"))?.trimmingCharacters(in: .whitespacesAndNewlines) == out[0])
+    }
+    /// A kernel is a folder of its own name: the two names that are not one are refused before anything is made.
+    @Test func aKernelNamedAsAFolderReferenceIsRefused() throws {
+        let home = try Fixture.temporary()
+        for assets in [Fixture.linuxAssets, Fixture.guestAssets] {
+            for name in [".", ".."] {
+                let r = SystemRunner().run("/bin/sh", ["-c", "HOME=\(ShellQuote.quote(home.path)) sh \(ShellQuote.quote(assets.appendingPathComponent("utm-workspace").path)) kernel \(name) --python /bin/sh"])
+                #expect(r.status == 2)
+            }
+        }
+        #expect((try? FileManager.default.contentsOfDirectory(atPath: home.path)) == [])
     }
 }
 

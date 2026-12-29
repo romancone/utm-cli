@@ -73,8 +73,9 @@ public extension CopyManager {
                 // The guest first: the record says CLI only once the guest has confirmed it.
                 let off = try session.require("disabling the workspace", "\(CopyManager.workspaceHelper) off", timeout: 120)
                 guard off.contains("mode=cli") else { throw UTMError(.guest, "the guest did not confirm the CLI mode: \(off)") }
-                try closeWorkspaceForward(&r)
-                r.workspace = WorkspaceState(web: false, forward: nil, lastPort: r.workspace?.lastPort); try save(r)
+                // The confirmed mode is kept at once; a forward that does not end stays recorded with it.
+                r.workspace = WorkspaceState(web: false, forward: r.workspace?.forward, lastPort: r.workspace?.lastPort); try save(r)
+                try closeWorkspaceForward(&r); try save(r)
             }
             return try workspaceReport(r, session: session)
         }
@@ -101,15 +102,18 @@ public extension CopyManager {
 
     internal func openWorkspaceForward(_ r: inout CopyRecord, session: GuestSSH, port: Int?) throws {
         var state = r.workspace ?? WorkspaceState(web: true)
+        let taken = Set((r.forwards ?? []).map(\.clientPort))
+        func inUse(_ port: Int) -> UTMError { UTMError(.state, "the port \(port) on this Mac is in use; give another with --port, or none to have one chosen. The workspace of \(r.name) is enabled in the guest") }
         if let f = state.forward {
             if f.process.isAlive(runner: runner), port == nil || port == f.clientPort, Network.portOpen("127.0.0.1", f.clientPort, timeout: 1, runner: runner) { return }
+            // Another port was asked for: it is looked at first, so a refusal leaves the working forward as it is.
+            if let port, port != f.clientPort, taken.contains(port) || !Network.loopbackPortFree(port) { throw inUse(port) }
             try closeWorkspaceForward(&r); try save(r); state = r.workspace ?? state
         }
         // The port the user fixed, else the one it had, else JupyterLab's own, else any free one.
-        let taken = Set((r.forwards ?? []).map(\.clientPort))
         let candidates = [port, state.lastPort, CopyManager.workspaceGuestPort].compactMap { $0 }
         var chosen = candidates.first { !taken.contains($0) && Network.loopbackPortFree($0) }
-        if let port, chosen != port { throw UTMError(.state, "the port \(port) on this Mac is in use; give another with --port, or none to have one chosen. The workspace of \(r.name) is enabled in the guest") }
+        if let port, chosen != port { throw inUse(port) }
         if chosen == nil { chosen = Network.freeLoopbackPort(in: 20000...29999, except: taken) }
         guard let client = chosen else { throw UTMError(.state, "no free loopback port for the workspace of \(r.name)") }
         var options = session.options

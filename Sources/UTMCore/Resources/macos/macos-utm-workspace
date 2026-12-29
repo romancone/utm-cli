@@ -61,7 +61,7 @@ status)
 token) token; cat "$conf/token"; echo ;;
 kernel)
   name=${2:-}; python=${4:-}
-  case $name in ''|*[!a-z0-9._-]*) echo "a kernel name has lower-case letters, digits, dots, hyphens and underscores: $name" >&2; exit 2 ;; esac
+  case $name in ''|.|..|*[!a-z0-9._-]*) echo "a kernel name has lower-case letters, digits, dots, hyphens and underscores: $name" >&2; exit 2 ;; esac
   [ "${3:-}" = --python ] && [ -n "$python" ] || { sed -n '2,7p' "$0"; exit 2; }
   case $python in /*) ;; *) echo "name the interpreter by its full path: $python" >&2; exit 2 ;; esac
   [ -x "$python" ] || { echo "no interpreter at $python" >&2; exit 1; }

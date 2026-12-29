@@ -45,7 +45,7 @@ reap() { # kernel containers whose client is gone
   ids=$(docker ps -aq --filter "label=$label" 2>/dev/null || true)
   [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true
 }
-name_ok() { case $1 in ''|*[!a-z0-9._-]*) echo "a kernel name has lower-case letters, digits, dots, hyphens and underscores: $1" >&2; exit 2 ;; esac; }
+name_ok() { case $1 in ''|.|..|*[!a-z0-9._-]*) echo "a kernel name has lower-case letters, digits, dots, hyphens and underscores: $1" >&2; exit 2 ;; esac; }
 
 case ${1:-status} in
 run)
@@ -92,6 +92,7 @@ services:
       file: $dir/compose.yaml
       service: $target
     network_mode: host
+    networks: !reset []
     ports: !reset []
     restart: "no"
     labels:
