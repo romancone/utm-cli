@@ -212,34 +212,16 @@ public final class LinuxBuilder {
         progress.step("\(identity.summary), image \(name), workspace \(work.url.path)")
         func keep(_ text: String, _ file: String) { try? Files.write(text, to: logs.appendingPathComponent(file), mode: 0o644) }
 
-        // The disk: a copy of the source image, enlarged. cloud-init grows the root filesystem at first boot.
-        progress.step("preparing a \(request.diskGiB) GiB disk")
         let disk = work.url.appendingPathComponent("disk.qcow2")
-        try fm.copyItem(at: image.file, to: disk)
-        let info = try runner.require("reading the source image", qemuImg, ["info", "--output=json", disk.path], timeout: 120)
-        guard ((try? JSONSerialization.jsonObject(with: Data(info.stdout.utf8))) as? [String: Any])?["format"] as? String == "qcow2" else { throw UTMError("the source image is not a qcow2 disk") }
-        try runner.require("enlarging the disk", qemuImg, ["resize", "-q", disk.path, "\(request.diskGiB)G"], timeout: 120)
-
-        // The build seed. Its user data holds the build key and is deleted as soon as the image exists.
         let key = work.url.appendingPathComponent("build_key"), knownHosts = work.url.appendingPathComponent("known_hosts")
-        let stamp = Stamp.compact()
-        try runner.require("making the build key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "build-\(stamp)", "-f", key.path])
-        let publicKey = Files.text(key.appendingPathExtension("pub")) ?? ""
         let seedFolder = work.url.appendingPathComponent("seed"), seed = work.url.appendingPathComponent("seed.iso")
-        try Files.makeDirectory(seedFolder)
-        try Files.write(LinuxBuilder.userData(document: checked.document, publicKey: publicKey), to: seedFolder.appendingPathComponent("user-data"), mode: 0o600)
-        try Files.write("instance-id: build-\(UUID().uuidString.lowercased())\nlocal-hostname: build\n", to: seedFolder.appendingPathComponent("meta-data"), mode: 0o644)
-        try Files.write("version: 2\nethernets:\n  primary:\n    match:\n      name: \"en*\"\n    dhcp4: true\n", to: seedFolder.appendingPathComponent("network-config"), mode: 0o644)
-        try runner.require("making the build seed", "/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", NoCloudSeed.volumeName, "-o", seed.path, seedFolder.path])
-        try? fm.removeItem(at: seedFolder)
-        let accessDigest = Digest.sha256(Data(LinuxBuilder.accessPart.utf8))
-        progress.step("build seed: document sha256 \(checked.documentDigest), builder access part sha256 \(accessDigest) (before the key is filled in)")
-
-        // From here on a machine exists. It is this build's own: by default it is removed when the build fails.
+        let stamp = Stamp.compact()
+        // Whatever fails from here on, the build key and seed go, a machine of this build is removed unless it is
+        // to be kept, and the user is told where the workspace is.
         let machineName = "build-\(name)-\(stamp)"
         var machine: String?, finished = false
         defer {
-            for secret in [key, key.appendingPathExtension("pub"), knownHosts, seed] { try? fm.removeItem(at: secret) }
+            for secret in [key, key.appendingPathExtension("pub"), knownHosts, seed, seedFolder] { try? fm.removeItem(at: secret) }
             if !finished {
                 if let id = machine, (try? vm.exists(id)) != false {
                     if request.keepFailedMachine { progress.note("build failed; the build machine \(machineName) is left in UTM for inspection") }
@@ -252,6 +234,25 @@ public final class LinuxBuilder {
                 progress.note("nothing was written to \(output.path); workspace kept: \(work.url.path)")
             }
         }
+        // The disk: a copy of the source image, enlarged. cloud-init grows the root filesystem at first boot.
+        progress.step("preparing a \(request.diskGiB) GiB disk")
+        try fm.copyItem(at: image.file, to: disk)
+        let info = try runner.require("reading the source image", qemuImg, ["info", "--output=json", disk.path], timeout: 120)
+        guard ((try? JSONSerialization.jsonObject(with: Data(info.stdout.utf8))) as? [String: Any])?["format"] as? String == "qcow2" else { throw UTMError("the source image is not a qcow2 disk") }
+        try runner.require("enlarging the disk", qemuImg, ["resize", "-q", disk.path, "\(request.diskGiB)G"], timeout: 120)
+
+        // The build seed. Its user data holds the build key and is deleted as soon as the image exists.
+        try runner.require("making the build key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "build-\(stamp)", "-f", key.path])
+        let publicKey = Files.text(key.appendingPathExtension("pub")) ?? ""
+        try Files.makeDirectory(seedFolder)
+        try Files.write(LinuxBuilder.userData(document: checked.document, publicKey: publicKey), to: seedFolder.appendingPathComponent("user-data"), mode: 0o600)
+        try Files.write("instance-id: build-\(UUID().uuidString.lowercased())\nlocal-hostname: build\n", to: seedFolder.appendingPathComponent("meta-data"), mode: 0o644)
+        try Files.write("version: 2\nethernets:\n  primary:\n    match:\n      name: \"en*\"\n    dhcp4: true\n", to: seedFolder.appendingPathComponent("network-config"), mode: 0o644)
+        try runner.require("making the build seed", "/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", NoCloudSeed.volumeName, "-o", seed.path, seedFolder.path])
+        try? fm.removeItem(at: seedFolder)
+        let accessDigest = Digest.sha256(Data(LinuxBuilder.accessPart.utf8))
+        progress.step("build seed: document sha256 \(checked.documentDigest), builder access part sha256 \(accessDigest) (before the key is filled in)")
+
         guard let port = Network.freeLoopbackPort(in: LinuxBuilder.buildPorts) else { throw UTMError("no free loopback port between \(LinuxBuilder.buildPorts.lowerBound) and \(LinuxBuilder.buildPorts.upperBound)") }
         progress.step("creating the build machine in UTM (\(request.cpuCores) cores, \(request.memoryMiB) MiB, virtio-gpu-gl-pci, emulated network)")
         let id = try vm.createLinux(name: machineName, memoryMiB: request.memoryMiB, cpuCores: request.cpuCores, disk: disk, seed: seed, sshPort: port)

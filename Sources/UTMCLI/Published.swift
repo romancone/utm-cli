@@ -58,11 +58,14 @@ struct Published {
         let manifest = incoming.appendingPathComponent("\(pin.id).manifest.json"), zip = incoming.appendingPathComponent("\(pin.id)-utm.zip")
         do { try download(releaseURL(pin, manifest.lastPathComponent), to: manifest, what: "the release manifest of \(pin.id)", timeout: 120) }
         catch { throw UTMError(.missingData, "\(pin.id) has no published release to download (\(error)). Build it on this Mac: utm-cli build --base \(pin.id) --output <folder>, then name its bundle with --base <bundle.utm>") }
-        try download(releaseURL(pin, zip.lastPathComponent), to: zip, what: "the archive of \(pin.id)", timeout: 6 * 3600)
-        progress("verifying the archive before extraction")
         let checked: ArtifactVerifier.ArchiveCheck
-        do { checked = try verifier.verifyArchive(zip, manifest: manifest, pin: pin) }
-        catch let e as UTMError where e.kind == .digestMismatch {
+        do {
+            // The manifest already says whether this release is the pinned one: the archive is downloaded only then.
+            try verifier.checkManifest(manifest, pin: pin)
+            try download(releaseURL(pin, zip.lastPathComponent), to: zip, what: "the archive of \(pin.id)", timeout: 6 * 3600)
+            progress("verifying the archive before extraction")
+            checked = try verifier.verifyArchive(zip, manifest: manifest, pin: pin)
+        } catch let e as UTMError where e.kind == .digestMismatch {
             // Bytes that are not the published ones are not kept, so the next run downloads again.
             try? FileManager.default.removeItem(at: zip); try? FileManager.default.removeItem(at: manifest)
             throw UTMError(.digestMismatch, "\(e.message). The downloaded files were removed. The published release of \(pin.id) is not what this catalog pins, and nothing else stands in for it. Build the base on this Mac: utm-cli build --base \(pin.id) --output <folder>, then name its bundle with --base <bundle.utm>")

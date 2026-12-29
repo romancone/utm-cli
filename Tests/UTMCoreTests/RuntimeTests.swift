@@ -170,6 +170,17 @@ enum Shared {
         try FileManager.default.removeItem(at: a.manifest)
         #expect(Shared.kind { _ = try ArtifactVerifier(runner: SystemRunner()).verifyArchive(a.zip, manifest: a.manifest, pin: Self.pin) } == .missingData)
     }
+    @Test func aReleaseThatIsNotThePinnedOneIsRefusedByItsManifestAlone() throws {
+        let dir = try Fixture.temporary(), a = try Self.archive(dir)
+        try FileManager.default.removeItem(at: a.zip)       // the archive is not there yet: only the manifest is read
+        let verifier = ArtifactVerifier(runner: SystemRunner())
+        var pinned = Self.pin
+        pinned.sourceSHA256 = String(repeating: "1", count: 64); pinned.cloudInitSHA256 = String(repeating: "7", count: 64)
+        #expect(Shared.kind { try verifier.checkManifest(a.manifest, pin: pinned) } == nil)
+        pinned.cloudInitSHA256 = String(repeating: "9", count: 64)
+        #expect(Shared.kind { try verifier.checkManifest(a.manifest, pin: pinned) } == .digestMismatch)
+        #expect(Shared.kind { try verifier.checkManifest(a.manifest, pin: BasePin(os: .ubuntu, release: "26.04", revision: "r2")) } == .incompatible)
+    }
     @Test func aBaseForAnotherArchitectureIsIncompatible() throws {
         let dir = try Fixture.temporary(), a = try Self.archive(dir)
         var verifier = ArtifactVerifier(runner: SystemRunner())

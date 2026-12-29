@@ -162,6 +162,7 @@ public final class LinuxVerifier {
         check("template", "drives (disk only: no first-boot data)", templateConfig["drives"] ?? "?", "1")
         check("template", "port forwards", templateConfig["port_forwards"] ?? "?", "0")
         let templateMACs = try vm.macs(template)
+        guard !templateMACs.isEmpty else { throw UTMError(.adapter, "the template has no network adapter with an address; a Linux base has one") }
         record("template", "MAC addresses", templateMACs.joined(separator: " "))
         check("template", "status", try vm.status(template), "stopped")
         var takenUUIDs = [template], takenMACs = templateMACs
@@ -190,6 +191,7 @@ public final class LinuxVerifier {
             let id = try cloned(subject)
             record(subject, "UTM identifier", id)
             let own = try vm.macs(id)
+            guard !own.isEmpty else { throw UTMError(.adapter, "\(subject): UTM reports no network adapter for the clone") }
             record(subject, "MAC addresses UTM gave the clone", own.joined(separator: " "))
             record(subject, "UTM's own identity, before any change", LinuxVerifier.identityGate(uuid: id, macs: own, takenUUIDs: takenUUIDs, takenMACs: takenMACs))
             // A reused hardware address is refused: the template's, and for a later clone the earlier clone's.

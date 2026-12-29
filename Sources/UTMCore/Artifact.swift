@@ -159,10 +159,23 @@ public struct ArtifactVerifier {
     }
     /// Everything that can be said about an archive before one byte of it is extracted: its manifest, its
     /// digest, its pins and its entries.
-    public func verifyArchive(_ zip: URL, manifest manifestFile: URL, pin: BasePin) throws -> ArchiveCheck {
+    /// What the manifest alone says about a release, before its archive is there: it is the manifest of that base,
+    /// and the digests it names are the pinned ones. A release that is not the pinned one is refused here, so its
+    /// archive is never downloaded.
+    @discardableResult
+    public func checkManifest(_ manifestFile: URL, pin: BasePin) throws -> (manifest: ReleaseManifest, sha256: String) {
         guard pin.os.isLinux else { throw UTMError(.incompatible, "\(pin.id) is not offered as a download; a macOS base is built on this Mac") }
         let (m, manifestDigest) = try ReleaseManifest.load(manifestFile)
         guard m.tag == pin.id else { throw UTMError(.incompatible, "the manifest is of \(m.tag), not \(pin.id)") }
+        var compared: [String] = [], missing: [String] = []
+        try equal("archive SHA-256 in the manifest", pin.archiveSHA256, m.sha256, &compared, &missing)
+        try equal(ArtifactVerifier.sourceLabel(pin.os), pin.sourceDigest, m.recipe.sourceDigest, &compared, &missing)
+        try equal("build cloud-init SHA-256", pin.cloudInitSHA256, m.recipe.cloud_init_sha256, &compared, &missing)
+        return (m, manifestDigest)
+    }
+
+    public func verifyArchive(_ zip: URL, manifest manifestFile: URL, pin: BasePin) throws -> ArchiveCheck {
+        let (m, manifestDigest) = try checkManifest(manifestFile, pin: pin)
         guard zip.lastPathComponent == "\(pin.id)-utm.zip" else { throw UTMError(.invalidInput, "the archive of \(pin.id) is named \(pin.id)-utm.zip, not \(zip.lastPathComponent)") }
         guard Files.exists(zip) else { throw UTMError(.missingData, "no archive at \(zip.path)") }
         let digest = try Digest.sha256(zip)
