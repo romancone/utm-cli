@@ -607,6 +607,57 @@ enum Q {
     }
 
     // MARK: the reference row
+    @Test func theGuestIsRecordedWithTheMemoryItWasLetThroughWith() throws {
+        let valid = NativeBaseline(record: "native-metal-x", hardware: Q.mac, modelSHA256: ReferenceWorkload.modelSHA256, promptRate: 200, generationRate: 20, gpuVerified: true, referenceValid: true)
+        func accepted(_ assigned: Int?, _ reported: Int) throws -> Int {
+            try CopyManager.qualificationPreflight("demo", path: .debianGuestVenus, assignedMiB: assigned, reportedMiB: reported, hardware: Q.mac, baseline: valid)
+        }
+        #expect(try accepted(8192, 7910) == 8192 && accepted(16384, 15900) == 16384 && accepted(nil, 12000) == 12000)
+        // Without the held configuration a guest that reports a little less than the minimum is let through as one
+        // of the minimum, and that figure, not the reported one, is what its record is checked with afterwards.
+        let memory = try accepted(nil, 7910)
+        #expect(memory == 8192)
+        #expect(!Qualification.mismatches(Q.guest(.debianGuestVenus, pp: 160, tg: 18, memoryMiB: memory)).contains { $0.contains("MiB") })
+        #expect(Qualification.mismatches(Q.guest(.debianGuestVenus, pp: 160, tg: 18, memoryMiB: 7910)).contains { $0.contains("7910 MiB") })
+    }
+    @Test func aNativeRunWithoutBothRatesDoesNotCountAsInitialization() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = QualificationStore(DataRoot(root))
+        #expect(store.measuredNative() == nil)
+        var failed = Q.native(pp: 200, tg: 20)
+        failed.bench = nil; failed.failures = ["llama-bench ended with status 1"]
+        try store.save(QualificationRecord(id: "native-metal-a", input: failed, files: [:]))
+        #expect(store.latest()[.nativeMetal]?.id == "native-metal-a" && store.measuredNative() == nil)
+        var measured = Q.native(pp: 120, tg: 12)   // far below the reference, but measured
+        measured.taken = "2027-01-01T00:00:00Z"
+        try store.save(QualificationRecord(id: "native-metal-b", input: measured, files: [:]))
+        #expect(store.measuredNative()?.id == "native-metal-b")
+    }
+    @Test func workersCannotBeCalledNewWhenTheListBeforeTheRunCouldNotBeRead() {
+        let machine = "d6b82014-2a56-4dda-af05-a83280e133d5"
+        let listing = """
+        100 1 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMULauncher.app/Contents/MacOS/QEMULauncher /x/qemu -name a -uuid D6B82014-2A56-4DDA-AF05-A83280E133D5
+        101 100 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer --socket-fd 28
+        """
+        #expect(CopyManager.renderWorkersBefore(of: machine, listing: ProcessResult(status: 0, stdout: listing)) == [101])
+        #expect(CopyManager.renderWorkersBefore(of: machine, listing: ProcessResult(status: 1, stdout: "")) == nil)
+        #expect(CopyManager.renderWorkersBefore(of: machine, listing: ProcessResult(status: -1, local: .timedOut)) == nil)
+        // A list that was read and does not show this instance's QEMU says nothing about its workers either.
+        #expect(CopyManager.renderWorkersBefore(of: machine, listing: ProcessResult(status: 0, stdout: "1 0 /sbin/launchd")) == nil)
+    }
+    @Test func aGuestIsRecordedWithWhatItIsGivenNowAndASessionlessConsoleIsNoSignIn() {
+        #expect(CopyManager.guestResources(heldCores: 6, heldMiB: 8192, reportedCores: 4, reportedMiB: 6100) == (6, 8192))
+        #expect(CopyManager.guestResources(heldCores: nil, heldMiB: nil, reportedCores: 4, reportedMiB: 8100) == (4, 8100))
+        #expect(CopyManager.guestResources(heldCores: 0, heldMiB: 0, reportedCores: 4, reportedMiB: 8100) == (4, 8100))
+        #expect(CopyManager.consoleSignIn("root") == "none" && CopyManager.consoleSignIn("vmuser") == "vmuser")
+    }
+    @Test func aShimStateThatWasNotObservedIsUnknownNotARunWithoutTheShim() {
+        var unknown = Q.guest(.macosGuestMetalShim, pp: 180, tg: 19)
+        unknown.evidence.shimLoaded = nil
+        let seen = Qualification.evaluate(unknown).gpu
+        #expect(seen.status == "unverified" && seen.reasons.contains("it could not be found out whether the measured process ran with the capability shim"))
+        #expect(!seen.reasons.contains("the measured process ran without the capability shim"))
+    }
     @Test func theReferenceRowMustCarryThisMacsMemoryBandwidth() throws {
         func native(bandwidth: Double?, chip: String = "M4", cores: Int = 10, hardware: HostHardware = Q.mac) -> QualificationResult {
             let source = ReferenceSource(kind: "original", location: ReferenceSource.originalURL, read: "t", bodySHA256: "b", dated: nil)

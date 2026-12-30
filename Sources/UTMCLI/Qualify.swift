@@ -50,7 +50,7 @@ func show(_ record: QualificationRecord, folder: URL?) {
         print("  reference  \(r.status.rawValue): \(r.reason)")
         for c in r.consulted { print("    \(c)") }
         if let s = r.source { print("    \(s.kind) \(s.location), read \(s.read)\(s.dated.map { ", dated \($0)" } ?? ""), sha256 \(s.bodySHA256.prefix(16))…") }
-        if let row = r.row { print("    row: \(row.chip), \(row.bandwidthGBs.map { "\(Int($0)) GB/s, " } ?? "")\(row.gpuCores) GPU cores, Q4_0 PP \(rate(row.promptRate)), TG \(rate(row.generationRate)), revision \(row.revision ?? "-")") }
+        if let row = r.row { print("    row: \(row.chip), \(row.bandwidthGBs.map { String(format: "%.0f GB/s, ", $0) } ?? "")\(row.gpuCores) GPU cores, Q4_0 PP \(rate(row.promptRate)), TG \(rate(row.generationRate)), revision \(row.revision ?? "-")") }
     }
     if let b = i.baseline { print("  baseline   native Metal \(b.record): PP \(rate(b.promptRate)), TG \(rate(b.generationRate)) t/s") }
     print("  GPU check  \(result.gpu.status): \(result.gpu.observedBackend)")
@@ -96,7 +96,8 @@ func initCommand(_ argv: [String]) throws {
     let qualifier = Qualifier(runner: s.runner, data: s.data)
     qualifier.progress = say
     // Initialization happens once. Afterwards the records are shown, and any new run is the owner's own choice.
-    if let have = qualifier.store.latest()[.nativeMetal] {
+    // A native run that ended without both rates measured nothing: initialization is still owed.
+    if let have = qualifier.store.measuredNative() {
         say("this Mac was initialized: native Metal was measured as \(have.id). A new run is voluntary: utm-cli qualify native …")
         let summary = QualificationSummary.of(latest: qualifier.store.latest())
         if a.flag("json") { try printJSON(summary) } else { show(summary) }

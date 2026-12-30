@@ -33,6 +33,11 @@ public struct QualificationStore {
         for r in all() { out[r.input.path] = r }
         return out
     }
+    /// The latest native Metal run, when it measured both rates. A run that failed before it had them is not one.
+    public func measuredNative() -> QualificationRecord? {
+        guard let r = latest()[.nativeMetal], r.input.bench?.promptTest?.averageRate != nil, r.input.bench?.generationTest?.averageRate != nil else { return nil }
+        return r
+    }
     /// The native Metal run a guest is compared with: the latest one.
     public func baseline() -> NativeBaseline? {
         guard let r = latest()[.nativeMetal], let pp = r.input.bench?.promptTest?.averageRate, let tg = r.input.bench?.generationTest?.averageRate else { return nil }
@@ -269,6 +274,21 @@ public extension CopyManager {
     /// The process on this Mac that runs an instance's QEMU, and its render-server workers, from a listing of
     /// "<pid> <parent> <command>" lines. A Linux guest's Vulkan work is done by a worker of its own render
     /// server: one worker for each guest process that opens the device.
+    /// The render-server workers an instance has before a run, or nil when that cannot be told: the process list
+    /// could not be read, or does not show the instance's QEMU. Without it no later worker can be called new.
+    internal static func renderWorkersBefore(of machine: String, listing: ProcessResult) -> Set<Int>? {
+        guard listing.ok else { return nil }
+        let found = renderWorkers(of: machine, in: listing.stdout)
+        return found.qemu == nil ? nil : Set(found.workers)
+    }
+    /// The memory a guest is recorded with and its cores: what the machine is given now, as the adapter holds it,
+    /// and the guest's own figure only where that is not known.
+    internal static func guestResources(heldCores: Int?, heldMiB: Int?, reportedCores: Int, reportedMiB: Int) -> (cpuCores: Int, memoryMiB: Int) {
+        ((heldCores ?? 0) > 0 ? heldCores! : reportedCores, (heldMiB ?? 0) > 0 ? heldMiB! : reportedMiB)
+    }
+    /// Who is signed in at a macOS guest's console. Without a session the console belongs to root.
+    internal static func consoleSignIn(_ owner: String) -> String { owner == "root" ? "none" : owner }
+
     internal static func renderWorkers(of machine: String, in listing: String) -> (qemu: Int?, workers: [Int]) {
         var parent: [Int: Int] = [:], command: [Int: String] = [:]
         for line in listing.split(separator: "\n") {
@@ -286,7 +306,9 @@ public extension CopyManager {
     /// a valid reference run: its result could only be unverified.
     /// `assignedMiB` is the machine's allocation as the adapter holds it now, not what it was created with;
     /// `reportedMiB` is what the running guest says it has, which is a little less than it was given.
-    internal static func qualificationPreflight(_ name: String, path: QualificationPath, assignedMiB: Int?, reportedMiB: Int, hardware: HostHardware, baseline: NativeBaseline?) throws {
+    /// Returns the memory the guest was accepted with, which is what its record says.
+    @discardableResult
+    internal static func qualificationPreflight(_ name: String, path: QualificationPath, assignedMiB: Int?, reportedMiB: Int, hardware: HostHardware, baseline: NativeBaseline?) throws -> Int {
         let minimum = ReferenceWorkload.minimumGuestMemoryMiB, allowance = 512
         // Both must hold where both are known: the allocation, and a guest that really has about that much.
         var memory = assignedMiB ?? (reportedMiB >= minimum - allowance ? max(reportedMiB, minimum) : reportedMiB)
@@ -298,13 +320,14 @@ public extension CopyManager {
         guard memory >= minimum else {
             throw UTMError(.invalidInput, "\(name) \(has); the reference benchmark is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
         }
-        guard path.qualifies else { return }
+        guard path.qualifies else { return memory }
         let how = "Measure native Metal on this Mac first: utm-cli init, or utm-cli qualify native. Nothing was started in \(name)"
         guard let baseline else { throw UTMError(.missingData, "no native Metal run is recorded to compare \(name) with. \(how)", code: 2) }
         guard baseline.hardware.sameMac(hardware) else { throw UTMError(.incompatible, "the recorded native Metal run \(baseline.record) was measured on another Mac. \(how)", code: 2) }
         guard baseline.gpuVerified, baseline.referenceValid == true else {
             throw UTMError(.state, "the recorded native Metal run \(baseline.record) is not a valid reference run: its GPU use is not verified, it was not compared with the developers' rates, or it failed. \(how)", code: 2)
         }
+        return memory
     }
 
     /// What became of a benchmark that did not end by itself in a guest.
@@ -386,24 +409,23 @@ public extension CopyManager {
         // The allocation the machine has now, from the configuration the adapter holds: the plan is what it was created with.
         let held = try? BundleConfig(bundle: try vm.registeredBundle(r.id))
         let assigned = held.flatMap { $0.memoryMiB > 0 ? $0.memoryMiB : nil }
-        try CopyManager.qualificationPreflight(name, path: path, assignedMiB: assigned, reportedMiB: reported, hardware: hardware, baseline: baseline)
+        let accepted = try CopyManager.qualificationPreflight(name, path: path, assignedMiB: assigned, reportedMiB: reported, hardware: hardware, baseline: baseline)
         let id = QualificationStore.identifier(path), folder = qualifier.store.folder(id)
         try Files.makeDirectory(folder, mode: 0o755)
         let progress = qualifier.progress
 
         // The guest as it is now.
         let system = session.run(kind.isLinux ? ". /etc/os-release; echo \"$PRETTY_NAME, kernel $(uname -r), $(uname -m)\"" : "echo \"macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)\"", timeout: 30).stdout
-        let memoryMiB = reported
         let cores = Int(session.run(kind.isLinux ? "nproc" : "sysctl -n hw.ncpu", timeout: 30).stdout) ?? 0
         var guest = GuestConfiguration(kind: kind, system: system, base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest,
                                        builderCommit: r.plan?.base.builderCommit, cpuCores: held.flatMap { $0.cpuCores > 0 ? $0.cpuCores : nil } ?? cores,
                                        // What the machine is given now; the guest reports a little less than that.
-                                       memoryMiB: assigned ?? memoryMiB, virtualization: kind.isLinux ? "qemu-hvf" : "apple-virtualization")
+                                       // It is the figure the guest was let through with.
+                                       memoryMiB: accepted, virtualization: kind.isLinux ? "qemu-hvf" : "apple-virtualization")
         if kind == .macos {
             guest.shimRevision = session.run("shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library) | cut -d' ' -f1", timeout: 60).stdout
             guest.shimMode = shim && !cpu ? "on" : "off"
-            guest.guestSignIn = session.run("stat -f %Su /dev/console", timeout: 30).stdout
-            if guest.guestSignIn == "root" { guest.guestSignIn = "none" }
+            guest.guestSignIn = CopyManager.consoleSignIn(session.run("stat -f %Su /dev/console", timeout: 30).stdout)
             let override = runner.run("/usr/bin/defaults", ["read", "com.apple.gpusw.ParavirtualizedGraphics", "ForceUnrestrictedDeviceFeatureLevel"])
             guest.hostOverride = override.ok ? "ForceUnrestrictedDeviceFeatureLevel=\(override.out)" : "none"
         }
@@ -452,12 +474,13 @@ public extension CopyManager {
         let lock = NSLock()
         var shimSeen: Bool?
         let sampler: PeakSampler
-        var workersBefore: Set<Int> = []
         if kind.isLinux {
             // The host side: the workers of this instance's render server that appear during the run.
             let listing = { [runner] in runner.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 20).stdout }
-            workersBefore = Set(CopyManager.renderWorkers(of: r.id, in: listing()).workers)
+            let workersBefore = CopyManager.renderWorkersBefore(of: r.id, listing: runner.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 20))
             sampler = PeakSampler { [runner] in
+                // Without the workers that were there before the run, none can be called new: nothing was observed.
+                guard let workersBefore else { return nil }
                 let found = CopyManager.renderWorkers(of: r.id, in: listing())
                 // Without this instance's QEMU in the process list, or without the client list, nothing was observed.
                 guard found.qemu != nil else { return nil }
@@ -517,7 +540,8 @@ public extension CopyManager {
             }
         } else {
             // The shim's own line in the tool's log settles it; without that line, what the process list showed.
-            lock.lock(); if evidence.shimLoaded != true { evidence.shimLoaded = shimSeen ?? false }; lock.unlock()
+            // Where neither says anything it stays unknown, which is not the same as a run without the shim.
+            lock.lock(); if evidence.shimLoaded != true, let shimSeen { evidence.shimLoaded = shimSeen }; lock.unlock()
             evidence.gpuProcess = "llama-bench (process \(pid) in \(name), from the guest's own GPU client list)"
             if readings == 0 { evidence.gpuNote = "the guest's GPU client list could not be read while the tool ran" }
             else if let seconds = peaks.values.max() { evidence.gpuSeconds = seconds }
@@ -609,12 +633,17 @@ public extension CopyManager {
             guard Names.sha256(toolDigest) else { throw UTMError(.missingData, "\(benchmark) cannot be read in \(name)", code: 2) }
             let python = ((benchmark as NSString).deletingLastPathComponent as NSString).appendingPathComponent("python")
             let runtime = session.run("\(ShellQuote.quote(python)) -c \"import mlx.core, mlx_lm, platform; print('mlx', mlx.core.__version__, '| mlx-lm', mlx_lm.__version__, '| python', platform.python_version())\"", timeout: 120).stdout
+            // The allocation the machine has now, from the configuration the adapter holds, not what it was created with.
+            let held = try? BundleConfig(bundle: try vm.registeredBundle(r.id))
+            let resources = CopyManager.guestResources(heldCores: held?.cpuCores, heldMiB: held?.memoryMiB,
+                                                       reportedCores: Int(session.run("sysctl -n hw.ncpu", timeout: 30).stdout) ?? 0,
+                                                       reportedMiB: Int(session.run("echo $(( $(sysctl -n hw.memsize) / 1048576 ))", timeout: 30).stdout) ?? 0)
             var guest = GuestConfiguration(kind: .macos, system: session.run("echo \"macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)\"", timeout: 30).stdout,
                                            base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest, builderCommit: r.plan?.base.builderCommit,
-                                           cpuCores: r.plan?.resources.cpuCores ?? 0, memoryMiB: r.plan?.resources.memoryMiB ?? 0, virtualization: "apple-virtualization")
+                                           cpuCores: resources.cpuCores, memoryMiB: resources.memoryMiB, virtualization: "apple-virtualization")
             guest.shimRevision = session.run("shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library) | cut -d' ' -f1", timeout: 60).stdout
             guest.shimMode = shim ? "on" : "off"
-            guest.guestSignIn = session.run("stat -f %Su /dev/console", timeout: 30).stdout
+            guest.guestSignIn = CopyManager.consoleSignIn(session.run("stat -f %Su /dev/console", timeout: 30).stdout)
             let override = runner.run("/usr/bin/defaults", ["read", "com.apple.gpusw.ParavirtualizedGraphics", "ForceUnrestrictedDeviceFeatureLevel"])
             guest.hostOverride = override.ok ? "ForceUnrestrictedDeviceFeatureLevel=\(override.out)" : "none"
             let remote = ".cache/utm-cli/qualification/\(id)"
