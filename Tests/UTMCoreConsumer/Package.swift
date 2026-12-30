@@ -11,7 +11,7 @@ import PackageDescription
 // UTM_CLI_URL names another copy of the same repository, for example a local clone whose folder is named utm-cli.
 // The revision stays the one below.
 let repository = ProcessInfo.processInfo.environment["UTM_CLI_URL"] ?? "https://github.com/romancone/utm-cli"
-let reviewedRevision = "27650a989e83e29a01787c6d7d461f61127c3d88"
+let reviewedRevision = "5618aa9201ee863462e387cb5b945cf96120435f"
 
 let package = Package(
     name: "UTMCoreConsumer",
