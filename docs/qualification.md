@@ -33,7 +33,7 @@ The tool and the model are yours. `utm-cli` downloads neither, installs nothing 
 - Each path is reported by itself. Ubuntu and Debian share thresholds; each needs its own run and its own GPU evidence.
 - CPU runs (`--cpu`) and a macOS guest on stock Metal (`--no-shim`) are diagnostic controls: measured, shown and never a qualification.
 
-These are the thresholds of the first version. [Results on the tested Mac](#results-on-the-tested-mac) shows where real runs land against them.
+These are the thresholds of the first version.
 
 ## The reference rates
 
@@ -142,7 +142,3 @@ utm-cli qualify mlx mac --benchmark <path in the guest>/mlx_lm.benchmark --model
 - The GPU time of a Linux guest is the render-server worker's, on this Mac. Another guest process that opens the GPU during the run gets a worker of its own; the busiest new worker is counted and the record says how many appeared.
 - GPU time is cumulative time of the process's GPU clients as the system lists it, read once a second (every three seconds in a macOS guest). A process that ends between two readings counts with the last value seen.
 - The thresholds are initial values.
-
-## Results on the tested Mac
-
-Recorded with this version on an Apple M4 (10 GPU cores, 16 GB), macOS 27.3, UTM 5.0.9; see the task report for the runs.
