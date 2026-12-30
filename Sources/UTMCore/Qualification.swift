@@ -283,6 +283,9 @@ public enum AppleSilicon {
         "M6": [8: 154, 12: 170],
     ]
     public static func bandwidthGBs(chip: String, gpuCores: Int) -> Double? { bandwidth[chip]?[gpuCores] }
+    /// A bandwidth as it is stored: a whole number without a fraction, any other figure in full, so that two
+    /// figures that differ never read the same.
+    public static func text(_ gbs: Double) -> String { gbs.isFinite && gbs == gbs.rounded() && abs(gbs) < 1e15 ? String(format: "%.0f", gbs) : "\(gbs)" }
 }
 
 // MARK: the developers' reference
@@ -605,8 +608,8 @@ public enum Qualification {
                 } else if let known = AppleSilicon.bandwidthGBs(chip: h.chip, gpuCores: h.gpuCores) {
                     if let listed = row.bandwidthGBs {
                         if listed == known { basePP = r.promptRate; baseTG = r.generationRate }
-                        else { baselineMissing = "the reference row lists a memory bandwidth of \(String(format: "%.0f", listed)) GB/s, and \(h.chip) with \(h.gpuCores) GPU cores has \(String(format: "%.0f", known)) GB/s: it is not this Mac's row" }
-                    } else { baselineMissing = "the reference row lists no memory bandwidth, so it cannot be checked against this Mac's \(String(format: "%.0f", known)) GB/s" }
+                        else { baselineMissing = "the reference row lists a memory bandwidth of \(AppleSilicon.text(listed)) GB/s, and \(h.chip) with \(h.gpuCores) GPU cores has \(AppleSilicon.text(known)) GB/s: it is not this Mac's row" }
+                    } else { baselineMissing = "the reference row lists no memory bandwidth, so it cannot be checked against this Mac's \(AppleSilicon.text(known)) GB/s" }
                 } else { baselineMissing = "the memory bandwidth of \(h.chip) with \(h.gpuCores) GPU cores is not known to this version, so the reference row cannot be checked" }
             } else { baselineMissing = input.reference?.reason ?? "no reference was looked up" }
         case .macosGuestMetalShim, .ubuntuGuestVenus, .debianGuestVenus:

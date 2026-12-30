@@ -632,6 +632,42 @@ enum Q {
         measured.taken = "2027-01-01T00:00:00Z"
         try store.save(QualificationRecord(id: "native-metal-b", input: measured, files: [:]))
         #expect(store.measuredNative()?.id == "native-metal-b")
+        // A later run that failed without rates does not undo it; the baseline is still the latest run's matter.
+        failed.taken = "2027-01-02T00:00:00Z"
+        try store.save(QualificationRecord(id: "native-metal-c", input: failed, files: [:]))
+        #expect(store.latest()[.nativeMetal]?.id == "native-metal-c" && store.baseline() == nil && store.measuredNative()?.id == "native-metal-b")
+    }
+    @Test func nothingIsMeasuredNativelyWhileAnEarlierRunsProcessMayStillRun() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let files = try QualificationRuns.files(root)
+        var state = ProcessResult(status: 0)           // what "kill -0" answers
+        let runner = ScriptedRunner { executable, arguments in executable == "/bin/kill" ? state : (executable == "/bin/bash" ? ProcessResult(status: 1) : nil) }
+        let qualifier = Qualifier(runner: runner, data: DataRoot(root))
+        let folder = qualifier.store.folder("native-metal-old"), mark = folder.appendingPathComponent("leftover-pid")
+        try Files.makeDirectory(folder, mode: 0o755); try Files.write("4242\n", to: mark, mode: 0o644)
+        #expect(qualifier.store.leftovers().map(\.pid) == [4242])
+        for answer in [ProcessResult(status: 0), ProcessResult(status: -1, local: .timedOut)] {
+            state = answer
+            do { _ = try qualifier.native(tool: files.tool, model: files.model, reference: ReferenceReader(runner: runner)); Issue.record("started") } catch let e as UTMError {
+                #expect(e.kind == .state && e.message.contains("process 4242") && e.message.hasSuffix("Nothing was started"))
+            }
+            #expect(runner.called("/bin/bash") == 0 && Files.exists(mark))
+        }
+        // A process that is gone is forgotten, and the run goes on.
+        state = ProcessResult(status: 1)
+        _ = try? qualifier.native(tool: files.tool, model: files.model, reference: ReferenceReader(runner: runner))
+        #expect(!Files.exists(mark) && runner.called("/bin/bash") == 1)
+    }
+    @Test func aBandwidthIsShownAsItIsStoredSoThatARejectedRowDoesNotReadLikeThisMacs() {
+        #expect(AppleSilicon.text(120) == "120" && AppleSilicon.text(119.9) == "119.9" && AppleSilicon.text(.infinity) == "inf" && AppleSilicon.text(.nan) == "nan")
+        let source = ReferenceSource(kind: "original", location: ReferenceSource.originalURL, read: "t", bodySHA256: "b", dated: nil)
+        let row = ReferenceRow(chip: "M4", bandwidthGBs: 119.9, gpuCores: 10, promptRate: 200, generationRate: 20, revision: "8e672ef", marker: "✅")
+        let near = Qualification.evaluate(Q.native(pp: 254, tg: 25, reference: ReferenceSelection(status: .found, source: source, consulted: ["original: read"], row: row, reason: "the row")))
+        #expect(near.reasons == ["no comparison: the reference row lists a memory bandwidth of 119.9 GB/s, and M4 with 10 GPU cores has 120 GB/s: it is not this Mac's row"])
+    }
+    @Test func aShimCountThatCouldNotBeTakenSaysNothing() {
+        #expect(CopyManager.shimObserved("1") == true && CopyManager.shimObserved("0") == false)
+        #expect(CopyManager.shimObserved("unknown") == nil && CopyManager.shimObserved("") == nil)
     }
     @Test func workersCannotBeCalledNewWhenTheListBeforeTheRunCouldNotBeRead() {
         let machine = "d6b82014-2a56-4dda-af05-a83280e133d5"

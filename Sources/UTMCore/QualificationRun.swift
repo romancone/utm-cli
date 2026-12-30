@@ -33,10 +33,17 @@ public struct QualificationStore {
         for r in all() { out[r.input.path] = r }
         return out
     }
-    /// The latest native Metal run, when it measured both rates. A run that failed before it had them is not one.
+    /// The latest native Metal run that measured both rates. A run that failed before it had them is not one,
+    /// and does not undo an earlier one that did.
     public func measuredNative() -> QualificationRecord? {
-        guard let r = latest()[.nativeMetal], r.input.bench?.promptTest?.averageRate != nil, r.input.bench?.generationTest?.averageRate != nil else { return nil }
-        return r
+        all().last { $0.input.path == .nativeMetal && $0.input.bench?.promptTest?.averageRate != nil && $0.input.bench?.generationTest?.averageRate != nil }
+    }
+    /// The runs whose program could not be ended at its time limit, with the process each one left.
+    public func leftovers() -> [(run: String, pid: Int32)] {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
+        return names.compactMap { name in
+            Files.text(folder(name).appendingPathComponent("leftover-pid")).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.flatMap { $0 > 1 ? (name, $0) : nil }
+        }
     }
     /// The native Metal run a guest is compared with: the latest one.
     public func baseline() -> NativeBaseline? {
@@ -195,6 +202,17 @@ public final class Qualifier {
             : "it could not be found out whether \(what) (process \(pid)) still runs after its time limit: the files of this run may still change"
     }
 
+    /// Nothing is measured on this Mac while a program of an earlier run that could not be ended may still be
+    /// using its GPU and memory. One that is gone by now is forgotten.
+    func requireNoLeftover() throws {
+        for (run, pid) in store.leftovers() {
+            let r = runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10)
+            let file = store.folder(run).appendingPathComponent("leftover-pid")
+            if r.local == nil, !r.ok { try? FileManager.default.removeItem(at: file); continue }
+            throw UTMError(.state, "the run \(run) left process \(pid), which \(r.local == nil ? "is still running" : "may still be running"). End it first, or remove \(file.path) if that process is not the run's. Nothing was started", code: 2)
+        }
+    }
+
     /// What this Mac is, from the system's own answers.
     public func hostHardware(utmVersion: String? = nil) throws -> HostHardware {
         func sysctl(_ key: String) -> String { runner.run("/usr/sbin/sysctl", ["-n", key], timeout: 30).out }
@@ -212,6 +230,7 @@ public final class Qualifier {
     public func native(tool: URL, model: URL, cpu: Bool = false, reference: ReferenceReader) throws -> QualificationRecord {
         guard Files.exists(tool) else { throw UTMError(.missingData, "no llama-bench at \(tool.path)", code: 2) }
         guard Files.exists(model) else { throw UTMError(.missingData, "no model file at \(model.path)", code: 2) }
+        try requireNoLeftover()
         let path: QualificationPath = cpu ? .nativeCPU : .nativeMetal
         let id = QualificationStore.identifier(path), folder = store.folder(id)
         try Files.makeDirectory(folder, mode: 0o755)
@@ -286,6 +305,9 @@ public extension CopyManager {
     internal static func guestResources(heldCores: Int?, heldMiB: Int?, reportedCores: Int, reportedMiB: Int) -> (cpuCores: Int, memoryMiB: Int) {
         ((heldCores ?? 0) > 0 ? heldCores! : reportedCores, (heldMiB ?? 0) > 0 ? heldMiB! : reportedMiB)
     }
+    /// Whether the measured process has the capability shim in its environment, from the count the guest printed.
+    /// Anything else there means its environment could not be read, which says nothing either way.
+    internal static func shimObserved(_ line: String) -> Bool? { Int(line.trimmingCharacters(in: .whitespaces)).map { $0 > 0 } }
     /// Who is signed in at a macOS guest's console. Without a session the console belongs to root.
     internal static func consoleSignIn(_ owner: String) -> String { owner == "root" ? "none" : owner }
 
@@ -476,12 +498,15 @@ public extension CopyManager {
         let sampler: PeakSampler
         if kind.isLinux {
             // The host side: the workers of this instance's render server that appear during the run.
-            let listing = { [runner] in runner.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 20).stdout }
-            let workersBefore = CopyManager.renderWorkersBefore(of: r.id, listing: runner.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 20))
+            let listing = { [runner] in runner.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 20) }
+            let workersBefore = CopyManager.renderWorkersBefore(of: r.id, listing: listing())
             sampler = PeakSampler { [runner] in
                 // Without the workers that were there before the run, none can be called new: nothing was observed.
                 guard let workersBefore else { return nil }
-                let found = CopyManager.renderWorkers(of: r.id, in: listing())
+                // A list that could not be read in full may lack the workers: it is no reading.
+                let processes = listing()
+                guard processes.ok else { return nil }
+                let found = CopyManager.renderWorkers(of: r.id, in: processes.stdout)
                 // Without this instance's QEMU in the process list, or without the client list, nothing was observed.
                 guard found.qemu != nil else { return nil }
                 let workers = found.workers.filter { !workersBefore.contains($0) }
@@ -497,8 +522,8 @@ public extension CopyManager {
         } else {
             // The guest's own registry lists the GPU time of the tool's process.
             sampler = PeakSampler(interval: 3) {
-                guard let reading = CopyManager.guestClientReading(session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ps eww -o command= -p $p 2>/dev/null | grep -c 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities'; \(memoryFacts); ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30), extraLines: 2) else { return nil }
-                lock.lock(); if let n = Int(reading.extra[0]), shimSeen != true { shimSeen = n > 0 }; during = reading.extra[1]; lock.unlock()
+                guard let reading = CopyManager.guestClientReading(session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; if e=$(ps eww -o command= -p $p 2>/dev/null); then echo \"$e\" | grep -c 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities'; else echo unknown; fi; \(memoryFacts); ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30), extraLines: 2) else { return nil }
+                lock.lock(); if let seen = CopyManager.shimObserved(reading.extra[0]), shimSeen != true { shimSeen = seen }; during = reading.extra[1]; lock.unlock()
                 return reading.seconds.map { [reading.pid: $0] } ?? [:]
             }
         }
@@ -578,6 +603,7 @@ public extension Qualifier {
     func mlxNative(benchmark: URL, model: URL) throws -> MLXRecord {
         let weights = model.appendingPathComponent(MLXWorkload.weightsFile)
         guard Files.exists(benchmark), Files.exists(weights) else { throw UTMError(.missingData, "mlx_lm.benchmark or \(MLXWorkload.weightsFile) is not where it was named", code: 2) }
+        try requireNoLeftover()
         let id = QualificationStore.unique("mlx-native-\(Stamp.compact())"), folder = store.folder(id)
         try Files.makeDirectory(folder, mode: 0o755)
         progress("hashing the weights")
