@@ -21,6 +21,7 @@ public enum Names {
     }
     public static func revision(_ s: String) -> Bool { s.range(of: "^r[0-9]+\\z", options: .regularExpression) != nil }
     public static func sha256(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil }
+    public static func sha512(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{128}\\z", options: .regularExpression) != nil }
     /// A lower-case UUID, the grammar the guest's seed reader applies to an instance identifier.
     public static func uuid(_ s: String) -> Bool { s.range(of: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\\z", options: .regularExpression) != nil }
     public static func commit(_ s: String) -> Bool { s.range(of: "^[0-9a-f]{40}\\z", options: .regularExpression) != nil }

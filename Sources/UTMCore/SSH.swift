@@ -130,14 +130,21 @@ public enum Network {
 public struct OwnedProcess: Codable, Equatable {
     public let pid: Int32
     public let started: String      // `ps -o lstart=` of the process when it was recorded
-    public static func startTime(of pid: Int32, runner: CommandRunner) -> String? {
-        let r = runner.run("/bin/ps", ["-o", "lstart=", "-p", String(pid)])
+    /// Whether `started` is in UTC. A record of an earlier version has no mark and holds the local time of its day.
+    public var utc: Bool? = nil
+    public init(pid: Int32, started: String, utc: Bool? = nil) { self.pid = pid; self.started = started; self.utc = utc }
+    /// The start time as `ps` prints it. It is asked for in UTC: `ps` prints local time, and the same process
+    /// would otherwise look like another one after a change of the time zone or of daylight saving time.
+    public static func startTime(of pid: Int32, runner: CommandRunner, zone: String? = "UTC") -> String? {
+        let r = runner.run("/bin/ps", ["-o", "lstart=", "-p", String(pid)], input: nil, timeout: nil, environment: zone.map { ["TZ": $0] }, directory: nil)
         return r.ok && !r.out.isEmpty ? r.out : nil
     }
     public static func record(pid: Int32, runner: CommandRunner) -> OwnedProcess? {
-        startTime(of: pid, runner: runner).map { OwnedProcess(pid: pid, started: $0) }
+        startTime(of: pid, runner: runner).map { OwnedProcess(pid: pid, started: $0, utc: true) }
     }
-    public func isAlive(runner: CommandRunner) -> Bool { OwnedProcess.startTime(of: pid, runner: runner) == started }
+    /// A marked record is compared in UTC only, an unmarked one in local time only: a time that happens to be
+    /// equal in the other zone is another process.
+    public func isAlive(runner: CommandRunner) -> Bool { OwnedProcess.startTime(of: pid, runner: runner, zone: utc == true ? "UTC" : nil) == started }
     /// Stops the process if it is still the one that was recorded. Returns whether a signal was sent.
     @discardableResult
     public func stop(runner: CommandRunner, signal: (Int32, Int32) -> Void = { _ = kill($0, $1) }) -> Bool {

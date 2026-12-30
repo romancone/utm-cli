@@ -19,16 +19,6 @@ func executablePath() -> String {
     guard _NSGetExecutablePath(&buffer, &size) == 0 else { return CommandLine.arguments[0] }
     return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path
 }
-/// The checkout this executable was built in: the nearest folder above it that holds the guest assets.
-func findRepository(_ explicit: String?) throws -> URL {
-    if let explicit { return URL(fileURLWithPath: explicit).standardizedFileURL }
-    var url = URL(fileURLWithPath: executablePath())
-    while url.path != "/" {
-        url.deleteLastPathComponent()
-        if FileManager.default.fileExists(atPath: url.appendingPathComponent("builder/macos/guest/seal.sh").path) { return url }
-    }
-    throw UTMError("cannot find the utm-cli checkout with builder/macos/guest; pass --repository <folder>")
-}
 func requireUTM() throws {
     guard UTMApplication.installed else { throw UTMError("UTM is not installed in /Applications (https://mac.getutm.app)") }
     #if !arch(arm64)
@@ -73,24 +63,24 @@ func one(_ a: Arguments, _ usage: String) throws -> String {
 }
 func guestKind(_ s: String?) throws -> GuestKind? {
     guard let s else { return nil }
-    guard let g = GuestKind(rawValue: s) else { throw UTMError("--os is ubuntu or macos", code: 2) }
+    guard let g = GuestKind(rawValue: s) else { throw UTMError("--os is ubuntu, debian or macos", code: 2) }
     return g
 }
 
 // MARK: catalog, base
 
 func catalogCommand(_ argv: [String]) throws {
-    guard argv.first == "list" else { throw UTMError("usage: utm-cli catalog list [--os ubuntu|macos] [--catalog <folder> | --catalog-commit <sha>] [--json]", code: 2) }
+    guard argv.first == "list" else { throw UTMError("usage: utm-cli catalog list [--os ubuntu|debian|macos] [--catalog <folder> | --catalog-commit <sha>] [--json]", code: 2) }
     let a = try Arguments(Array(argv.dropFirst()), options: catalogOptions.union(["os"]), flags: ["json"])
     let s = Session(), catalog = try s.catalog(a)
     let wanted = try guestKind(a.value("os")).map { [$0] } ?? GuestKind.allCases
     struct Entry: Encodable { let os: String; let bases: [BasePin]; let applications: [ApplicationRecipe] }
-    let entries = try wanted.map { os in Entry(os: os.rawValue, bases: try catalog.bases().filter { $0.os == os }, applications: try catalog.applications(os: os)) }
+    let entries = try wanted.map { os in Entry(os: os.rawValue, bases: try catalog.bases().filter { $0.os == os }, applications: try catalog.applications(os: os.platform)) }
     if a.flag("json") { struct Listing: Encodable { let commit: String?; let entries: [Entry] }; try printJSON(Listing(commit: catalog.commit, entries: entries)); return }
     print("catalog \(catalog.commit ?? catalog.root.path)")
     for e in entries {
         print("\n\(e.os)")
-        for b in e.bases { print("  base         \(b.id)    \(b.os == .ubuntu ? "published archive, downloaded and verified" : "built on this Mac from Apple's restore image")") }
+        for b in e.bases { print("  base         \(b.id)    \(b.os.isLinux ? "published archive, downloaded and verified, or built on this Mac" : "built on this Mac from Apple's restore image")") }
         for app in e.applications { print("  application  \(app.id)    settings: \(app.declared.isEmpty ? "none declared" : app.declared.joined(separator: ", "))") }
     }
 }
@@ -108,7 +98,7 @@ func baseCommand(_ argv: [String]) throws {
         base = try s.verifier.verifyLocal(bundle: URL(fileURLWithPath: target), deep: !a.flag("quick"))
     } else {
         let pin = try s.catalog(a).base(target)
-        let found = pin.os == .ubuntu ? try s.published.ubuntuBase(pin, verifier: s.verifier) : try s.published.macosBase(pin, verifier: s.verifier)
+        let found = pin.os.isLinux ? try s.published.linuxBase(pin, verifier: s.verifier) : try s.published.macosBase(pin, verifier: s.verifier)
         base = verb == "verify" ? try s.verifier.verifyLocal(bundle: found.bundleURL, pin: pin, deep: !a.flag("quick")) : found
     }
     if a.flag("json") { try printJSON(base); return }
@@ -221,16 +211,16 @@ func createCommand(_ argv: [String]) throws {
     else {
         catalog = try s.catalog(a)
         let pin = try catalog!.base(target)
-        base = pin.os == .ubuntu ? try s.published.ubuntuBase(pin, verifier: s.verifier) : try s.published.macosBase(pin, verifier: s.verifier)
+        base = pin.os.isLinux ? try s.published.linuxBase(pin, verifier: s.verifier) : try s.published.macosBase(pin, verifier: s.verifier)
     }
     // The application: none, a folder, or an exact revision of the catalog.
     var application: ApplicationRecipe?, applicationFolder: URL?
     if let folder = a.value("app-dir") {
         applicationFolder = URL(fileURLWithPath: folder).standardizedFileURL
-        application = try ApplicationRecipe.load(folder: applicationFolder!, os: base.guest)
+        application = try ApplicationRecipe.load(folder: applicationFolder!, os: base.guest.platform)
     } else if let id = a.value("app") {
         if catalog == nil { catalog = try s.catalog(a) }
-        application = try catalog!.application(os: base.guest, id: id)
+        application = try catalog!.application(os: base.guest.platform, id: id)
         applicationFolder = catalog!.folder(of: application!)
     }
     let given = try launchArguments(a)
@@ -274,10 +264,10 @@ func replaceCommand(_ argv: [String]) throws {
     var guide = earlier.guide
     if let folder = a.value("app-dir") {
         applicationFolder = URL(fileURLWithPath: folder).standardizedFileURL
-        application = try ApplicationRecipe.load(folder: applicationFolder!, os: base.guest); guide = nil
+        application = try ApplicationRecipe.load(folder: applicationFolder!, os: base.guest.platform); guide = nil
     } else if let id = a.value("app") {
         catalog = try s.catalog(a)
-        application = try catalog!.application(os: base.guest, id: id)
+        application = try catalog!.application(os: base.guest.platform, id: id)
         applicationFolder = catalog!.folder(of: application!); guide = guideURL(application, catalog: catalog)
     }
     guard let application else { throw UTMError(.state, "\(old) has no application and none was named with --app: there is nothing to change by replacing it") }
@@ -347,6 +337,9 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         say("\(name) \(r.alreadyRunning ? "was running already and answers" : "is ready") for SSH at \(r.address):\(r.port) after \(r.seconds) s; host key \(r.hostKey)\(r.firstBoot ? "; first boot confirmed" : "")")
         if let app = r.application { say("\(name): application \(app)") }
         showConnections(name, r.connections, guide: try s.copies.load(name).guide)
+        if let w = try s.copies.load(name).workspace, w.web {
+            say(w.forward.flatMap { $0.process.isAlive(runner: s.runner) ? "\(name): workspace (web mode) at http://127.0.0.1:\($0.clientPort)/lab on this Mac; token: utm-cli workspace \(name) token" : nil } ?? "\(name): the workspace is in web mode, but its forward is not open: utm-cli workspace \(name) web")
+        }
         if unready { exit(1) }
     case "stop":
         let a = try Arguments(argv, options: [], flags: ["force", "json"])
@@ -391,6 +384,10 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
             if record.state != .ready { print("  interface     not asked: the creation of \(name) was interrupted") }
             else { for c in try s.copies.connections(name) { print("  interface     \(c.name)  \(c.address ?? "no address")  \(interfaceWord(c)): \(c.detail)") } }
             if let guide = record.guide { print("  guide         \(guide)") }
+        }
+        if let w = record.workspace {
+            let forward = w.forward.flatMap { $0.process.isAlive(runner: s.runner) ? "http://127.0.0.1:\($0.clientPort)/lab (asks for the token: utm-cli workspace \(name) token)" : nil }
+            print("  workspace     \(w.web ? "web" : "cli")\(w.web ? ": \(forward ?? "no forward open on this Mac; utm-cli workspace \(name) web opens it")" : ": JupyterLab is off; utm-cli workspace \(name) web switches it on")")
         }
     case "list":
         let a = try Arguments(argv, options: [], flags: ["json"])

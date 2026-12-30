@@ -44,7 +44,7 @@ public struct LaunchPlan: Codable, Equatable {
 }
 
 public enum Planner {
-    public static let minimumMemoryMiB: [GuestKind: Int] = [.ubuntu: 1024, .macos: 4096]
+    public static let minimumMemoryMiB: [GuestKind: Int] = [.ubuntu: 1024, .debian: 1024, .macos: 4096]
 
     /// Checks that the parts go together and fixes the plan. Nothing is ranked, defaulted from a catalog or
     /// replaced: what the caller named is what the plan holds.
@@ -57,7 +57,7 @@ public enum Planner {
         try LaunchInputs.refuseMalformedSecrets(secrets)
         let guest = base.guest
         if let application {
-            guard application.os == guest else {
+            guard application.os == guest.platform else {
                 throw UTMError(.incompatible, "\(application.id) is an application for \(application.os.rawValue); the base \(base.pin.id) is \(guest.rawValue)")
             }
             guard application.files.contains(where: { $0.name == guest.applicationFile }) else { throw UTMError(.incompatible, "\(application.id) has no \(guest.applicationFile)") }
@@ -76,7 +76,7 @@ public enum Planner {
         guard r.memoryMiB >= minimumMemoryMiB[guest]!, r.memoryMiB <= hostMemoryMiB else {
             throw UTMError(.invalidInput, "\(r.memoryMiB) MiB of memory: a \(guest.rawValue) guest needs at least \(minimumMemoryMiB[guest]!) and this Mac has \(hostMemoryMiB)", code: 2)
         }
-        if guest != .ubuntu, firstBoot != FirstBootOptions() { throw UTMError(.incompatible, "the package switches belong to an Ubuntu guest's first boot; \(base.pin.id) has none") }
+        if !guest.isLinux, firstBoot != FirstBootOptions() { throw UTMError(.incompatible, "the package switches belong to a Linux guest's first boot; \(base.pin.id) has none") }
         if application == nil, !autostart { throw UTMError(.invalidInput, "a bare guest has no application to keep from starting", code: 2) }
         return LaunchPlan(name: name, guest: guest, base: base.pin, baseTreeSHA256: base.treeSHA256, computeBackend: guest.computeBackend, resources: r, firstBoot: firstBoot,
                           application: application, settings: settings, secrets: secrets.isEmpty ? nil : Array(Set(secrets)).sorted(), autostart: autostart ? nil : false)
@@ -89,6 +89,7 @@ public struct NoCloudSeed: Equatable {
     public static let volumeName = "cidata"
     public let instanceID: String, hostname: String, publicKey: String
     public let options: FirstBootOptions
+    public var login = GuestKind.login
 
     public init(hostname: String, publicKey: String, instanceID: String, options: FirstBootOptions = FirstBootOptions()) throws {
         guard Names.valid(hostname) else { throw UTMError(.invalidInput, "use a host name of 1 to 63 lower-case letters, digits or hyphens: \(hostname)", code: 2) }
@@ -105,7 +106,7 @@ public struct NoCloudSeed: Equatable {
         package_update: \(options.packageUpdate)
         package_upgrade: \(options.packageUpgrade)
         users:
-          - name: \(GuestKind.ubuntu.login)
+          - name: \(login)
             groups: [adm, sudo, docker, render, video]
             sudo: "ALL=(ALL) NOPASSWD:ALL"
             shell: /bin/bash

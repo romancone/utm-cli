@@ -16,6 +16,7 @@ step() { echo "step  $*"; }
 [ -n "$KEY" ] || fail "no build key given"
 
 step "stop services that keep state"
+for u in $(systemctl list-units 'utm-workspace@*' --all --no-legend --plain | awk '{print $1}'); do systemctl disable -q --now "$u"; done
 for u in docker.socket docker.service containerd.service unattended-upgrades.service; do
   if systemctl cat "$u" >/dev/null 2>&1; then systemctl stop "$u"; fi
 done
@@ -25,6 +26,15 @@ pkill -KILL -u builder 2>/dev/null || true
 sleep 1
 if getent passwd builder >/dev/null; then userdel -r builder; fi
 rm -f /etc/sudoers.d/90-cloud-init-users
+
+step "workspace state"
+# The base carries JupyterLab and its helper, off. Nothing of a session may be in it: no token, cookie secret,
+# connection file, trust key, history, notebook or checkpoint, in any home.
+for h in /root /home/*; do
+  [ -d "$h" ] || continue
+  rm -rf "$h/.config/utm-workspace" "$h/.local/share/utm-workspace" "$h/.local/share/jupyter" "$h/.jupyter" "$h/.ipython" "$h/workspace" "$h/.cache/pip" "$h/.python_history"
+done
+rm -rf /root/.cache/pip
 
 step "container engine state"
 rm -rf /var/lib/docker /var/lib/containerd
@@ -44,7 +54,8 @@ rm -f /var/lib/dbus/machine-id
 rm -f /etc/ssh/ssh_host_*
 rm -f /var/lib/systemd/random-seed /var/lib/systemd/credential.secret
 rm -f /var/lib/dhcp/*.leases /run/systemd/netif/leases/*
-printf 'ubuntu\n' > /etc/hostname
+. /etc/os-release
+printf '%s\n' "$ID" > /etc/hostname
 
 step "logs and histories"
 # From here until power-off journald writes to /run only, so nothing of the build's last minutes,
@@ -70,6 +81,10 @@ ok() { echo "sealed $1"; n=$((n + 1)); }
   && ! grep -rqs BUILDER-PART-BOUNDARY /etc /var; } && ok build-seed || fail "build seed or instance data still present"
 [ ! -e /etc/cloud/cloud-init.disabled ] && ok cloud-init-enabled || fail "cloud-init is disabled"
 [ -z "$(find /var/log/journal -type f -print -quit 2>/dev/null)" ] && ok journal || fail "journal files still present"
+{ [ -x /opt/jupyterlab/bin/jupyter-lab ] && [ -x /usr/local/bin/utm-workspace ] \
+  && [ -z "$(systemctl list-unit-files 'utm-workspace@*' --state=enabled --no-legend)" ] && [ -z "$(systemctl list-units 'utm-workspace@*' --state=active --no-legend)" ] \
+  && [ -z "$(find / -xdev \( -path '*/.config/utm-workspace' -o -path '*/share/jupyter/runtime' -o -path '*/.jupyter' -o -path '*/.ipython' -o -name .ipynb_checkpoints -o -name jupyter_cookie_secret -o -name notebook_secret -o -name '*.ipynb' ! -path '/opt/jupyterlab/*' \) -print -quit 2>/dev/null)" ]; } \
+  && ok workspace || fail "the workspace is enabled, running or has session state"
 
 fstrim -a >/dev/null 2>&1 || true
 sync

@@ -13,9 +13,9 @@ import Testing
         #expect(Names.sha256(loaded.sha256))
     }
     @Test func theBuildersOwnConfigurationIsValidAndHoldsOnlyItsPins() throws {
-        let file = Fixture.repository.appendingPathComponent("builder/macos/build.toml")
+        let file = Fixture.repository.appendingPathComponent("Tests/fixtures/catalog/base-image/macos/27/r1/build.toml")
         let loaded = try BuildConfig.load(file)
-        #expect(loaded.pins.tools.mise.url.hasPrefix("https://") && loaded.pins.metal_shim.commit.count == 40)
+        #expect(loaded.pins.tools.mise.url.hasPrefix("https://") && loaded.pins.metal_shim.commit.count == 40 && loaded.pins.workspace.jupyterlab == "4.7.0")
         // No restore image, Apple build, image digest or builder commit in it.
         let text = Files.text(file) ?? ""
         for foreign in [".ipsw", "[restore]", "26C62", "builder_commit"] { #expect(!text.contains(foreign)) }
@@ -81,7 +81,7 @@ import Testing
 @Suite struct UnsafePaths {
     func request(inputs: URL, output: URL, work: URL?) throws -> BuildRequest {
         var r = BuildRequest(restore: try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)),
-                             configFile: inputs, revision: "r1", output: output, repository: Fixture.repository, executable: "/usr/bin/true")
+                             configFile: inputs, revision: "r1", output: output, executable: "/usr/bin/true")
         r.work = work
         return r
     }
@@ -223,6 +223,14 @@ import Testing
         let reused = OwnedProcess(pid: pid, started: "Mon Jan  1 00:00:00 2001")
         #expect(!reused.stop(runner: runner))
         #expect(mine.isAlive(runner: runner))
+        // The start time is kept in UTC, so the process is the same one in whatever time zone it is asked about;
+        // a record of an earlier version, in local time, is still recognised.
+        #expect(mine.started == OwnedProcess.startTime(of: pid, runner: runner, zone: "UTC") && mine.started != OwnedProcess.startTime(of: pid, runner: runner, zone: "Asia/Tokyo"))
+        let local = try #require(OwnedProcess.startTime(of: pid, runner: runner, zone: nil))
+        #expect(mine.utc == true && OwnedProcess(pid: pid, started: local).isAlive(runner: runner))
+        // A marked record is never matched by a time of another zone: that would be another process of the same identifier.
+        let elsewhere = try #require(OwnedProcess.startTime(of: pid, runner: runner, zone: "Asia/Tokyo"))
+        #expect(!OwnedProcess(pid: pid, started: elsewhere, utc: true).isAlive(runner: runner) && !OwnedProcess(pid: pid, started: elsewhere, utc: true).stop(runner: runner))
         #expect(mine.stop(runner: runner))
         for _ in 0..<50 where mine.isAlive(runner: runner) { usleep(100_000) }
         #expect(!mine.isAlive(runner: runner))
@@ -436,7 +444,7 @@ import Testing
     @Test func aWorkspaceInsideTheOutputFolderIsRefused() throws {
         let dir = try Fixture.temporary()
         var r = BuildRequest(restore: try RestoreSource(url: "https://example.invalid/a.ipsw", build: "26C62", sha256: String(repeating: "a", count: 64)),
-                             configFile: try Fixture.writeConfig(Fixture.config, in: dir), revision: "r1", output: dir.appendingPathComponent("out"), repository: Fixture.repository, executable: "/usr/bin/true")
+                             configFile: try Fixture.writeConfig(Fixture.config, in: dir), revision: "r1", output: dir.appendingPathComponent("out"), executable: "/usr/bin/true")
         r.work = dir.appendingPathComponent("out/logs")
         #expect(throws: UTMError.self) { try quietBuilder(dir).validate(r) }
         r.work = dir.appendingPathComponent("out/elsewhere/job")

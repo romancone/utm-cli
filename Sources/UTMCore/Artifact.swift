@@ -7,9 +7,10 @@ public struct BasePin: Codable, Equatable {
     public let release: String        // 26.04, 27
     public let arch: String           // arm64
     public let revision: String       // r1
-    // A downloadable Ubuntu archive.
+    // A Linux base: a downloadable archive, or one built on this Mac.
     public var archiveSHA256: String?
-    public var sourceSHA256: String?      // the Canonical image the base was built from
+    public var sourceSHA256: String?      // the Canonical image an Ubuntu base was built from
+    public var sourceSHA512: String?      // the Debian image a Debian base was built from
     public var cloudInitSHA256: String?   // the build-time cloud-init document
     // A macOS base prepared on this Mac.
     public var restoreBuild: String?
@@ -19,6 +20,11 @@ public struct BasePin: Codable, Equatable {
 
     public init(os: GuestKind, release: String, arch: String = "arm64", revision: String) {
         self.os = os; self.release = release; self.arch = arch; self.revision = revision
+    }
+    /// The one digest a Linux base's source is pinned by: SHA-256 for Ubuntu, SHA-512 for Debian.
+    public var sourceDigest: String? {
+        get { os == .debian ? sourceSHA512 : sourceSHA256 }
+        set { if os == .debian { sourceSHA512 = newValue } else { sourceSHA256 = newValue } }
     }
     /// ubuntu-26.04-arm64-r1
     public var id: String { "\(os.rawValue)-\(release)-\(arch)-\(revision)" }
@@ -33,21 +39,41 @@ public struct BasePin: Codable, Equatable {
     }
 }
 
-/// The public manifest of a released Ubuntu archive: exactly these ten values, all strings.
+/// The public manifest of a released Linux archive: exactly these ten values, all strings. The source digest is
+/// `recipe.source_sha256` for Ubuntu and `recipe.source_sha512` for Debian, and a manifest holds exactly the one of
+/// its distribution.
 public struct ReleaseManifest: Codable, Equatable {
     public struct Recipe: Codable, Equatable {
-        public let commit, source_sha256, cloud_init_sha256: String
-        enum CodingKeys: String, CodingKey, CaseIterable { case commit, source_sha256, cloud_init_sha256 }
+        public let commit, cloud_init_sha256: String
+        public let sourceDigest: String      // the value of source_sha256 or source_sha512
+        public let algorithm: String         // sha256 or sha512
+        struct Key: CodingKey { var stringValue: String; var intValue: Int? { nil }; init(_ s: String) { stringValue = s }; init?(stringValue: String) { self.stringValue = stringValue }; init?(intValue: Int) { nil } }
+        public init(commit: String, sourceDigest: String, algorithm: String, cloud_init_sha256: String) {
+            self.commit = commit; self.sourceDigest = sourceDigest; self.algorithm = algorithm; self.cloud_init_sha256 = cloud_init_sha256
+        }
         public init(from decoder: Decoder) throws {
-            let c = try Strict.container(decoder, CodingKeys.self, "recipe")
-            commit = try c.decode(String.self, forKey: .commit); source_sha256 = try c.decode(String.self, forKey: .source_sha256)
-            cloud_init_sha256 = try c.decode(String.self, forKey: .cloud_init_sha256)
+            let c = try decoder.container(keyedBy: Key.self)
+            let keys = Set(c.allKeys.map(\.stringValue))
+            guard keys == ["commit", "cloud_init_sha256", "source_sha256"] || keys == ["commit", "cloud_init_sha256", "source_sha512"] else {
+                throw UTMError("recipe has other keys than commit, cloud_init_sha256 and exactly one of source_sha256 and source_sha512", code: 2)
+            }
+            algorithm = keys.contains("source_sha512") ? "sha512" : "sha256"
+            commit = try c.decode(String.self, forKey: Key("commit")); cloud_init_sha256 = try c.decode(String.self, forKey: Key("cloud_init_sha256"))
+            sourceDigest = try c.decode(String.self, forKey: Key("source_\(algorithm)"))
+        }
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: Key.self)
+            try c.encode(commit, forKey: Key("commit")); try c.encode(cloud_init_sha256, forKey: Key("cloud_init_sha256")); try c.encode(sourceDigest, forKey: Key("source_\(algorithm)"))
         }
     }
     public struct Builder: Codable, Equatable {
         public let commit: String
         enum CodingKeys: String, CodingKey, CaseIterable { case commit }
+        public init(commit: String) { self.commit = commit }
         public init(from decoder: Decoder) throws { commit = try Strict.container(decoder, CodingKeys.self, "builder").decode(String.self, forKey: .commit) }
+    }
+    public init(os: String, release: String, arch: String, revision: String, built_utc: String, sha256: String, recipe: Recipe, builder: Builder) {
+        self.os = os; self.release = release; self.arch = arch; self.revision = revision; self.built_utc = built_utc; self.sha256 = sha256; self.recipe = recipe; self.builder = builder
     }
     public let os, release, arch, revision, built_utc, sha256: String
     public let recipe: Recipe
@@ -64,7 +90,10 @@ public struct ReleaseManifest: Codable, Equatable {
         guard let data = try? Data(contentsOf: url) else { throw UTMError(.missingData, "no manifest at \(url.path)") }
         do {
             let m = try JSONDecoder().decode(ReleaseManifest.self, from: data)
-            guard Names.sha256(m.sha256), Names.sha256(m.recipe.source_sha256), Names.sha256(m.recipe.cloud_init_sha256), Names.commit(m.recipe.commit), Names.commit(m.builder.commit) else {
+            guard let os = GuestKind(rawValue: m.os), os.isLinux else { throw UTMError("its os is not ubuntu or debian") }
+            guard m.recipe.algorithm == os.sourceDigest else { throw UTMError("a manifest of \(m.os) holds recipe.source_\(os.sourceDigest), not recipe.source_\(m.recipe.algorithm)") }
+            guard Names.sha256(m.sha256), m.recipe.algorithm == "sha512" ? Names.sha512(m.recipe.sourceDigest) : Names.sha256(m.recipe.sourceDigest),
+                  Names.sha256(m.recipe.cloud_init_sha256), Names.commit(m.recipe.commit), Names.commit(m.builder.commit) else {
                 throw UTMError("its digests and commits do not have the required form")
             }
             return (m, Digest.sha256(data))
@@ -107,6 +136,7 @@ public struct ArtifactVerifier {
     }()
     public init(runner: CommandRunner) { self.runner = runner }
 
+    static func sourceLabel(_ os: GuestKind) -> String { os == .debian ? "source image SHA-512" : "source image SHA-256" }
     func equal(_ what: String, _ pinned: String?, _ found: String, _ compared: inout [String], _ missing: inout [String]) throws {
         guard let pinned else { missing.append(what); return }
         guard pinned.lowercased() == found.lowercased() else { throw UTMError(.digestMismatch, "\(what) is \(found), not the pinned \(pinned)") }
@@ -119,7 +149,7 @@ public struct ArtifactVerifier {
         guard config.backend == pin.os.bundleBackend else { throw UTMError(.incompatible, "\(bundle.lastPathComponent) is not a \(pin.os.rawValue) base (its backend is \(config.backend))") }
     }
 
-    // MARK: A downloadable Ubuntu archive
+    // MARK: A Linux archive
 
     public struct ArchiveCheck: Equatable {
         public let manifest: ReleaseManifest
@@ -129,17 +159,30 @@ public struct ArtifactVerifier {
     }
     /// Everything that can be said about an archive before one byte of it is extracted: its manifest, its
     /// digest, its pins and its entries.
-    public func verifyArchive(_ zip: URL, manifest manifestFile: URL, pin: BasePin) throws -> ArchiveCheck {
-        guard pin.os == .ubuntu else { throw UTMError(.incompatible, "\(pin.id) is not offered as a download; a macOS base is built on this Mac") }
+    /// What the manifest alone says about a release, before its archive is there: it is the manifest of that base,
+    /// and the digests it names are the pinned ones. A release that is not the pinned one is refused here, so its
+    /// archive is never downloaded.
+    @discardableResult
+    public func checkManifest(_ manifestFile: URL, pin: BasePin) throws -> (manifest: ReleaseManifest, sha256: String) {
+        guard pin.os.isLinux else { throw UTMError(.incompatible, "\(pin.id) is not offered as a download; a macOS base is built on this Mac") }
         let (m, manifestDigest) = try ReleaseManifest.load(manifestFile)
         guard m.tag == pin.id else { throw UTMError(.incompatible, "the manifest is of \(m.tag), not \(pin.id)") }
+        var compared: [String] = [], missing: [String] = []
+        try equal("archive SHA-256 in the manifest", pin.archiveSHA256, m.sha256, &compared, &missing)
+        try equal(ArtifactVerifier.sourceLabel(pin.os), pin.sourceDigest, m.recipe.sourceDigest, &compared, &missing)
+        try equal("build cloud-init SHA-256", pin.cloudInitSHA256, m.recipe.cloud_init_sha256, &compared, &missing)
+        return (m, manifestDigest)
+    }
+
+    public func verifyArchive(_ zip: URL, manifest manifestFile: URL, pin: BasePin) throws -> ArchiveCheck {
+        let (m, manifestDigest) = try checkManifest(manifestFile, pin: pin)
         guard zip.lastPathComponent == "\(pin.id)-utm.zip" else { throw UTMError(.invalidInput, "the archive of \(pin.id) is named \(pin.id)-utm.zip, not \(zip.lastPathComponent)") }
         guard Files.exists(zip) else { throw UTMError(.missingData, "no archive at \(zip.path)") }
         let digest = try Digest.sha256(zip)
         guard digest == m.sha256 else { throw UTMError(.digestMismatch, "the archive's SHA-256 is \(digest), not the manifest's \(m.sha256); nothing was extracted") }
         var compared = ["archive SHA-256 with the manifest"], missing: [String] = []
         try equal("archive SHA-256", pin.archiveSHA256, digest, &compared, &missing)
-        try equal("source image SHA-256", pin.sourceSHA256, m.recipe.source_sha256, &compared, &missing)
+        try equal(ArtifactVerifier.sourceLabel(pin.os), pin.sourceDigest, m.recipe.sourceDigest, &compared, &missing)
         try equal("build cloud-init SHA-256", pin.cloudInitSHA256, m.recipe.cloud_init_sha256, &compared, &missing)
         try checkEntries(zip, bundle: "\(pin.id).utm")
         compared.append("archive entries")
@@ -217,7 +260,7 @@ public struct ArtifactVerifier {
         let tree = try Digest.tree(bundle)
         // The record holds what the base is, whatever the caller pinned: the digests of its archive and its inputs.
         var actual = pin
-        actual.archiveSHA256 = checked.archiveSHA256; actual.sourceSHA256 = checked.manifest.recipe.source_sha256; actual.cloudInitSHA256 = checked.manifest.recipe.cloud_init_sha256
+        actual.archiveSHA256 = checked.archiveSHA256; actual.sourceDigest = checked.manifest.recipe.sourceDigest; actual.cloudInitSHA256 = checked.manifest.recipe.cloud_init_sha256
         let verified = VerifiedBase(pin: actual, origin: .downloadedArchive, bundle: bundle.path, treeSHA256: tree.digest, archiveSHA256: checked.archiveSHA256,
                                     manifestSHA256: checked.manifestSHA256, builderCommit: checked.manifest.builder.commit, recipeCommit: checked.manifest.recipe.commit,
                                     compared: checked.compared, notCompared: checked.notCompared)
@@ -228,37 +271,49 @@ public struct ArtifactVerifier {
 
     // MARK: A base that is already on this Mac
 
-    /// A local base: an extracted Ubuntu bundle with the record of its verification, or a macOS bundle with the
-    /// manifest of its build. With `deep` every file of the bundle is read and compared; without it the records
+    /// A local base: a Linux bundle with the record of its archive's verification or the report of its build here,
+    /// or a macOS bundle with the manifest of its build. With `deep` every file of the bundle is read and compared; without it the records
     /// and pins are compared and the bundle is taken to be what they describe. The pin of the result holds the
     /// base's own recorded values; `compared` and `notCompared` say what the caller's pin covered.
     public func verifyLocal(bundle: URL, pin: BasePin? = nil, deep: Bool = true) throws -> VerifiedBase {
         let bundle = bundle.standardizedFileURL
         guard Files.exists(bundle.appendingPathComponent("config.plist")) else { throw UTMError(.missingData, "not a UTM bundle: \(bundle.path)") }
         let config = try BundleConfig(bundle: bundle)
-        guard let guest = GuestKind.of(bundleBackend: config.backend) else { throw UTMError(.incompatible, "\(bundle.lastPathComponent) has the backend \(config.backend), which is neither an Ubuntu nor a macOS base") }
-        if let pin, pin.os != guest { throw UTMError(.incompatible, "\(bundle.lastPathComponent) is a \(guest.rawValue) base, not \(pin.id)") }
+        guard let platform = Platform.of(bundleBackend: config.backend) else { throw UTMError(.incompatible, "\(bundle.lastPathComponent) has the backend \(config.backend), which is neither a Linux nor a macOS base") }
+        if let pin, pin.os.platform != platform { throw UTMError(.incompatible, "\(bundle.lastPathComponent) is a \(platform.rawValue) base, not \(pin.id)") }
         let verified: VerifiedBase
-        switch guest {
-        case .ubuntu:
-            let record = VerifiedBase.recordURL(forBundle: bundle)
-            guard let found = try? Files.readJSON(VerifiedBase.self, from: record) else {
-                throw UTMError(.missingData, "no record of a verified archive next to the bundle: \(record.path). An Ubuntu base is extracted from its verified archive")
-            }
-            guard found.origin == .downloadedArchive, found.pin.os == .ubuntu, URL(fileURLWithPath: found.bundle).lastPathComponent == bundle.lastPathComponent else {
-                throw UTMError(.invalidInput, "\(record.lastPathComponent) is not the record of this bundle")
+        switch platform {
+        case .linux:
+            // A Linux base is either extracted from a verified archive, with the record of that verification next
+            // to it, or built on this Mac, with the report of its build next to it.
+            let record = VerifiedBase.recordURL(forBundle: bundle), report = LinuxBuildReport.url(forBundle: bundle)
+            let found: VerifiedBase
+            if let kept = try? Files.readJSON(VerifiedBase.self, from: record) {
+                guard kept.origin == .downloadedArchive, kept.pin.os.isLinux, URL(fileURLWithPath: kept.bundle).lastPathComponent == bundle.lastPathComponent else {
+                    throw UTMError(.invalidInput, "\(record.lastPathComponent) is not the record of this bundle")
+                }
+                found = kept
+            } else if let built = try? Files.readJSON(LinuxBuildReport.self, from: report) {
+                guard let os = GuestKind(rawValue: built.os), os.isLinux, built.bundle.name == bundle.lastPathComponent else { throw UTMError(.invalidInput, "\(report.lastPathComponent) is not the report of this bundle") }
+                var own = BasePin(os: os, release: built.release, arch: built.arch, revision: built.revision)
+                own.archiveSHA256 = built.archive.sha256; own.sourceDigest = built.source.digest; own.cloudInitSHA256 = built.inputs.sha256
+                found = VerifiedBase(pin: own, origin: .localBuild, bundle: bundle.path, treeSHA256: built.bundle.tree_sha256, archiveSHA256: built.archive.sha256,
+                                     manifestSHA256: try Digest.sha256(report), builderCommit: built.builder.commit, recipeCommit: built.inputs.recipe_commit, compared: [], notCompared: [])
+            } else {
+                throw UTMError(.missingData, "next to the bundle there is neither the record of a verified archive (\(record.lastPathComponent)) nor the report of a build on this Mac (\(report.lastPathComponent)). A Linux base is extracted from its verified archive or built here")
             }
             var compared = found.compared, missing: [String] = []
             if let pin {
                 guard pin.id == found.pin.id else { throw UTMError(.incompatible, "the base is \(found.pin.id), not \(pin.id)") }
-                compared = ["archive SHA-256 with the manifest", "archive entries"]
+                compared = found.origin == .downloadedArchive ? ["archive SHA-256 with the manifest", "archive entries"] : []
                 try equal("archive SHA-256", pin.archiveSHA256, found.archiveSHA256 ?? "", &compared, &missing)
-                try equal("source image SHA-256", pin.sourceSHA256, found.pin.sourceSHA256 ?? "", &compared, &missing)
+                try equal(ArtifactVerifier.sourceLabel(pin.os), pin.sourceDigest, found.pin.sourceDigest ?? "", &compared, &missing)
                 try equal("build cloud-init SHA-256", pin.cloudInitSHA256, found.pin.cloudInitSHA256 ?? "", &compared, &missing)
-            } else { missing = found.notCompared }
+            } else if found.origin == .localBuild { missing = ["archive SHA-256", ArtifactVerifier.sourceLabel(found.pin.os), "build cloud-init SHA-256"] }
+            else { missing = found.notCompared }
             // The pin of the result is what the base is, as recorded, whatever the caller pinned: the same
             // base gives the same plan however it was named.
-            verified = VerifiedBase(pin: found.pin, origin: .downloadedArchive, bundle: bundle.path, treeSHA256: found.treeSHA256, archiveSHA256: found.archiveSHA256,
+            verified = VerifiedBase(pin: found.pin, origin: found.origin, bundle: bundle.path, treeSHA256: found.treeSHA256, archiveSHA256: found.archiveSHA256,
                                     manifestSHA256: found.manifestSHA256, builderCommit: found.builderCommit, recipeCommit: found.recipeCommit, compared: compared, notCompared: missing)
         case .macos:
             let manifest = try BaseManifest.load(forBundle: bundle)

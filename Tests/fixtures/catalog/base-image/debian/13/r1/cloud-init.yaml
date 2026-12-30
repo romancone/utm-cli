@@ -1,0 +1,4 @@
+#cloud-config
+packages:
+  - docker.io
+  - linux-image-arm64

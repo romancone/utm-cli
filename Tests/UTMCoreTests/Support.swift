@@ -100,12 +100,24 @@ enum Fixture {
         while u.path != "/" { u.deleteLastPathComponent(); if FileManager.default.fileExists(atPath: u.appendingPathComponent("Package.swift").path) { return u } }
         return u
     }
-    static var guestAssets: URL { repository.appendingPathComponent("builder/macos/guest") }
+    /// The macOS guest helpers as the library carries them, written out under their guest names for the tests
+    /// that run them.
+    static let guestAssets: URL = {
+        let u = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("utm-cli-test-assets-\(UUID().uuidString)")
+        try! GuestAssets.stage(GuestAssets.macos, into: u)
+        return u
+    }()
+    static let linuxAssets: URL = {
+        let u = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("utm-cli-test-assets-\(UUID().uuidString)")
+        try! GuestAssets.stage(GuestAssets.linux, into: u)
+        return u
+    }()
 
     static let pins: [String: Any] = [
         "tools": ["mise": ["version": "1.0", "url": "https://example.invalid/mise.tar.gz", "sha256": String(repeating: "a", count: 64), "archive_binary": "mise/bin/mise"],
                   "uv": ["version": "1.0", "url": "https://example.invalid/uv.tar.gz", "sha256": String(repeating: "b", count: 64), "archive_binary": "uv/uv"]],
         "metal_shim": ["repository": "https://example.invalid/shim", "commit": String(repeating: "c", count: 40), "path": "libs/shim"],
+        "workspace": ["jupyterlab": "4.7.0", "python": "3.12.16"],
     ]
     /// build.toml as a tree.
     static let config: [String: Any] = pins

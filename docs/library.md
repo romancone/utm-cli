@@ -1,6 +1,6 @@
 # UTMCore as a library
 
-`UTMCore` is the part of utm-cli that decides things: it verifies bases, resolves a plan, gives every instance an identity, prepares it, and runs its lifecycle through an adapter that the caller supplies. The `utm-cli` program is one caller; a host service of your own can be another.
+`UTMCore` is the part of utm-cli that decides things: it builds and verifies bases, resolves a plan, gives every instance an identity, prepares it, and runs its lifecycle through an adapter that the caller supplies. The `utm-cli` program is one caller; a host service of your own can be another.
 
 ```text
 UTMCLI ────────────────> UTMCore
@@ -9,7 +9,7 @@ Your program ──────────> UTMCore
   └──> your adapter ───> UTMCore
 ```
 
-`UTMCore` depends on neither `UTMCLI` nor `StockUTM`. It parses no command line, prints nothing, opens no window and sends no Apple Event. Its one package dependency is a TOML decoder. It runs on macOS 15 or later on Apple Silicon.
+`UTMCore` depends on neither `UTMCLI` nor `StockUTM`. It parses no command line, prints nothing, opens no window and sends no Apple Event. Its one package dependency is a TOML decoder. The guest helpers of the builders are compiled into it, so it needs no resource bundle and no checkout at run time. It runs on macOS 15 or later on Apple Silicon.
 
 ## Use it
 
@@ -26,14 +26,16 @@ targets: [.target(name: "Host", dependencies: [.product(name: "UTMCore", package
 ```bash
 cd Tests/UTMCoreConsumer
 swift package show-dependencies
-swift test
+UTM_CLI_URL=<path to a clone named utm-cli> swift test
 ```
+
+Without `UTM_CLI_URL` it fetches the published repository at its pinned revision.
 
 ## What the caller supplies
 
 | Part | Protocol or type | Notes |
 | --- | --- | --- |
-| Execution | `VMAdapter` | Ten operations: `version`, `list`, `start`, `stop`, `delete`, `importBundle`, `addresses`, `removeDrive`, `registeredBundle`, `release`. Each is one operation; the core does the sequencing, waiting and checking. `BuildAdapter` adds what only an image build needs. |
+| Execution | `VMAdapter` | Ten operations: `version`, `list`, `start`, `stop`, `delete`, `importBundle`, `addresses`, `removeDrive`, `registeredBundle`, `release`. Each is one operation; the core does the sequencing, waiting and checking. `BuildAdapter` adds what only a macOS image build needs, and `LinuxBuildAdapter` what a Linux image build and the check of a Linux archive need. `ConsoleInput` is single clicks and keystrokes at a build machine's console, used only for the automated Screen Sharing step. |
 | Identities | `IdentityRegistry` | `reserveOrLoad`, `bindings`, `release`. The registry is the one place an identity is kept first, so a retry or a recovery gets the identity of the first attempt. Without one, files in the data root are used. |
 | Storage | `DataRoot` | The folder for instances' state. |
 | Processes | `CommandRunner` | The programs the core starts and waits for go through it, each with an argument vector that no shell interprets. It must be safe to call from two threads: a benchmark samples the GPU while it sends requests. |
@@ -44,9 +46,11 @@ Which programs those are depends on what is called:
 | --- | --- |
 | Instances: verification, creation, lifecycle, readiness | `zipinfo`, `unzip`, `cp`, `hdiutil`, `ssh-keygen`, `ssh`, `scp`, `nc`, `ps` |
 | Benchmark | `ssh`, and `ioreg` for the GPU's load. A runner that does not run `ioreg` gets a benchmark with a recorded failure, and no GPU backend can be verified in it; a workload whose log places no layer on a GPU is still reported as `cpu` |
+| Workspace | `ssh` and `curl` |
+| Linux image build and `LinuxVerifier` | `curl`, `qemu-img`, `hdiutil`, `ssh-keygen`, `ssh`, `scp`, `zip`, `unzip`, `zipinfo`, `touch`, `xattr`, `sw_vers`, `sysctl` |
 | macOS image build and `Verifier` | also `curl`, `git`, `sw_vers`, `sysctl`, `defaults`, `xcrun`, `xattr`, `diskutil`, `pfctl`, and `/bin/sh` and `/bin/bash`, which run the upstream shim's own build and check scripts and the guest scripts: those are explicit shell invocations of script files, not command lines assembled by the core |
 
-One program does not go through the runner: the SSH forward for a macOS copy's Screen Sharing keeps running after the call, so `openScreenTunnel` starts it with its `spawn` argument. A caller that intercepts every process passes its own `spawn` when it calls `openScreenTunnel` itself. `Verifier` opens that forward on its own and takes no such argument: a verification run starts one real `ssh` for it.
+The SSH forwards that keep running after a call do not go through the runner. The forwards of an application's interfaces and of the workspace are started with the manager's `spawnForward`, which a caller that intercepts every process replaces. The forward for a macOS copy's Screen Sharing is started by `openScreenTunnel` with its `spawn` argument. A caller that intercepts every process passes its own `spawn` when it calls `openScreenTunnel` itself. `Verifier` opens that forward on its own and takes no such argument: a verification run starts one real `ssh` for it.
 
 The core keeps no policy: who may do what, which instance gets the GPU, when to retry or give up, and how long an operation may take are the caller's.
 
@@ -58,7 +62,7 @@ let verifier = ArtifactVerifier(runner: runner)
 // 1. A base: compared with its manifest and the caller's pins. Nothing is downloaded.
 let checked = try verifier.verifyArchive(zip, manifest: manifestFile, pin: pin)      // before extraction
 let base = try verifier.extract(zip, checked: checked, pin: pin, into: folder)       // a read-only bundle and its record
-// or, for a base that is already on this Mac (an extracted Ubuntu base, or a macOS base with its build manifest):
+// or, for a base that is already on this Mac (an extracted or locally built Linux base, or a macOS base with its build manifest):
 let base = try verifier.verifyLocal(bundle: bundleURL, pin: pin)
 
 // 2. A plan: exact, and the same for the same inputs.
@@ -85,13 +89,14 @@ try instances.remove("lab")
 | `replace` | A new instance from another plan in place of an existing one. Refused before anything is made when the old instance has a drive attached that is neither its base's nor its first-boot disk (`notPermitted`: attached data is not handed over), or when the plan declares a `tcp` interface or has autostart off, neither of which can be verified. The replacement's name is locked from before it is made until the operation ends. The replacement is kept only when every interface is `verified`; otherwise it is stopped and removed and the original is started again, but only once the replacement is confirmed stopped. Before the original is removed, what is under the replacement's name is checked, under its lock, to be the machine that was verified. |
 | `connections` | Each declared interface with its `state`: `unreachable`, `failing` (a server error, or the caller's check did not pass), `reachable` (it answered; nothing shows that it works) or `verified` (a 2xx answer at the declared address or at the caller's check; for a WebSocket the switch of protocols). The core knows no application: a check is a path the caller names, kept with the instance. |
 | `LaunchInputs.prepare`, `Planner.plan` | A secret is a name and a mark. A value for a marked name fails with `invalidInput` before there is a plan, in the environment file, in an override and in a plan a caller built or changed; `create` checks again before it reserves the name. No value of a marked name is kept, handed to a guest or carried to a replacement: the environment file a guest gets has no line for it, the recipe's default included. A setting that holds an interface's port cannot be marked. |
-| `Compatibility.evaluate` | `verified` only for a record whose application files, base inputs, runtime and GPU path are the ones in hand; the same names with other content are `untested`, and so is a record that does not name every input of the base. The records are the caller's: `CatalogSnapshot.tested()` reads a catalog's `docs/results/tested.toml`. |
+| `Compatibility.evaluate` | `verified` only for a record whose application files, base inputs, runtime and GPU path are the ones in hand; the same names with other content are `untested`, and so is a record that does not name every input of the base. The records are the caller's: `CatalogSnapshot.tested()` reads a catalog's `docs/results/tested.toml`. For a downloaded archive the record must name its `archive_sha256` and `builder_commit`; a record of the inputs alone counts only for a base built on the Mac. |
 | `diagnose` | Seven checks, each on its own: `boot`, `connectivity`, `ssh`, `storage`, `service`, `acceleration`, `benchmark`. A check that could not be made is `untested`, not `failed`. Which checks make an instance ready is the caller's decision. |
+| `workspace(_:web:port:)`, `workspaceStatus`, `workspaceToken`, `workspaceKernel` | The shared workspace of a running instance. `web: true` enables JupyterLab in the guest and opens a forward to the guest's loopback on this Mac's loopback; `web: false` closes the forward and disables it. Neither touches SSH or the application. The status never holds the token; `workspaceToken` returns it to the caller and writes it nowhere. A kernel is of one interpreter in the guest or, in a Linux instance, of one Compose service. An instance whose base has no workspace fails with `incompatible`. |
 | `benchmark` | One declared request, once cold and several times warm, with the workload's identity and the Mac's GPU load. A failed request is a failure in the report; the workload is never changed. The report's `backend` is what the workload was seen to run on, see below. |
 
-**One operation at a time.** `create`, `start`, `stop`, `restart`, `shutdownAndRelease`, `replace`, `remove`, `benchmark` and the macOS desktop operations each hold a lock on the instance's name from their first step to their last; `restart` holds it from the request to shut down until the guest accepts its key again. A second operation on the same name, from this process or another, fails at once with `state` and changes nothing. Each operation reads the instance's record after it holds the lock, so none works from what an earlier one left behind. The read-only calls (`observe`, `discover`, `reconcile`, `diagnose`) take no lock.
+**One operation at a time.** `create`, `start`, `stop`, `restart`, `shutdownAndRelease`, `replace`, `remove`, `benchmark`, the switch of the workspace mode and the macOS desktop operations each hold a lock on the instance's name from their first step to their last; `restart` holds it from the request to shut down until the guest accepts its key again. A second operation on the same name, from this process or another, fails at once with `state` and changes nothing. Each operation reads the instance's record after it holds the lock, so none works from what an earlier one left behind. The read-only calls (`observe`, `discover`, `reconcile`, `diagnose`) take no lock.
 
-**Offered and observed backend.** A guest offers a GPU path: Vulkan through Venus in Ubuntu, Metal with the capability shim in macOS. That is `LaunchPlan.computeBackend` and the `acceleration` check, and it says nothing about a workload. A benchmark reports separately what the measured workload ran on, as `backend.observed` with the observations it rests on in `backend.basis`:
+**Offered and observed backend.** A guest offers a GPU path: Vulkan through Venus in Ubuntu and Debian, Metal with the capability shim in macOS. That is `LaunchPlan.computeBackend` and the `acceleration` check, and it says nothing about a workload. A benchmark reports separately what the measured workload ran on, as `backend.observed` with the observations it rests on in `backend.basis`:
 
 | `observed` | Seen |
 | --- | --- |
@@ -101,7 +106,40 @@ try instances.remove("lab")
 | `metal` | Layers placed on a Metal device by a process without the shim, and the Mac's GPU busy: stock Metal |
 | `unverified` | Anything less: the address is not one inside the guest, it is served by another process than the instance's application, the log says nothing about placement, the shim or the GPU load could not be read, or the GPU was idle |
 
-The evidence comes only from the process that answers the measured address: the one container (Ubuntu) or process (macOS) with a TCP listener on that port and loopback address. It must be the same run before the requests, after them and after its log was read, and only what its current start logged counts. The log is read for what a llama.cpp server says when it loads a model (`offloaded N/M layers`, `using device …`). If that process cannot be singled out or identified, or its log says nothing of the kind, the result is `unverified`, never a guess.
+The evidence comes only from the process that answers the measured address: the one container (Linux) or process (macOS) with a TCP listener on that port and loopback address. It must be the same run before the requests, after them and after its log was read, and only what its current start logged counts. The log is read for what a llama.cpp server says when it loads a model (`offloaded N/M layers`, `using device …`). If that process cannot be singled out or identified, or its log says nothing of the kind, the result is `unverified`, never a guess.
+
+## Building a base
+
+The builders are part of the library. Each takes explicit values and reads no catalog:
+
+```swift
+let progress = StepLog(emit: { print($0) })
+
+// Ubuntu or Debian
+let source = try LinuxSource(os: .debian, release: "13", url: imageURL, build: "20261217-2695", digest: sha512)
+var request = LinuxBuildRequest(source: source, input: cloudInitFile, revision: "r1", output: folder)
+request.recipeCommit = catalogCommit            // optional; without it no public manifest is written
+let built = try LinuxBuilder(runner: runner, vm: adapter, data: data, progress: progress).build(request)
+
+// The same archive, checked the way its user would use it
+let verifier = LinuxVerifier(runner: runner, vm: adapter, data: data, progress: progress)
+// A build without a recorded recipe commit, or with a library built from changed sources, writes no public
+// manifest; such an archive has nothing to be checked against.
+if let manifest = built.manifest {
+    let passed = try verifier.verify(.init(archive: built.archive, manifest: manifest))
+}
+```
+
+| Type | What it does |
+| --- | --- |
+| `LinuxSource` | The official image of one distribution: its address, build and the one digest it is pinned by. Refuses what this version cannot build, with the reason. |
+| `LinuxBuilder` | `validate` checks the request without a machine, `verifiedSource` downloads and verifies the image, `build` does the whole build. The adapter is a `LinuxBuildAdapter`. |
+| `LinuxVerifier` | The archive before extraction, one template that never starts, clones with fresh identities, a clone without first-boot data. Its `lines` are the results. |
+| `BaseBuilder` | The macOS build, from a `RestoreSource` and a `build.toml`, through a `BuildAdapter`. Its `console` supplies a `ConsoleInput` for the automated Screen Sharing step; without one, or without `automateConsent`, that step is a person's. `BuildRequest.executable` names a program that `ssh` starts once to be told the build password: started with the variable `Askpass.variable` set, it must print the file that variable names. |
+| `GuestAssets` | The guest helpers as compiled in: `GuestAssets.linux` and `GuestAssets.macos`, each helper with its guest name, mode, bytes and SHA-256. `stage(_:into:)` writes them into a folder under those names and modes; `digest(_:)` gives one digest over a set. |
+| `BuilderIdentity.current` | The version, commit and clean state fixed when the library was compiled. A package that takes the library at a pinned revision gets no commit from its own checkout; the records then say so. |
+
+A stand-in adapter cannot build a real base. The guides of the [Linux](linux-image-builder.md) and [macOS](macos-image-builder.md) builders say what a build does and writes.
 
 ## Failures
 
@@ -135,11 +173,12 @@ These are plain files. [Tests/fixtures](../Tests/fixtures) holds an example of e
 
 | Format | Example | Notes |
 | --- | --- | --- |
-| Recipe catalog | `catalog/` | The layout of [utm-recipes](https://github.com/romancone/utm-recipes). `base-image/ubuntu/sources` has lines `<release>-arm64-r<N>=<serial> <url> sha256:<digest>`; `base-image/macos/sources` is TOML with one table for each base. An application is a folder `apps/<os>/<name>/<revision>/` of at most three files. |
-| Release manifest | `contracts/release-manifest.json` | The public manifest of an Ubuntu archive: `os`, `release`, `arch`, `revision`, `built_utc`, `sha256`, `recipe.commit`, `recipe.source_sha256`, `recipe.cloud_init_sha256`, `builder.commit`. Any other key is an error. |
-| Verified base | `contracts/verified-base.json` | Written next to an extracted Ubuntu bundle as `<base>.verified.json`: the pins, the archive and bundle digests, what was compared and what was not. |
+| Recipe catalog | `catalog/` | The layout of [utm-recipes](https://github.com/romancone/utm-recipes). Each `base-image/<os>/sources` (`ubuntu`, `debian`, `macos`) is a TOML file with one table for each base, keyed `["<release>-arm64-r<N>"]`, holding `build`, `url` and exactly one digest: `sha256` for Ubuntu and macOS, `sha512` for Debian. Any other key, the other digest or a second record of a base is an error. Next to it, `<release>/<revision>/` holds the one build input: `cloud-init.yaml` for Linux, `build.toml` for macOS. An application is a folder `apps/<platform>/<name>/<revision>/` of at most three files, where the platform is `linux` or `macos`; Ubuntu and Debian share `apps/linux/`. `ApplicationRecipe.os` is that platform. |
+| Release manifest | `contracts/release-manifest.json` | The public manifest of a Linux archive, ten values: `os`, `release`, `arch`, `revision`, `built_utc`, `sha256`, `recipe.commit`, `recipe.cloud_init_sha256`, `builder.commit` and the source digest, `recipe.source_sha256` for Ubuntu or `recipe.source_sha512` for Debian. Any other key, or the digest of the other distribution, is an error. |
+| Linux build report | none | Written next to a bundle built on this Mac as `<base>.build.json` (`LinuxBuildReport`): the full local record of the build. `verifyLocal` reads it for a locally built Linux base. |
+| Verified base | `contracts/verified-base.json` | Written next to an extracted Linux bundle as `<base>.verified.json`: the pins, the archive and bundle digests, what was compared and what was not. |
 | Launch plan | `contracts/launch-plan.json` | The base, resources, first-boot options, the application with the digests of its files, and the overridden settings. |
-| Identity binding | `contracts/identity-binding.json` | The UTM identifier, hardware addresses, first-boot instance identifier, first-boot drive and, for Ubuntu, the loopback SSH port. A macOS binding also holds the Apple machine identifier. |
+| Identity binding | `contracts/identity-binding.json` | The UTM identifier, hardware addresses, first-boot instance identifier, first-boot drive and, for a Linux instance, the loopback SSH port. A macOS binding also holds the Apple machine identifier. |
 | Observation | `contracts/observation.json` | One instance as the record and the adapter show it. |
 | Diagnostics | `contracts/diagnostics.json` | The seven checks with `passed`, `failed` or `untested`. |
 | Failure kinds | `contracts/failure-kinds.json` | The values of `kind`. |

@@ -67,10 +67,10 @@ public struct EnvFile: Equatable {
 public struct ApplicationRecipe: Codable, Equatable {
     public struct File: Codable, Equatable { public let name, sha256: String }
     public static let maximumFiles = 3
-    public let os: GuestKind
+    public let os: Platform
     public let name: String             // llama.cpp
     public let revision: String?        // b13499-r1; nil for a folder outside a catalog
-    public let catalogPath: String?     // apps/ubuntu/llama.cpp/b13499-r1
+    public let catalogPath: String?     // apps/linux/llama.cpp/b13499-r1
     public let catalogCommit: String?
     public let files: [File]            // sorted by name
     public let defaults: String?        // the text of .env.example
@@ -79,7 +79,7 @@ public struct ApplicationRecipe: Codable, Equatable {
     public var id: String { revision.map { "\(name)/\($0)" } ?? name }
     public var defaultsFile: EnvFile? { defaults.map(EnvFile.init(text:)) }
 
-    public static func load(folder: URL, os: GuestKind, name: String? = nil, revision: String? = nil, catalogPath: String? = nil, catalogCommit: String? = nil) throws -> ApplicationRecipe {
+    public static func load(folder: URL, os: Platform, name: String? = nil, revision: String? = nil, catalogPath: String? = nil, catalogCommit: String? = nil) throws -> ApplicationRecipe {
         let folder = folder.standardizedFileURL
         guard Files.isDirectory(folder) else { throw UTMError(.missingData, "no application folder at \(folder.path)") }
         let entries = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
@@ -95,7 +95,7 @@ public struct ApplicationRecipe: Codable, Equatable {
         let defaults = Files.text(folder.appendingPathComponent(".env.example"))
         // The interface metadata is not a setting: it is declared for clients and never overridden.
         var declared = defaults.map { EnvFile(text: $0).keys.filter { !InterfaceDeclaration.isMetadata($0) } } ?? []
-        if os == .ubuntu, let compose = Files.text(folder.appendingPathComponent("compose.yaml")) {
+        if os == .linux, let compose = Files.text(folder.appendingPathComponent("compose.yaml")) {
             for v in ApplicationRecipe.interpolated(compose) where !declared.contains(v) { declared.append(v) }
         }
         return ApplicationRecipe(os: os, name: name ?? folder.lastPathComponent, revision: revision, catalogPath: catalogPath, catalogCommit: catalogCommit,
@@ -140,56 +140,55 @@ public struct CatalogSnapshot {
             throw UTMError(.missingData, "\(root.path) is not a recipe catalog: it has no base-image/ and apps/")
         }
     }
-    /// Apple's restore image and the builder of one macOS base, as `base-image/macos/sources` pins them.
-    public struct MacOSSource: Codable, Equatable {
-        public let build, version, url, sha256, builder, builder_commit: String
-        enum CodingKeys: String, CodingKey, CaseIterable { case build, version, url, sha256, builder, builder_commit }
-        public init(from decoder: Decoder) throws {
-            let c = try Strict.container(decoder, CodingKeys.self, "a macOS source")
-            build = try c.decode(String.self, forKey: .build); version = try c.decode(String.self, forKey: .version); url = try c.decode(String.self, forKey: .url)
-            sha256 = try c.decode(String.self, forKey: .sha256); builder = try c.decode(String.self, forKey: .builder); builder_commit = try c.decode(String.self, forKey: .builder_commit)
-        }
+    /// The official source of one base, as `base-image/<os>/sources` pins it: one TOML table for each base, keyed
+    /// `"<release>-<arch>-r<N>"`, with the publisher's build, the address and the one digest of its distribution.
+    public struct Source: Equatable {
+        public let os: GuestKind
+        public let key, build, url, digest: String
+        public var release: String { String(key.split(separator: "-")[0]) }
+        public var revision: String { String(key.split(separator: "-")[2]) }
     }
     func text(_ path: String) throws -> String {
         guard let t = Files.text(root.appendingPathComponent(path)) else { throw UTMError(.missingData, "the catalog has no \(path)") }
         return t
     }
-    public func macosSources() throws -> [String: MacOSSource] {
-        guard Files.exists(root.appendingPathComponent("base-image/macos/sources")) else { return [:] }
-        do { return try TOMLDecoder(isLenient: false).decode([String: MacOSSource].self, from: Data(try text("base-image/macos/sources").utf8)) }
-        catch { throw UTMError(.invalidInput, "base-image/macos/sources is not understood: \(error)") }
-    }
-    /// The published line format: `<release>-arm64-r<N>=<serial> <url> sha256:<digest>`.
-    func ubuntuSources() throws -> [(key: String, serial: String, url: String, sha256: String)] {
-        guard Files.exists(root.appendingPathComponent("base-image/ubuntu/sources")) else { return [] }
-        return try text("base-image/ubuntu/sources").split(separator: "\n").filter { !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { line in
-            let halves = line.split(separator: "=", maxSplits: 1).map(String.init)
-            let f = halves.count == 2 ? halves[1].split(separator: " ").map(String.init) : []
-            guard f.count == 3, f[2].hasPrefix("sha256:"), Names.sha256(String(f[2].dropFirst(7))), f[1].hasPrefix("https://") else {
-                throw UTMError(.invalidInput, "base-image/ubuntu/sources has a line that is not <release>-arm64-r<N>=<serial> <url> sha256:<digest>: \(line)")
-            }
-            return (halves[0], f[0], f[1], String(f[2].dropFirst(7)))
+    /// The file each kind of base keeps in its revision folder, and nothing else.
+    public static func inputName(_ os: GuestKind) -> String { os.isLinux ? "cloud-init.yaml" : "build.toml" }
+    public func input(_ pin: BasePin) -> URL { root.appendingPathComponent("base-image/\(pin.os.rawValue)/\(pin.release)/\(pin.revision)/\(CatalogSnapshot.inputName(pin.os))") }
+
+    /// The pinned sources of one guest. A file that is not understood, a key of another form, a missing or
+    /// conflicting digest and a second record of the same base are errors, never an empty list.
+    public func sources(_ os: GuestKind) throws -> [Source] {
+        let path = "base-image/\(os.rawValue)/sources"
+        guard Files.exists(root.appendingPathComponent(path)) else { return [] }
+        func bad(_ why: String) -> UTMError { UTMError(.invalidInput, "\(path): \(why)") }
+        let table: [String: [String: String]]
+        do { table = try TOMLDecoder(isLenient: false).decode([String: [String: String]].self, from: Data(try text(path).utf8)) }
+        catch { throw bad("it is not a TOML file of [\"<release>-<arch>-r<N>\"] tables with string values: \(error)") }
+        let wanted = os.sourceDigest, other = wanted == "sha256" ? "sha512" : "sha256"
+        return try table.sorted { $0.key < $1.key }.map { key, values in
+            let f = key.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 3, f[0].range(of: "^[0-9]+(\\.[0-9]+)?\\z", options: .regularExpression) != nil, f[1] == "arm64", Names.revision(f[2]) else { throw bad("[\"\(key)\"] is not named <release>-arm64-r<N>") }
+            let allowed: Set<String> = ["build", "url", wanted]
+            if values[other] != nil { throw bad("[\"\(key)\"] has \(other); a \(os.rawValue) source is pinned by \(wanted) alone") }
+            if let extra = values.keys.sorted().first(where: { !allowed.contains($0) }) { throw bad("[\"\(key)\"] has the key \(extra); a source record holds build, url and \(wanted) and nothing else") }
+            guard let build = values["build"], !build.isEmpty, let url = values["url"], url.hasPrefix("https://"), let digest = values[wanted] else { throw bad("[\"\(key)\"] needs build, an https url and \(wanted)") }
+            guard wanted == "sha512" ? Names.sha512(digest) : Names.sha256(digest) else { throw bad("[\"\(key)\"] has a \(wanted) of the wrong form") }
+            return Source(os: os, key: key, build: build, url: url, digest: digest)
         }
     }
     /// Every base the catalog pins, each with the digests the catalog holds for it.
     public func bases() throws -> [BasePin] {
         var out: [BasePin] = []
-        for s in try ubuntuSources() {
-            var pin = try BasePin(id: "ubuntu-\(s.key)")
-            pin.sourceSHA256 = s.sha256
-            let cloudInit = root.appendingPathComponent("base-image/ubuntu/\(pin.release)/\(pin.revision)/cloud-init.yaml")
-            guard Files.exists(cloudInit) else { throw UTMError(.missingData, "the catalog pins \(pin.id) but has no \(pin.release)/\(pin.revision)/cloud-init.yaml for it") }
-            pin.cloudInitSHA256 = try Digest.sha256(cloudInit)
-            out.append(pin)
-        }
-        for (key, s) in try macosSources().sorted(by: { $0.key < $1.key }) {
-            var pin = try BasePin(id: "macos-\(key)")
-            guard Names.sha256(s.sha256), Names.commit(s.builder_commit) else { throw UTMError(.invalidInput, "base-image/macos/sources: [\(key)] has a digest or commit of the wrong form") }
-            pin.restoreBuild = s.build; pin.restoreSHA256 = s.sha256; pin.builderCommit = s.builder_commit
-            let config = root.appendingPathComponent("base-image/macos/\(pin.release)/\(pin.revision)/build.toml")
-            guard Files.exists(config) else { throw UTMError(.missingData, "the catalog pins \(pin.id) but has no \(pin.release)/\(pin.revision)/build.toml for it") }
-            pin.buildConfigSHA256 = try Digest.sha256(config)
-            out.append(pin)
+        for os in GuestKind.allCases {
+            for s in try sources(os) {
+                var pin = try BasePin(id: "\(os.rawValue)-\(s.key)")
+                let file = input(pin)
+                guard Files.exists(file) else { throw UTMError(.missingData, "the catalog pins \(pin.id) but has no \(pin.release)/\(pin.revision)/\(CatalogSnapshot.inputName(os)) for it") }
+                if os.isLinux { pin.sourceDigest = s.digest; pin.cloudInitSHA256 = try Digest.sha256(file) }
+                else { pin.restoreBuild = s.build; pin.restoreSHA256 = s.digest; pin.buildConfigSHA256 = try Digest.sha256(file) }
+                out.append(pin)
+            }
         }
         return out
     }
@@ -199,41 +198,20 @@ public struct CatalogSnapshot {
         }
         return pin
     }
-    /// The build inputs of a macOS base: the restore image and the configuration file handed to the builder.
-    public func macosBuildInputs(_ id: String) throws -> (source: MacOSSource, config: URL) {
-        let pin = try base(id)
-        guard pin.os == .macos, let s = try macosSources()["\(pin.release)-\(pin.arch)-\(pin.revision)"] else { throw UTMError(.incompatible, "\(id) is not a macOS base of the catalog") }
-        return (s, root.appendingPathComponent("base-image/macos/\(pin.release)/\(pin.revision)/build.toml"))
-    }
-    /// The build of one macOS base as the catalog pins it: the restore image, the configuration file and the one
-    /// builder commit whose product the catalog's pins describe.
+    /// The build of one base as the catalog pins it: the official source and the one input file. The values are
+    /// handed to the builder as they are; the builder itself reads no catalog.
     public struct PinnedBuild: Equatable {
-        public let base: String, revision: String
-        public let source: MacOSSource
-        public let config: URL
-        /// The checkout that builds must be the pinned builder, without local changes. Any other would produce
-        /// a base that the catalog's pins do not match.
-        public func require(checkout: BuilderRevision) throws {
-            guard checkout.commit == source.builder_commit, checkout.uncommitted == 0 else {
-                let found = checkout.commit.map { "this checkout is at \($0)\((checkout.uncommitted ?? 0) > 0 ? " with uncommitted changes" : "")" } ?? "this is not a Git checkout"
-                throw UTMError(.incompatible, "the catalog pins \(base) to the builder at \(source.builder_commit); \(found). Nothing was started. Build it with the pinned builder:\n\(commands(output: nil).joined(separator: "\n"))")
-            }
-        }
-        /// The commands that build this base with the pinned builder, which takes its inputs as explicit values.
-        public func commands(output: String?) -> [String] {
-            let short = String(source.builder_commit.prefix(7))
-            // Every value is one argument for the shell that runs the line, whatever it contains.
-            func q(_ v: String) -> String { v.range(of: "^[A-Za-z0-9_@%+=:,./-]+\\z", options: .regularExpression) != nil ? v : ShellQuote.quote(v) }
-            return ["  git clone \(q(source.builder)) utm-cli-\(short) && cd utm-cli-\(short) && git checkout \(q(source.builder_commit)) && swift build -c release",
-                    "  .build/release/utm-cli build macos --restore-url \(q(source.url)) --build \(q(source.build)) --sha256 \(q(source.sha256)) --config \(q(config.path)) --revision \(q(revision)) --output \(output.map(q) ?? "<folder>")"]
-        }
+        public let base: BasePin
+        public let source: Source
+        public let input: URL
     }
     public func pinnedBuild(_ id: String) throws -> PinnedBuild {
-        let inputs = try macosBuildInputs(id)
-        return PinnedBuild(base: id, revision: try BasePin(id: id).revision, source: inputs.source, config: inputs.config)
+        let pin = try base(id)
+        guard let s = try sources(pin.os).first(where: { $0.key == "\(pin.release)-\(pin.arch)-\(pin.revision)" }) else { throw UTMError(.missingData, "the catalog has no source for \(id)") }
+        return PinnedBuild(base: pin, source: s, input: input(pin))
     }
     /// Every application revision of one guest, sorted by path.
-    public func applications(os: GuestKind) throws -> [ApplicationRecipe] {
+    public func applications(os: Platform) throws -> [ApplicationRecipe] {
         let apps = root.appendingPathComponent("apps/\(os.rawValue)")
         guard Files.isDirectory(apps) else { return [] }
         var out: [ApplicationRecipe] = []
@@ -246,7 +224,7 @@ public struct CatalogSnapshot {
         return out
     }
     /// One exact application revision, named `<application>/<revision>`.
-    public func application(os: GuestKind, id: String) throws -> ApplicationRecipe {
+    public func application(os: Platform, id: String) throws -> ApplicationRecipe {
         let all = try applications(os: os)
         guard let found = all.first(where: { $0.id == id }) else {
             throw UTMError(.missingData, "the catalog has no application \(id) for \(os.rawValue); it has \(all.map(\.id).joined(separator: ", "))")

@@ -78,19 +78,69 @@ public extension VMAdapter {
     }
 }
 
-/// The two guests. What differs between them on the host is here and in the code that switches on it.
+/// What a Linux build and the check of a Linux archive need beyond running instances: a QEMU machine made from
+/// a prepared disk, a program run through the guest agent, the machine's configuration as stock UTM holds it,
+/// UTM's own Clone, and the export of the finished machine.
+public protocol LinuxBuildAdapter: VMAdapter {
+    func export(_ id: String, to bundle: URL) throws
+    /// A new QEMU machine for aarch64 with hardware virtualization and UEFI: two VirtIO drives (the disk, then the
+    /// seed), one emulated network adapter with the guest's SSH port forwarded to this Mac's loopback address,
+    /// and a virtio-gpu-gl display.
+    func createLinux(name: String, memoryMiB: Int, cpuCores: Int, disk: URL, seed: URL, sshPort: Int) throws -> String
+    /// Runs one program in the guest through the QEMU guest agent and waits for it, at most `timeout` seconds.
+    func guestRun(_ id: String, _ executable: String, _ arguments: [String], timeout: Int) throws -> (status: Int32?, output: String)
+    /// What becomes the base: the first drive only, no port forward, the final name.
+    func finalize(_ id: String, name: String) throws
+    /// The machine's settings as key and value: name, architecture, memory_mib, cpu_cores, uefi, hypervisor,
+    /// display, network_mode, mac_address, port_forwards, drives.
+    func describe(_ id: String) throws -> [String: String]
+    /// UTM's own Clone of a stopped machine. The caller finds the new machine by comparing listings.
+    func duplicate(_ id: String) throws
+    /// The hardware address of every network adapter, in adapter order.
+    func macs(_ id: String) throws -> [String]
+    func setMAC(_ id: String, adapter: Int, to address: String) throws
+    /// What makes a clone an instance: its name, the address of its first adapter, its SSH forward and its
+    /// first-boot seed as a second drive.
+    func personalize(_ id: String, name: String, mac: String, sshPort: Int, seed: URL) throws
+}
+
+/// The platform an application is written for. Ubuntu and Debian share the Linux applications.
+public enum Platform: String, Codable, CaseIterable, Sendable {
+    case linux, macos
+    /// A record written before the Linux applications were shared names the platform "ubuntu".
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "linux", "ubuntu", "debian": self = .linux
+        case "macos": self = .macos
+        default: throw UTMError(.invalidInput, "an application platform is linux or macos: \(raw)")
+        }
+    }
+    /// The `Backend` of a bundle's configuration.
+    public var bundleBackend: String { self == .linux ? "QEMU" : "Apple" }
+    /// The declaration an application of this platform starts from.
+    public var applicationFile: String { self == .linux ? "compose.yaml" : "mise.toml" }
+    /// What runs an application on this platform.
+    public var runtime: String { self == .linux ? "Docker Compose" : "mise" }
+    public static func of(bundleBackend: String) -> Platform? { allCases.first { $0.bundleBackend == bundleBackend } }
+}
+
+/// The three guests. What differs between them on the host is here and in the code that switches on it.
 public enum GuestKind: String, Codable, CaseIterable, Sendable {
-    case ubuntu, macos
-    /// The account every instance has. Its owner is an administrator of the guest.
-    public var login: String { self == .ubuntu ? "ubuntu" : "vmuser" }
+    case ubuntu, debian, macos
+    public var isLinux: Bool { self != .macos }
+    public var platform: Platform { isLinux ? .linux : .macos }
+    /// The account of every new instance. Its owner is an administrator of the guest.
+    public static let login = "vmuser"
+    /// The account of an instance whose record names none: one made before every guest used the same name.
+    public var earlierLogin: String { isLinux ? "ubuntu" : GuestKind.login }
     /// The `Backend` of the bundle's configuration.
-    public var bundleBackend: String { self == .ubuntu ? "QEMU" : "Apple" }
+    public var bundleBackend: String { platform.bundleBackend }
     /// The GPU path this kind of guest offers a workload. Whether a workload used it is observed apart from
     /// this, in a benchmark's `backend`.
-    public var computeBackend: String { self == .ubuntu ? "vulkan-venus" : "metal-shim" }
-    /// The declaration an application of this guest starts from.
-    public var applicationFile: String { self == .ubuntu ? "compose.yaml" : "mise.toml" }
-    /// What runs an application in this kind of guest.
-    public var runtime: String { self == .ubuntu ? "Docker Compose" : "mise" }
-    public static func of(bundleBackend: String) -> GuestKind? { allCases.first { $0.bundleBackend == bundleBackend } }
+    public var computeBackend: String { isLinux ? "vulkan-venus" : "metal-shim" }
+    public var applicationFile: String { platform.applicationFile }
+    public var runtime: String { platform.runtime }
+    /// The algorithm of the one digest a base's source is pinned by.
+    public var sourceDigest: String { self == .debian ? "sha512" : "sha256" }
 }

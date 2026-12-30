@@ -2,11 +2,11 @@ import Foundation
 import UTMCore
 
 /// What this program reads from the network: the recipe catalog at one exact commit and the files of a published
-/// Ubuntu release. Both are public and need no account. Everything is kept in the cache and compared again on use.
+/// Linux release. Both are public and need no account. Everything is kept in the cache and compared again on use.
 struct Published {
     static let repository = "romancone/utm-recipes"
     /// The catalog this version was tested with. `--catalog-commit` names another, `--catalog` a local folder.
-    static let catalogCommit = "76d5e9ec121260059a44671c142d76eeff386337"
+    static let catalogCommit = "051db459cb285dc429fe9b29ab8ce007e3db3002"
     let runner: CommandRunner
     let data: DataRoot
     let progress: (String) -> Void
@@ -43,9 +43,10 @@ struct Published {
     }
     func releaseURL(_ pin: BasePin, _ file: String) -> String { "https://github.com/\(Published.repository)/releases/download/\(pin.id)/\(file)" }
 
-    /// The published Ubuntu base of that name, ready to clone from: found in the data root, or downloaded,
+    /// The published Linux base of that name, ready to clone from: found in the data root, or downloaded,
     /// compared with its manifest and the catalog's pins before one byte is extracted, and extracted read-only.
-    func ubuntuBase(_ pin: BasePin, verifier: ArtifactVerifier) throws -> VerifiedBase {
+    /// Only the exact release of that base is taken: when it is missing or does not match, nothing else stands in.
+    func linuxBase(_ pin: BasePin, verifier: ArtifactVerifier) throws -> VerifiedBase {
         let family = data.root.appendingPathComponent("images/\(pin.family)")
         for entry in ((try? FileManager.default.contentsOfDirectory(atPath: family.path)) ?? []).sorted() where entry.hasPrefix("\(pin.revision)-") {
             let bundle = family.appendingPathComponent(entry).appendingPathComponent("\(pin.id).utm")
@@ -55,15 +56,19 @@ struct Published {
         let incoming = data.cache.appendingPathComponent("releases/\(pin.id)")
         try Files.makeDirectory(incoming, mode: 0o755)
         let manifest = incoming.appendingPathComponent("\(pin.id).manifest.json"), zip = incoming.appendingPathComponent("\(pin.id)-utm.zip")
-        try download(releaseURL(pin, manifest.lastPathComponent), to: manifest, what: "the release manifest of \(pin.id)", timeout: 120)
-        try download(releaseURL(pin, zip.lastPathComponent), to: zip, what: "the archive of \(pin.id)", timeout: 6 * 3600)
-        progress("verifying the archive before extraction")
+        do { try download(releaseURL(pin, manifest.lastPathComponent), to: manifest, what: "the release manifest of \(pin.id)", timeout: 120) }
+        catch { throw UTMError(.missingData, "\(pin.id) has no published release to download (\(error)). Build it on this Mac: utm-cli build --base \(pin.id) --output <folder>, then name its bundle with --base <bundle.utm>") }
         let checked: ArtifactVerifier.ArchiveCheck
-        do { checked = try verifier.verifyArchive(zip, manifest: manifest, pin: pin) }
-        catch let e as UTMError where e.kind == .digestMismatch {
+        do {
+            // The manifest already says whether this release is the pinned one: the archive is downloaded only then.
+            try verifier.checkManifest(manifest, pin: pin)
+            try download(releaseURL(pin, zip.lastPathComponent), to: zip, what: "the archive of \(pin.id)", timeout: 6 * 3600)
+            progress("verifying the archive before extraction")
+            checked = try verifier.verifyArchive(zip, manifest: manifest, pin: pin)
+        } catch let e as UTMError where e.kind == .digestMismatch {
             // Bytes that are not the published ones are not kept, so the next run downloads again.
             try? FileManager.default.removeItem(at: zip); try? FileManager.default.removeItem(at: manifest)
-            throw UTMError(.digestMismatch, "\(e.message). The downloaded files were removed")
+            throw UTMError(.digestMismatch, "\(e.message). The downloaded files were removed. The published release of \(pin.id) is not what this catalog pins, and nothing else stands in for it. Build the base on this Mac: utm-cli build --base \(pin.id) --output <folder>, then name its bundle with --base <bundle.utm>")
         }
         progress("archive SHA-256 \(checked.archiveSHA256); extracting")
         let base = try verifier.extract(zip, checked: checked, pin: pin, into: releaseFolder(pin, archiveSHA256: checked.archiveSHA256))

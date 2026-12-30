@@ -232,7 +232,7 @@ public enum AccessPolicy {
     /// no password, no command that runs on their side.
     public static func profile(_ p: Profile) -> [String: String] {
         let n = p.grant.instance, control = "utm-endpoint-\(n)", guest = "utm-guest-\(n)"
-        let desktop = p.guest == .ubuntu ? (port: 3389, what: "an RDP client at 127.0.0.1:13389") : (port: 5900, what: "vnc://127.0.0.1:15900 (Screen Sharing)")
+        let desktop = p.guest.isLinux ? (port: 3389, what: "an RDP client at 127.0.0.1:13389") : (port: 5900, what: "vnc://127.0.0.1:15900 (Screen Sharing)")
         // One forward for each distinct guest port of the application, to the same number on the client.
         var ports: [Int] = []
         for i in p.interfaces where !ports.contains(i.guestPort) { ports.append(i.guestPort) }
@@ -386,7 +386,7 @@ extension CopyManager: InstanceControl {
         // A grant is written only into the machine it names: another machine of the same name gets no entry.
         let grant = grant.flatMap { $0.instance == name && $0.instanceID.lowercased() == r.id.lowercased() ? $0 : nil }
         // An Ubuntu guest keeps the list in its account; a macOS guest in a root-owned file its SSH server names.
-        let script = GuestKeyList.script(file: r.kind == .ubuntu ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys", rootOwned: r.kind == .macos)
+        let script = GuestKeyList.script(file: r.kind.isLinux ? ".ssh/authorized_keys" : "/var/db/utm-base/authorized_keys", rootOwned: r.kind == .macos)
         // The script arrives on standard input and the key as two plain words, so nothing is quoted twice.
         let words = grant.map { ShellQuote.join($0.key.split(separator: " ").prefix(2).map(String.init)) } ?? ""
         switch s.run("sh -s -- \(words)", input: Data(script.utf8), timeout: 30) {

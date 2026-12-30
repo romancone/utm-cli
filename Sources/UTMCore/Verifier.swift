@@ -203,6 +203,16 @@ public final class Verifier {
               observed: remote("ioreg -n Root -d1 -a | plutil -extract IOConsoleUsers.0.CGSSessionScreenIsLocked raw -o - - 2>/dev/null | grep -qx true && echo locked || echo unlocked"))
         check(name, "pinned mise and uv", expected: "\(manifest.config.tools.mise.version) \(manifest.config.tools.uv.version)",
               observed: remote("echo $(mise --version 2>/dev/null | cut -d ' ' -f 1) $(uv --version | cut -d ' ' -f 2)"))
+        // The shared workspace as a sealed base hands it to a copy: installed, off, and with nothing of a session.
+        if let workspace = manifest.workspace {
+            let status = CopyManager.fields(remote("\(CopyManager.workspaceHelper) status"))
+            check(name, "workspace: installed at the base's version and off", expected: "cli inactive \(workspace.jupyterlab)", observed: "\(status["mode"] ?? "?") \(status["service"] ?? "?") \(status["jupyterlab"] ?? "?")")
+            check(name, "workspace: its LaunchAgent is disabled before anyone enabled it", expected: "disabled",
+                  observed: remote("launchctl print-disabled gui/$(id -u) | grep -q '\"org.utm.base.workspace\" => disabled' && echo disabled || echo enabled"))
+            check(name, "workspace: no token, session, notebook or log of an earlier session", expected: "0",
+                  observed: remote("ls -d ~/.config/utm-workspace ~/Library/Jupyter ~/.jupyter ~/.ipython ~/workspace ~/Library/Logs/utm-workspace.log 2>/dev/null | wc -l | tr -d ' '"))
+            check(name, "workspace: nothing listens on its port", expected: "closed", observed: remote("nc -z -G 2 127.0.0.1 \(CopyManager.workspaceGuestPort) >/dev/null 2>&1 && echo open || echo closed"))
+        }
         // Nothing shared with any earlier copy of this run, the removed one it replaces included.
         for p in earlier {
             let than = p.name == copy ? "the removed copy it replaces" : "copy \(p.name)"
@@ -273,7 +283,8 @@ public final class Verifier {
             let on = (try? copies.setScreenSharing(copy, on: true))?.line ?? "failed"
             save("screen-sharing-on", on)
             check(name, "Screen Sharing switched on over SSH", expected: "screen_sharing=enabled service=loaded", observed: on.split(separator: " ").prefix(2).joined(separator: " "))
-            if !manifest.manual_actions.isEmpty {
+            // A base whose build did the Screen Sharing step, by a person or with the owner's authorization, hands the permission to its copies.
+            if manifest.guest.screen_sharing.hasPrefix("permission granted") {
                 check(name, "Screen Sharing permission from the build is in the copy", expected: "permission=granted", observed: on.split(separator: " ").first { $0.hasPrefix("permission=") }.map(String.init) ?? "")
             }
             check(name, "Screen Sharing answers in the guest, not from the Mac", expected: "open closed", observed: listening(remote, at: address))

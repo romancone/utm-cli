@@ -27,7 +27,7 @@ random_password() { # <account>: a random value that is never written down, set 
 # Phase 2 appends one "sealed <item>" line to the record after each step that succeeded, and "seal=complete" after
 # the last. The first step that fails ends it with "seal=failed". The guest shuts down either way; the builder reads
 # the record from the exported disk and accepts only a complete one.
-SEAL_ITEMS="account-password helper-password helper-closed ssh-closed build-access autologin-password build-state identity logs"
+SEAL_ITEMS="account-password helper-password helper-closed ssh-closed build-access autologin-password build-state workspace identity logs"
 did() { echo "sealed $1" >> "$SEAL_LOG"; }
 fail() { echo "seal=failed: $1" >> "$SEAL_LOG"; chmod 0644 "$SEAL_LOG"; shutdown -h now; exit 1; }
 phase2() {
@@ -73,6 +73,15 @@ phase2() {
     && rm -f "$STATE/instance" "$STATE/authorized_keys" "$STATE/credential" "$STATE/rejected" "$STATE/screen-sharing" \
     || fail "build state could not be removed"
   did build-state
+  # The workspace: JupyterLab and its LaunchAgent stay, disabled. Nothing of a session may be in the base: no token,
+  # cookie secret, connection file, trust key, history, notebook, checkpoint or log.
+  rm -rf "/Users/$U/.config/utm-workspace" "/Users/$U/Library/Jupyter" "/Users/$U/.jupyter" "/Users/$U/.ipython" "/Users/$U/workspace" \
+    "/Users/$U/Library/Logs/utm-workspace.log" "/Users/$U/.python_history" \
+    && [ -x /usr/local/lib/utm-base/workspace/tools/jupyterlab/bin/jupyter-lab ] \
+    && [ "$(/usr/libexec/PlistBuddy -c 'Print :org.utm.base.workspace' "/var/db/com.apple.xpc.launchd/disabled.$(id -u "$U").plist" 2>/dev/null)" = true ] \
+    && [ -z "$(find "/Users/$U" -xdev \( -name '*.ipynb' -o -name .ipynb_checkpoints -o -name jupyter_cookie_secret -o -name notebook_secret \) -print -quit 2>/dev/null)" ] \
+    || fail "the workspace is enabled or has session state"
+  did workspace
   rm -f /var/db/dhcpclient/leases/*
   scutil --set ComputerName utm-base && scutil --set LocalHostName utm-base && scutil --set HostName utm-base || fail "the host name could not be reset"
   did identity
@@ -103,6 +112,10 @@ ROOT_OWNED=$(find "/Users/$U" -xdev -user root ! -path "*/Library/Group Containe
 pkill -x "System Settings" || true
 rm -rf "/Users/$U/Library/Saved Application State"
 
+# The workspace is off before the session ends, and stays disabled in every copy.
+launchctl bootout "gui/$(id -u "$U")/org.utm.base.workspace" 2>/dev/null || true
+launchctl disable "gui/$(id -u "$U")/org.utm.base.workspace" || { echo 'seal=failed: the workspace LaunchAgent could not be disabled' >&2; exit 1; }
+
 # Screen Sharing: the permission granted at the build console stays; the switch is off in every copy until its
 # owner switches it on.
 "$LIB/utm-base-desktop" disable > /dev/null
@@ -126,6 +139,7 @@ install -d -o root -g wheel -m 0755 "$STATE"
   echo "secure_token: $U=$(st "$U") $H=$(st "$H")"
   echo "locked_after_autologin=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked) sleep=$(pmset -g | awk '$1=="sleep"{print $2}') displaysleep=$(pmset -g | awk '$1=="displaysleep"{print $2}')"
   echo "mise=$(/usr/local/bin/mise --version 2>/dev/null | cut -d ' ' -f 1) uv=$(/usr/local/bin/uv --version | cut -d ' ' -f 2)"
+  echo "workspace: jupyterlab=$(/usr/local/lib/utm-base/workspace/tools/jupyterlab/bin/jupyter-lab --version) agent=$(/usr/libexec/PlistBuddy -c 'Print :org.utm.base.workspace' "/var/db/com.apple.xpc.launchd/disabled.$(id -u "$U").plist" 2>/dev/null | sed 's/true/disabled/')"
   echo "metal_shim=$(shasum -a 256 /usr/local/lib/utm-base/metal-shim/LumeMetalCapabilities-arm64.dylib | cut -d ' ' -f 1)"
 } > "$SEAL_LOG"
 cat "$SEAL_LOG"

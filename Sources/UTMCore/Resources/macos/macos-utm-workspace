@@ -1,0 +1,74 @@
+#!/bin/sh
+# utm-workspace: the Web mode of one macOS instance. Off is the CLI mode: SSH and the application, no JupyterLab.
+#   utm-workspace on | off | status   switch the mode or print it; the mode survives restarts
+#   utm-workspace token               print this instance's token (made on the first `on`, kept in a 0600 file)
+#   utm-workspace kernel <name> --python <interpreter>
+#                                     a kernel of an environment in the guest, for example an application's own
+#   utm-workspace run                 what the LaunchAgent runs
+# JupyterLab listens on 127.0.0.1:8888 of the guest and is reached through an SSH forward. Its own environment is
+# /usr/local/lib/utm-base/workspace; a kernel gets ipykernel in a folder of its own, appended to the interpreter's
+# path, so nothing is installed into an application's environment. The LaunchAgent is in every base, disabled.
+set -eu
+PORT=8888
+IPYKERNEL=${IPYKERNEL_VERSION:-7.4.0}
+WS=/usr/local/lib/utm-base/workspace
+lab=$WS/tools/jupyterlab/bin/jupyter-lab
+conf=$HOME/.config/utm-workspace
+data=$HOME/.local/share/utm-workspace
+files=$HOME/workspace
+kernels=$HOME/Library/Jupyter/kernels
+label=org.utm.base.workspace
+domain="gui/$(id -u)"
+PATH=$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+launcher='import sys; sys.path.append(sys.argv.pop(1)); from ipykernel.kernelapp import launch_new_instance; launch_new_instance()'
+
+# The token is made once. Two callers at the same moment get the same one: each writes its own file and only the
+# first is given the name.
+token() {
+  [ -s "$conf/token" ] && return 0
+  mkdir -p "$conf"
+  t=$(umask 077; mktemp "$conf/.token.XXXXXX")
+  od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$t"
+  ln "$t" "$conf/token" 2>/dev/null || true
+  rm -f "$t"
+  [ -s "$conf/token" ]
+}
+disabled() { launchctl print-disabled "$domain" 2>/dev/null | grep -q "\"$label\" => disabled"; }
+loaded() { launchctl print "$domain/$label" >/dev/null 2>&1; }
+
+case ${1:-status} in
+run)
+  token; mkdir -p "$files" "$HOME/Library/Logs"
+  JUPYTER_TOKEN=$(cat "$conf/token"); export JUPYTER_TOKEN
+  exec "$lab" --no-browser --ServerApp.ip=127.0.0.1 --ServerApp.port="$PORT" --ServerApp.port_retries=0 --ServerApp.root_dir="$files" >> "$HOME/Library/Logs/utm-workspace.log" 2>&1 ;;
+on)
+  token; mkdir -p "$files"
+  launchctl enable "$domain/$label"
+  loaded || launchctl bootstrap "$domain" /Library/LaunchAgents/$label.plist
+  echo "mode=web" ;;
+off)
+  launchctl bootout "$domain/$label" 2>/dev/null || true
+  launchctl disable "$domain/$label"
+  # bootout returns before the service has ended.
+  for i in 1 2 3 4 5 6 7 8 9 10; do loaded || break; sleep 1; done
+  ! loaded || { echo "the workspace service is still loaded" >&2; exit 1; }
+  echo "mode=cli" ;;
+status)
+  disabled && m=cli || m=web
+  loaded && s=active || s=inactive
+  echo "mode=$m service=$s port=$PORT jupyterlab=$("$lab" --version 2>/dev/null) files=$files" ;;
+token) token; cat "$conf/token"; echo ;;
+kernel)
+  name=${2:-}; python=${4:-}
+  case $name in ''|.|..|*[!a-z0-9._-]*) echo "a kernel name has lower-case letters, digits, dots, hyphens and underscores: $name" >&2; exit 2 ;; esac
+  [ "${3:-}" = --python ] && [ -n "$python" ] || { sed -n '2,7p' "$0"; exit 2; }
+  case $python in /*) ;; *) echo "name the interpreter by its full path: $python" >&2; exit 2 ;; esac
+  [ -x "$python" ] || { echo "no interpreter at $python" >&2; exit 1; }
+  overlay=$data/overlay/$name; mkdir -p "$overlay" "$kernels/$name"
+  uv pip install -q --python "$python" --target "$overlay" "ipykernel==$IPYKERNEL"
+  { printf '{"display_name": "%s", "language": "python", "interrupt_mode": "message", "argv": [' "$name"; sep=
+    for a in "$python" -c "$launcher" "$overlay" -f '{connection_file}'; do printf '%s"%s"' "$sep" "$(printf '%s' "$a" | sed 's/\\/\\\\/g; s/"/\\"/g')"; sep=', '; done; printf ']}\n'; } > "$kernels/$name/kernel.json"
+  echo "kernel $name registered" ;;
+*) sed -n '2,7p' "$0"; exit 2 ;;
+esac

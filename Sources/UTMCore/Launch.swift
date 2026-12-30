@@ -192,9 +192,17 @@ public struct Compatibility: Equatable, Codable {
             if application.id != self.application { out.append("the application is \(application.id)") }
             if Dictionary(uniqueKeysWithValues: application.files.map { ($0.name, $0.sha256) }) != applicationFiles { out.append("the files of \(application.id) are not the tested ones") }
             if base.pin.id != self.base { out.append("the base is \(base.pin.id)") }
-            let mine = base.pin.inputs
+            // The builder of a Linux base is in the record of its verification or build, not in its pin: the pin is
+            // part of what identifies the instances made from the base, and stays as those were made with it.
+            var mine = base.pin.inputs
+            if mine["builder_commit"] == nil, let builder = base.builderCommit { mine["builder_commit"] = builder }
             // A record that leaves an input out has not shown that input to be the same: it is no exact match.
             for k in BasePin.requiredInputs(base.guest) where baseInputs[k] == nil { out.append("the record does not name the \(k) of the base it was run on") }
+            // A published archive is one build of its inputs, and another build of them is another archive. A run
+            // counts for it only when the record names that build: its archive and its builder.
+            if base.origin == .downloadedArchive {
+                for k in ["archive_sha256", "builder_commit"] where baseInputs[k] == nil { out.append("the record does not name the \(k) of the published build") }
+            }
             for (k, v) in baseInputs.sorted(by: { $0.key < $1.key }) where mine[k] != v { out.append(mine[k] == nil ? "the base in hand does not show its \(k)" : "the \(k) of the base differs") }
             if base.guest.runtime != runtime { out.append("the runtime is \(base.guest.runtime)") }
             if base.guest.computeBackend != backend { out.append("the guest's GPU path is \(base.guest.computeBackend)") }
@@ -209,7 +217,7 @@ public struct Compatibility: Equatable, Codable {
     public static func evaluate(base: VerifiedBase, application: ApplicationRecipe, hostArchitecture: String = Host.architecture, tested: [Tested] = []) -> Compatibility {
         let pin = base.pin, mine = tested.filter { $0.application == application.id }
         func no(_ reason: String, _ remedy: String) -> Compatibility { Compatibility(verdict: .incompatible, reason: reason, remedy: remedy, tested: mine) }
-        guard application.os == base.guest else {
+        guard application.os == base.guest.platform else {
             return no("\(application.id) is an application for \(application.os.rawValue); the base \(pin.id) is \(base.guest.rawValue)", "choose a \(application.os.rawValue) base, or the \(base.guest.rawValue) recipe of the application")
         }
         guard pin.arch == "arm64", hostArchitecture == "arm64" else {
@@ -231,13 +239,13 @@ public struct Compatibility: Equatable, Codable {
 public extension BasePin {
     /// The inputs that together say what a base of that guest was made from. A test record must name them all.
     static func requiredInputs(_ guest: GuestKind) -> [String] {
-        guest == .ubuntu ? ["source_sha256", "cloud_init_sha256"] : ["restore_build", "restore_sha256", "builder_commit", "build_config_sha256"]
+        guest.isLinux ? ["source_\(guest.sourceDigest)", "cloud_init_sha256"] : ["restore_build", "restore_sha256", "build_config_sha256"]
     }
     /// What this base was made from, as far as its pin says, by name. These are the values a test record is
     /// compared with.
     var inputs: [String: String] {
         var out: [String: String] = [:]
-        out["archive_sha256"] = archiveSHA256; out["source_sha256"] = sourceSHA256; out["cloud_init_sha256"] = cloudInitSHA256
+        out["archive_sha256"] = archiveSHA256; out["source_sha256"] = sourceSHA256; out["source_sha512"] = sourceSHA512; out["cloud_init_sha256"] = cloudInitSHA256
         out["restore_build"] = restoreBuild; out["restore_sha256"] = restoreSHA256; out["builder_commit"] = builderCommit; out["build_config_sha256"] = buildConfigSHA256
         return out
     }

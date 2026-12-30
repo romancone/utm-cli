@@ -14,17 +14,18 @@ public struct BuildRequest {
     public var diskGiB = 64, memoryMiB = 6144, cpuCores = 4
     public var publisherCheck = true
     public var screenSharing = true
-    public var sourceCommit: String?
-    /// The checkout the builder runs from: its guest assets and its Git revision.
-    public var repository: URL
+    /// The owner's explicit authorization to do the Screen Sharing step for them: the builder then switches it on
+    /// in the guest's System Settings through the adapter's console input. Off unless asked for.
+    public var automateConsent = false
+    /// The commit of the catalog the configuration comes from, when the caller knows it.
+    public var recipeCommit: String?
     /// The calling executable, which ssh starts once to be told the build password (see Askpass).
     public var executable: String
-    public init(restore: RestoreSource, configFile: URL, revision: String, output: URL, repository: URL, executable: String) {
-        self.restore = restore; self.configFile = configFile; self.revision = revision; self.output = output; self.repository = repository; self.executable = executable
+    public init(restore: RestoreSource, configFile: URL, revision: String, output: URL, executable: String) {
+        self.restore = restore; self.configFile = configFile; self.revision = revision; self.output = output; self.executable = executable
     }
     public static let release = "27"
     public var name: String { "macos-\(BuildRequest.release)-arm64-\(revision)" }
-    public var guestAssets: URL { repository.appendingPathComponent("builder/macos/guest") }
 }
 
 public struct BuildResult { public let bundle: URL, manifest: URL, treeDigest: String }
@@ -49,6 +50,8 @@ public final class BaseBuilder {
     let progress: StepLog
     /// Replaced in tests so that nothing waits in real time.
     public var sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// The console of a machine by its name, from the adapter. Without one the Screen Sharing step is a person's.
+    public var console: ((String) -> ConsoleInput)?
     public var consentWaitSeconds = 45 * 60
     public var installWaitSeconds = 30 * 60
 
@@ -69,7 +72,7 @@ public final class BaseBuilder {
         for existing in [output.appendingPathComponent("\(request.name).utm"), output.appendingPathComponent("\(request.name).manifest.json"), output.appendingPathComponent("logs")] where Files.exists(existing) {
             throw UTMError("\(existing.path) exists already; choose another --output", code: 2)
         }
-        guard Files.isDirectory(request.guestAssets) else { throw UTMError("no guest assets at \(request.guestAssets.path); run utm-cli from its checkout or pass --repository") }
+        if let c = request.recipeCommit, !Names.commit(c) { throw UTMError("--recipe-commit is a full commit, 40 hexadecimal digits", code: 2) }
         return (loaded.pins, loaded.sha256, work, output)
     }
 
@@ -88,7 +91,7 @@ public final class BaseBuilder {
             progress.step("verifying the restore image against --sha256")
             return try Digest.sha256(file)
         }
-        guard got == source.sha256 else { throw UTMError("restore image digest \(got) does not match --sha256 \(source.sha256) (\(file.path)); nothing was installed") }
+        guard got == source.sha256 else { throw UTMError(.digestMismatch, "restore image digest \(got) does not match --sha256 \(source.sha256) (\(file.path)); nothing was installed") }
         guard publisherCheck else { return (file, "equal to --sha256; Apple's restore catalog was not compared (--no-publisher-check)") }
         let list: Data
         if let catalog { list = catalog } else {
@@ -145,25 +148,19 @@ public final class BaseBuilder {
         try Files.makeDirectory(checked.work.deletingLastPathComponent())
         let workspace = try Workspace.acquire(checked.work)
         let work = workspace.directory
+        var timings: [String: Int] = [:]
+        var mark = Date()
+        func lap(_ phase: String) { timings[phase] = Int(Date().timeIntervalSince(mark)); mark = Date() }
         let image: (file: URL, check: String)
         do { image = try verifiedRestoreImage(restore, publisherCheck: request.publisherCheck) }
         catch { workspace.release(); throw error }
+        lap("source")
         progress.step("restore image: \(image.check)")
         let logs = work.url.appendingPathComponent("logs"); try Files.makeDirectory(logs)
         progress.logFile = work.url.appendingPathComponent("build.log")
-        let revision = BuilderRevision.read(repository: request.repository, runner: runner)
-        if let n = revision.uncommitted, n > 0 { progress.note("warning: the builder has \(n) uncommitted files; the manifest records that") }
-        progress.step("builder \(revision.commit ?? "(no Git checkout)"), image \(request.name), workspace \(work.url.path)")
-        var sourceCommit = request.sourceCommit
-        if sourceCommit == nil {
-            let dir = request.configFile.deletingLastPathComponent().path
-            if runner.run("/usr/bin/git", ["-C", dir, "rev-parse", "--is-inside-work-tree"]).ok {
-                guard runner.run("/usr/bin/git", ["--no-optional-locks", "-C", dir, "status", "--porcelain", "--", request.configFile.lastPathComponent]).out.isEmpty else {
-                    throw UTMError("the build configuration has uncommitted changes in its repository; commit them or pass --source-commit")
-                }
-                sourceCommit = runner.run("/usr/bin/git", ["-C", dir, "rev-parse", "HEAD"]).out
-            }
-        }
+        let identity = BuilderIdentity.current
+        if identity.clean != true { progress.note("warning: \(identity.summary); the manifest records that") }
+        progress.step("\(identity.summary), image \(request.name), workspace \(work.url.path)")
 
         let miseArchive = try cachedTool("mise", inputs.tools.mise), uvArchive = try cachedTool("uv", inputs.tools.uv)
         progress.step("guest tools: mise \(inputs.tools.mise.version), uv \(inputs.tools.uv.version), digests equal to the configuration")
@@ -173,13 +170,14 @@ public final class BaseBuilder {
         progress.step("Metal capability shim: fetching \(inputs.metal_shim.repository) at \(inputs.metal_shim.commit)")
         let shim = try ShimBuilder(runner: runner).build(inputs.metal_shim, source: work.url.appendingPathComponent("shim-source"), output: staged.appendingPathComponent("metal-shim"), logs: logs)
         progress.step("Metal capability shim: built with \(shim.compiler), SDK \(shim.sdk); library sha256 \(shim.libraryDigest); artifact verification passed")
-        try fm.copyItem(at: request.guestAssets, to: staged.appendingPathComponent("macos"))
+        try GuestAssets.stage(GuestAssets.macos, into: staged.appendingPathComponent("macos"))
         // The guest reads the builder's pins as JSON, which macOS can read without added tools.
         try Files.writeJSON(inputs, to: staged.appendingPathComponent("pins.json"), mode: 0o644)
         try fm.copyItem(at: miseArchive, to: staged.appendingPathComponent("mise.tar.gz"))
         try fm.copyItem(at: uvArchive, to: staged.appendingPathComponent("uv.tar.gz"))
-        let assets = try Digest.tree(request.guestAssets)
-        let sealItems = try SealRecord.items(inSealScript: Files.text(request.guestAssets.appendingPathComponent("seal.sh")) ?? "")
+        let assets = GuestAssets.digest(GuestAssets.macos)
+        let sealItems = try SealRecord.items(inSealScript: String(decoding: GuestAssets.named("seal.sh", in: GuestAssets.macos).bytes, as: UTF8.self))
+        lap("shim and tools")
 
         // From here on a machine exists. It is this build's own: by default it is removed when the build fails.
         let machineName = "build-\(request.name)-\(Stamp.compact())"
@@ -215,6 +213,7 @@ public final class BaseBuilder {
         while installing && Date() < installEnd { installing = try vm.installProgress(id).installing; if installing { sleep(5) } }
         guard !installing else { throw UTMError("macOS installation did not finish in \(installWaitSeconds / 60) minutes") }
         progress.step("macOS installed")
+        lap("restore")
 
         // Guest Provisioning: the console account with a throwaway password of 12 hexadecimal characters (short
         // enough to type at the build machine if ever needed), automatic login and Remote Login.
@@ -239,28 +238,45 @@ public final class BaseBuilder {
         guard guestBuild == restore.build else { throw UTMError("the installed guest reports build '\(guestBuild)', not --build \(restore.build)") }
         guard guestVersion.split(separator: ".").first.map(String.init) == BuildRequest.release else { throw UTMError("the installed guest reports macOS \(guestVersion), not release \(BuildRequest.release)") }
         progress.step("guest: macOS \(guestVersion) (\(guestBuild)), \(guestModel), at \(ip)")
+        lap("provisioning")
 
         // Prepare: the copy service and its helpers, the firewall, the pinned tools and the shim.
         progress.step("preparing the guest")
         try ssh.require("clearing the staging folder", "rm -rf \(BaseBuilder.stage)")
         try ssh.copy(staged, to: BaseBuilder.stage, recursive: true)
-        // sudo reads the first line; prepare.sh reads the second to move the secure token. Loading the firewall can
-        // drop this session after the work is done, so the result is judged by its last line, once more if needed.
+        // sudo reads the first line; prepare.sh reads the second to move the secure token. Loading the firewall at the
+        // end cuts this session, so prepare.sh writes its result to a file in the guest and goes on without the
+        // session; the result is read from that file over a new connection, once it holds its last line.
+        let report = "\(BaseBuilder.stage)/prepare.out"
+        let first = ssh.run("sudo -S -p '' /bin/bash -c " + ShellQuote.quote("/bin/bash \(BaseBuilder.stage)/macos/prepare.sh \(BaseBuilder.stage) > \(report) 2>&1"),
+                            input: Data((password + "\n" + password + "\n").utf8), timeout: 1800)
         var prepared = ""
-        for attempt in 1...2 {
-            let r = ssh.sudo(["/bin/bash", "\(BaseBuilder.stage)/macos/prepare.sh", BaseBuilder.stage], password: password, moreInput: password + "\n", timeout: 600)
-            prepared = r.output
-            try? Files.write(prepared, to: logs.appendingPathComponent("prepare.txt"), mode: 0o644)
-            if prepared.contains("\nprepared: ") || prepared.hasPrefix("prepared: ") { break }
-            guard attempt == 1, ssh.waitUntilReachable(seconds: 60, sleep: sleep) else { throw UTMError("preparing the guest failed: \(prepared)") }
-        }
-        guard prepared.contains("prepared: ") else { throw UTMError("preparing the guest failed: \(prepared)") }
+        let prepareEnd = Date().addingTimeInterval(180)
+        repeat {
+            if case .exited(0, let text, _) = ssh.run("cat \(report)", timeout: 20) { prepared = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if prepared.hasSuffix("prepare=complete") { break }
+            // A script that ended with a status of its own has failed; one whose session was cut is still to finish.
+            if case .exited(let status, _, _) = first, status != 0 { break }
+            sleep(3)
+        } while Date() < prepareEnd
+        try? Files.write(prepared, to: logs.appendingPathComponent("prepare.txt"), mode: 0o644)
+        guard prepared.contains("prepared: "), prepared.hasSuffix("prepare=complete") else { throw UTMError("preparing the guest failed: \(prepared.isEmpty ? first.output : prepared)") }
         guard ssh.waitUntilReachable(seconds: 60, sleep: sleep) else { throw UTMError("the build machine stopped answering after prepare") }
         let installedShim = try ssh.require("reading the shim in the guest", "shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library)").split(separator: " ").first.map(String.init)
         guard installedShim == shim.libraryDigest else { throw UTMError("the shim in the guest is not the one built here") }
+        // The workspace as prepare.sh reports it: the pinned JupyterLab on its own Python, its LaunchAgent disabled.
+        var ws: [String: String] = [:]
+        for field in prepared.split(separator: "\n").first(where: { $0.hasPrefix("workspace: ") })?.dropFirst("workspace: ".count).split(separator: " ") ?? [] {
+            let f = field.split(separator: "=", maxSplits: 1).map(String.init); if f.count == 2 { ws[f[0]] = f[1] }
+        }
+        guard ws["jupyterlab"] == inputs.workspace.jupyterlab, ws["python"] == inputs.workspace.python, ws["agent"] == "disabled" else {
+            throw UTMError("the workspace in the guest is not JupyterLab \(inputs.workspace.jupyterlab) on Python \(inputs.workspace.python) with its LaunchAgent disabled: \(ws)")
+        }
+        progress.step("workspace: JupyterLab \(ws["jupyterlab"] ?? "") on Python \(ws["python"] ?? ""), \((Int(ws["disk_kib"] ?? "") ?? 0) / 1024) MiB, LaunchAgent disabled")
+        lap("prepare")
 
         // The firewall as loaded: the installed ruleset is the reviewed file, and pf holds its rules.
-        let rulesetDigest = try Digest.sha256(request.guestAssets.appendingPathComponent("guard.pf.conf"))
+        let rulesetDigest = GuestAssets.named("guard.pf.conf", in: GuestAssets.macos).sha256
         let installedRules = try ssh.require("reading the guest ruleset", "shasum -a 256 \(BaseBuilder.guestLib)/guard.pf.conf").split(separator: " ").first.map(String.init)
         guard installedRules == rulesetDigest else { throw UTMError("the firewall ruleset in the guest is not the builder's") }
         let loaded = ssh.sudo(["/sbin/pfctl", "-s", "rules"], password: password)
@@ -292,7 +308,7 @@ public final class BaseBuilder {
             try runner.require("making the self-test key", "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "selftest", "-f", testKey.path])
             let seed = try Seed(hostname: "selftest", publicKey: Files.text(testKey.appendingPathExtension("pub")) ?? "")
             try seed.writeImage(to: folder.appendingPathComponent("seed.iso"), scratch: work.url, runner: runner)
-            try fm.copyItem(at: request.guestAssets.appendingPathComponent("selftest.sh"), to: folder.appendingPathComponent("selftest.sh"))
+            try Files.write(GuestAssets.named("selftest.sh", in: GuestAssets.macos).bytes, to: folder.appendingPathComponent("selftest.sh"), mode: 0o755)
             try ssh.require("clearing the self-test folder", "rm -rf /private/tmp/utm-selftest")
             try ssh.copy(folder, to: "/private/tmp/utm-selftest", recursive: true)
             let r = ssh.sudo(["/bin/bash", "/private/tmp/utm-selftest/selftest.sh", "/private/tmp/utm-selftest"], password: password)
@@ -301,9 +317,11 @@ public final class BaseBuilder {
             try? fm.removeItem(at: folder)
         }
         progress.step("first-boot self-test passed")
+        lap("self-test")
 
         // The one step for a person: macOS grants Screen Sharing its permissions only to someone at the machine.
         var manual: [BaseManifest.ManualAction] = []
+        var consent: [String] = []
         func permission() -> String {
             let s = ssh.sudo(["\(BaseBuilder.guestLib)/utm-base-desktop", "status"], password: password).stdout
             return s.split(separator: " ").first { $0.hasPrefix("permission=") }.map { String($0.dropFirst("permission=".count)) } ?? "unknown"
@@ -312,6 +330,31 @@ public final class BaseBuilder {
             _ = ssh.run("sudo -S -p '' launchctl asuser $(id -u \(BaseBuilder.login)) sudo -u \(BaseBuilder.login) /usr/bin/pbcopy", input: Data((password + "\n" + text).utf8))
         }
         if request.screenSharing {
+            var consentNote = "manual"
+            if permission() != "granted", request.automateConsent, let console {
+                // The owner asked for it: the same switch and the same dialog of macOS, through the console input of
+                // the adapter. The driver looks before every input and stops when it is not sure; the step is then
+                // a person's, as without it.
+                clipboard(password)
+                let began = Date()
+                var driver = ScreenSharingConsent(guest: BuildConsentGuest(ssh: ssh, password: password), console: console(machineName))
+                driver.log = { self.progress.step("Screen Sharing consent: \($0)") }; driver.sleep = sleep
+                switch driver.run() {
+                case .granted, .alreadyGranted:
+                    clipboard("")
+                    consentNote = "automated through stock UTM's console input with the owner's authorization, \(Int(Date().timeIntervalSince(began))) s"
+                case .stopped(let reason, let inputs):
+                    // A stop after the permission is there means something else is not as expected, another
+                    // service changed for example. Nobody is left to finish the step, and such a guest is not sealed.
+                    if permission() == "granted" {
+                        clipboard("")
+                        throw UTMError("the automated Screen Sharing step stopped after macOS had granted the permission: \(reason). The guest is not in the expected state and was not sealed; build again, or without --automate-consent")
+                    }
+                    consentNote = "automation stopped after \(inputs) inputs (\(reason)); left to a person"
+                    progress.note("the automated Screen Sharing step stopped: \(reason). It is now a person's step")
+                }
+                consent.append(consentNote)
+            }
             if permission() != "granted" {
                 clipboard(password)
                 let began = Date()
@@ -333,17 +376,19 @@ public final class BaseBuilder {
             }
             progress.step("Screen Sharing permission: granted at the build machine")
         } else { progress.step("Screen Sharing permission: skipped (--no-screen-sharing)") }
+        lap("guest consent")
 
         // Seal: checks first, then a detached phase that replaces both passwords, removes build access and shuts down.
         progress.step("sealing")
         try ssh.require("staging the seal", "rm -rf /private/tmp/utm-seal && mkdir -m 700 /private/tmp/utm-seal")
-        try ssh.copy(request.guestAssets.appendingPathComponent("seal.sh"), to: "/private/tmp/utm-seal/seal.sh")
+        try ssh.copy(staged.appendingPathComponent("macos/seal.sh"), to: "/private/tmp/utm-seal/seal.sh")
         let phase1 = ssh.sudo(["/bin/bash", "/private/tmp/utm-seal/seal.sh"], password: password, moreInput: password + "\n")
         try? Files.write(phase1.output, to: logs.appendingPathComponent("seal.txt"), mode: 0o644)
         guard phase1.succeeded, phase1.output.contains("seal=phase1-done") else { throw UTMError("sealing failed; nothing was exported: \(phase1.output)") }
         guard vm.wait(id, status: "stopped", seconds: 360, sleep: sleep) else { throw UTMError("the build machine did not shut down after the seal") }
         for secret in [passwordFile, key, key.appendingPathExtension("pub")] { try? fm.removeItem(at: secret) }
         progress.step("powered off; the build password and key are deleted")
+        lap("seal")
 
         // Export, then the proof: a stopped machine says nothing, the guest's own record on the exported disk does.
         progress.step("exporting the bundle from UTM")
@@ -380,15 +425,15 @@ public final class BaseBuilder {
         progress.step("computing the bundle digest")
         let tree = try Digest.tree(bundle)
         let bytes = try tree.files.reduce(0) { $0 + ((try fm.attributesOfItem(atPath: bundle.appendingPathComponent($1.path).path)[.size] as? Int) ?? 0) }
+        lap("export")
 
-        let manifest = BaseManifest(
+        var manifest = BaseManifest(
             name: request.name, os: "macos", release: BuildRequest.release, arch: "arm64", revision: request.revision,
             built_utc: Stamp.iso(), build_seconds: progress.seconds,
             source: .init(url: restore.url, build: restore.build, version: guestVersion, sha256: restore.sha256,
                           bytes: (try fm.attributesOfItem(atPath: image.file.path)[.size] as? Int) ?? 0, checksum_check: image.check),
-            config: .init(file: request.configFile.lastPathComponent, sha256: checked.configDigest, source_repository_commit: sourceCommit, tools: inputs.tools),
-            builder: .init(commit: revision.commit, uncommitted_files: revision.uncommitted, guest_assets_sha256: assets.digest,
-                           guest_assets: Dictionary(uniqueKeysWithValues: assets.files.map { ($0.path, $0.sha256) })),
+            config: .init(file: request.configFile.lastPathComponent, sha256: checked.configDigest, source_repository_commit: request.recipeCommit, tools: inputs.tools),
+            builder: .init(version: identity.version, commit: identity.commit, clean: identity.clean, uncommitted_files: nil, guest_assets_sha256: assets.digest, guest_assets: assets.files),
             host: .init(macos: "\(runner.run("/usr/bin/sw_vers", ["-productVersion"]).out) (\(runner.run("/usr/bin/sw_vers", ["-buildVersion"]).out))",
                         utm: (try? vm.version()) ?? "unknown", model: runner.run("/usr/sbin/sysctl", ["-n", "hw.model"]).out,
                         memory_gib: Int(ProcessInfo.processInfo.physicalMemory >> 30), compiler: shim.compiler, macos_sdk: shim.sdk),
@@ -408,8 +453,18 @@ public final class BaseBuilder {
             bundle: .init(name: "\(request.name).utm", tree_sha256: tree.digest, bytes: bytes,
                           digest_method: "SHA-256 over the lines \"<sha256>  ./<path>\" of every file in the bundle, sorted by path", files: tree.files))
 
+        manifest.workspace = .init(jupyterlab: ws["jupyterlab"] ?? "", python: ws["python"] ?? "", disk_kib: Int(ws["disk_kib"] ?? "") ?? 0,
+                                   agent: "org.utm.base.workspace, installed and disabled", location: "/usr/local/lib/utm-base/workspace")
+        manifest.timings = timings
+        manifest.interventions = .init(
+            host_authorization: ["none during this build; macOS asks once, on the first use, whether this program may control UTM"],
+            restore: ["none: UTM installed macOS from the verified restore image"],
+            guest_consent: consent + (manual.isEmpty ? (consent.isEmpty ? [request.screenSharing ? "none: the permission was there already" : "skipped (--no-screen-sharing)"] : []) : manual.map { "manual, by a person at the build machine's window, \($0.waited_seconds) s: \($0.action)" }),
+            sign_in: ["none: Guest Provisioning made the account; no Apple Account is signed in"])
         progress.step("writing the manifest")
         try Files.writeJSON(manifest, to: manifestFile, mode: 0o444)
+        // The proof that what was written is what was built: the bundle is read again and compared with its record.
+        guard try Digest.tree(bundle).digest == BaseManifest.load(forBundle: bundle).bundle.tree_sha256 else { throw UTMError(.digestMismatch, "the written bundle does not match its manifest") }
         progress.step("done")
         if let log = progress.logFile { try? fm.copyItem(at: log, to: logs.appendingPathComponent("build.log")) }
         try fm.copyItem(at: logs, to: output.appendingPathComponent("logs"))

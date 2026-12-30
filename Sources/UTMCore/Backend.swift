@@ -64,7 +64,7 @@ public extension ObservedBackend {
         guard let device = last("using device \\S+") else { return unverified("the log places layers on a GPU but names no device", basis) }
         basis.append(device.line)
         switch e.guest {
-        case .ubuntu:
+        case .ubuntu, .debian:
             guard device.line.contains("Virtio-GPU Venus") else { return unverified("the device is not the Mac's GPU through Venus", basis) }
             guard let g = e.gpuMean else { return unverified("the load of the Mac's GPU could not be read", basis) }
             guard g >= busyPercent else { return unverified("the Mac's GPU was only \(Int(g.rounded()))% busy", basis) }
@@ -226,7 +226,7 @@ extension CopyManager {
     func servingProcess(_ r: CopyRecord, session: GuestSSH, endpoint: GuestEndpoint, readLog: Bool = true) -> ServingProcess {
         let port = endpoint.port
         switch r.kind {
-        case .ubuntu:
+        case .ubuntu, .debian:
             // The one container that publishes the port: the Compose project folder it belongs to, and its own
             // log since its current start. Another service of the same project says nothing about this one.
             // Every container with its published ports: the one whose TCP binding has this port and a reachable
