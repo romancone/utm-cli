@@ -67,8 +67,10 @@ public enum ReferenceWorkload {
     /// The method of the developers' discussion: every layer offered to the GPU, 30 s of rest before each test.
     public static let gpuLayers = 99, delaySeconds = 30
     /// What is handed to llama-bench after the model. The warm-up is the tool's default and stays on.
-    public static func arguments(gpuLayers: Int = gpuLayers) -> [String] {
-        ["-p", "\(promptTokens)", "-n", "\(generatedTokens)", "-r", "\(repetitions)", "-ngl", "\(gpuLayers)", "--delay", "\(delaySeconds)", "-o", "json", "-v"]
+    /// A CPU control places no layer on the GPU and names no device: with a device, the tool still hands single
+    /// operations to the GPU, which is not a CPU-only run.
+    public static func arguments(cpu: Bool = false) -> [String] {
+        ["-p", "\(promptTokens)", "-n", "\(generatedTokens)", "-r", "\(repetitions)", "-ngl", cpu ? "0" : "\(gpuLayers)"] + (cpu ? ["-dev", "none"] : []) + ["--delay", "\(delaySeconds)", "-o", "json", "-v"]
     }
     /// A guest is never measured with less memory than this.
     public static let minimumGuestMemoryMiB = 8192
@@ -93,6 +95,8 @@ public enum QualificationThresholds {
     /// The measured process, or the host process that does its GPU work, must have spent at least this share of
     /// the measured time on the GPU. Measured on the tested Mac: 0.0 for a CPU run, 0.6 and more for each GPU path.
     public static let gpuTimeShare = 0.25
+    /// A CPU control is one only while the measured process spent less than this share of the measured time on the GPU.
+    public static let cpuControlGPUShare = 0.05
 }
 
 // MARK: what was measured
@@ -480,7 +484,15 @@ public enum Qualification {
         }
         var seen = ["the tool placed \(onGPU) of \(total) layers on a GPU device"]
         if expected == ObservedBackend.cpu {
-            return onGPU == 0 ? out("verified", ObservedBackend.cpu, seen) : out("unverified", ObservedBackend.unverified, seen + ["a CPU control must place no layer on a GPU device"])
+            guard onGPU == 0 else { return out("unverified", ObservedBackend.unverified, seen + ["a CPU control must place no layer on a GPU device"]) }
+            // No layer on the GPU is not yet a CPU-only run: the tool can still hand single operations to a GPU device.
+            if let gpu = e.gpuSeconds, let bench = input.bench {
+                let measured = bench.tests.reduce(0) { $0 + $1.seconds }
+                if measured > 0, gpu >= QualificationThresholds.cpuControlGPUShare * measured {
+                    return out("unverified", ObservedBackend.unverified, seen + [String(format: "%@ still spent %.1f s on the GPU in %.1f s of tests: not a CPU-only run", e.gpuProcess ?? "the measured process", gpu, measured)])
+                }
+            }
+            return out("verified", ObservedBackend.cpu, seen)
         }
         // No layer on a GPU device, or only some: the workload ran on the CPU in whole or in part.
         guard onGPU > 0 else { return out("failed", ObservedBackend.cpu, seen + ["CPU fallback: no layer ran on the GPU"]) }

@@ -172,7 +172,7 @@ public final class Qualifier {
         let toolDigest = try Digest.sha256(tool)
         let version = runner.run(tool.path, ["--version"], timeout: 60)
         let revision = (version.stdout + version.stderr).split(separator: "\n").first { $0.hasPrefix("version:") }.map(String.init) ?? "unknown"
-        let arguments = ReferenceWorkload.arguments(gpuLayers: cpu ? 0 : ReferenceWorkload.gpuLayers)
+        let arguments = ReferenceWorkload.arguments(cpu: cpu)
         // The tool runs in the background of one shell so that its process identifier is known while it runs.
         let script = "\"$1\" -m \"$2\" \"${@:4}\" > \"$3/bench.json\" 2> \"$3/bench.log\" & echo $! > \"$3/pid\"; wait $!; echo $? > \"$3/status\""
         let sampler = PeakSampler { [runner] in
@@ -278,7 +278,7 @@ public extension CopyManager {
         let modelDigest = session.run("\(hash) \(ShellQuote.quote(model)) | cut -d' ' -f1", timeout: 900).stdout
         guard Names.sha256(modelDigest) else { throw UTMError(.missingData, "the model \(model) cannot be read in \(name)", code: 2) }
         let remote = ".cache/utm-cli/qualification/\(id)"
-        let arguments = ReferenceWorkload.arguments(gpuLayers: cpu ? 0 : ReferenceWorkload.gpuLayers)
+        let arguments = ReferenceWorkload.arguments(cpu: cpu)
         let toolText: String, toolDigest: String, revision: String, start: String
         switch tool {
         case .program(let program):

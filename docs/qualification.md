@@ -31,7 +31,7 @@ The tool and the model are yours. `utm-cli` downloads neither, installs nothing 
 - **Native Metal** is graded for each metric by itself: at least 90% passes, from 80% to below 90% is a warning, below 80% fails. The worse of the two grades is the path's. The deviation `100 × (measured / reference − 1)` is reported for both.
 - **A guest** fails when either ratio is below its minimum. It has no warning band.
 - Each path is reported by itself. Ubuntu and Debian share thresholds; each needs its own run and its own GPU evidence.
-- CPU runs (`--cpu`) and a macOS guest on stock Metal (`--no-shim`) are diagnostic controls: measured, shown and never a qualification.
+- CPU runs (`--cpu`: `-ngl 0 -dev none`, no layer on the GPU and no GPU device at all) and a macOS guest on stock Metal (`--no-shim`) are diagnostic controls: measured, shown and never a qualification. A CPU control whose process still shows GPU time is not accepted as one.
 
 These are the thresholds of the first version.
 

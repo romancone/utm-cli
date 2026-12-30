@@ -266,6 +266,12 @@ enum Q {
         let record = try Q.record("native-cpu"), r = Qualification.evaluate(record.input)
         #expect(r.gpu.status == "verified" && r.gpu.observedBackend == "cpu" && r.grade == .unverified && !r.qualifies && r == record.result)
         #expect(r.metrics.allSatisfy { $0.measured != nil && $0.ratioPercent == nil })
+        // No layer on the GPU, and yet GPU work of the measured process: that is not a CPU-only run.
+        var mixed = record.input; mixed.evidence.gpuSeconds = 14; mixed.evidence.gpuProcess = "render-server worker 7"
+        let m = Qualification.evaluate(mixed)
+        #expect(m.gpu.status == "unverified" && m.gpu.reasons.last?.hasSuffix("not a CPU-only run") == true && m.grade == .unverified)
+        mixed.evidence.gpuSeconds = 1
+        #expect(Qualification.evaluate(mixed).gpu.observedBackend == "cpu")
         var stock = Q.guest(.macosGuestStockMetal, pp: 100, tg: 10)
         #expect(Qualification.evaluate(stock).gpu.observedBackend == "metal" && Q.grade(stock) == .unverified)
         stock.evidence.shimLoaded = true
@@ -472,7 +478,7 @@ enum Q {
         let cpu = Self.system(bench: try Q.text("llama-bench-native-cpu.json"), log: try Q.text("llama-bench-native-cpu.log"), gpuSeconds: 0, original: nil)
         let control = try Qualifier(runner: cpu, data: DataRoot(root)).native(tool: tool, model: model, cpu: true, reference: ReferenceReader(runner: cpu))
         #expect(control.input.path == .nativeCPU && control.input.reference == nil && control.result.gpu.observedBackend == "cpu" && !control.result.qualifies)
-        #expect(control.input.workload.arguments.contains("0") && cpu.called("/usr/bin/curl") == 0)
+        #expect(control.input.workload.arguments == ["-p", "512", "-n", "128", "-r", "5", "-ngl", "0", "-dev", "none", "--delay", "30", "-o", "json", "-v"] && cpu.called("/usr/bin/curl") == 0)
         // A missing tool or model is an error before anything runs.
         #expect(throws: UTMError.self) { try Qualifier(runner: cpu, data: DataRoot(root)).native(tool: root.appendingPathComponent("absent"), model: model, reference: ReferenceReader(runner: cpu)) }
     }
