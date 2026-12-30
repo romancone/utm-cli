@@ -580,6 +580,11 @@ enum Q {
         // Without a plan the guest's own figure is used, with that allowance and no more.
         try check(assigned: nil, reported: 7910)
         #expect(throws: UTMError.self) { try check(assigned: nil, reported: 7600) }
+        // The allocation alone is not enough when the running guest has far less: a change that the guest has not taken.
+        #expect(throws: UTMError.self) { try check(assigned: 8192, reported: 3900) }
+        #expect(throws: UTMError.self) { try check(assigned: 16384, reported: 5930) }
+        // A guest whose own figure could not be read is judged by its allocation.
+        try check(assigned: 8192, reported: 0)
         // A control is held to the same minimum.
         #expect(throws: UTMError.self) { try check(.debianGuestCPU, assigned: 4096, baseline: nil) }
         do { try check(assigned: 6144); Issue.record("a guest of 6144 MiB was let through") } catch let e as UTMError {
@@ -693,12 +698,12 @@ enum Q {
         let program = CopyManager.endGuestBenchmarkCommand(remote: ".cache/utm-cli/qualification/x", container: nil)
         #expect(program.hasPrefix("r=none; p=$(cat .cache/utm-cli/qualification/x/pid 2>/dev/null); ") && program.hasSuffix("echo \"state=$r\""))
         // Asked to end, killed, and looked at again after each; only the one process, never a group or a name.
-        #expect(program.contains("kill \"$p\" 2>/dev/null; for i in") && program.contains("then kill -9 \"$p\" 2>/dev/null; for i in") && program.contains("if kill -0 \"$p\" 2>/dev/null; then r=running; elif"))
+        #expect(program.contains("kill \"$p\" 2>/dev/null; for i in") && program.contains("then kill -9 \"$p\" 2>/dev/null; for i in") && program.contains("if kill -0 \"$p\" 2>/dev/null; then r=running; elif [ \"$r\" = none ]; then r=ended; fi"))
         #expect(!program.contains("docker") && !program.contains("pkill") && !program.contains("kill -- -"))
         let container = CopyManager.endGuestBenchmarkCommand(remote: ".cache/utm-cli/qualification/x", container: "utm-qualification-1a2b3c4d")
         // The container is removed and looked for again: one that is still listed is still running.
-        let listed = "[ -n \"$(docker ps -q --filter name=^utm-qualification-1a2b3c4d$)\" ]"
-        #expect(container.hasPrefix("r=none; if \(listed); then docker rm -f utm-qualification-1a2b3c4d >/dev/null 2>&1; if \(listed); then r=running; else r=ended; fi; fi; p=$(cat"))
+        let listing = "c=$(docker ps -q --filter name=^utm-qualification-1a2b3c4d$) || r=unknown"
+        #expect(container.hasPrefix("r=none; \(listing); if [ \"$r\" = none ] && [ -n \"$c\" ]; then docker rm -f utm-qualification-1a2b3c4d >/dev/null 2>&1; \(listing); if [ \"$r\" = none ]; then if [ -n \"$c\" ]; then r=running; else r=ended; fi; fi; fi; p=$(cat"))
         #expect(container.hasSuffix(String(program.dropFirst("r=none; ".count))))
     }
     @Test func whatBecameOfAGuestBenchmarkDecidesWhetherItsFolderWithTheProcessIdentifierGoes() {
@@ -706,6 +711,7 @@ enum Q {
         #expect(Stop.from(.exited(status: 0, stdout: "state=none\n", stderr: "")) == .nothingRan)
         #expect(Stop.from(.exited(status: 0, stdout: "state=ended\n", stderr: "")) == .ended)
         #expect(Stop.from(.exited(status: 0, stdout: "state=running\n", stderr: "")) == .stillRunning)
+        #expect(Stop.from(.exited(status: 0, stdout: "state=unknown\n", stderr: "")) == .unknown("docker could not list the container"))
         // A guest that could not be asked, or an answer that is not one, is not "nothing ran".
         #expect(Stop.from(.transport("ssh: connect to host 127.0.0.1 port 2200: Connection refused")) == .unknown("ssh: connect to host 127.0.0.1 port 2200: Connection refused"))
         #expect(Stop.from(.exited(status: 1, stdout: "", stderr: "sh: docker: not found")) == .unknown("sh: docker: not found"))
@@ -760,5 +766,82 @@ enum Q {
         #expect(CopyManager.guestClientReading(.exited(status: 0, stdout: "pid 960\n0\nmemory\n", stderr: ""), extraLines: 2) == nil)
         // The MLX reading has no lines between the process and the listing.
         #expect(CopyManager.guestClientReading(.exited(status: 0, stdout: "pid 960\n" + listing, stderr: ""), extraLines: 0)?.seconds == 2)
+    }
+    @Test func theStopCommandTellsAContainerThatIsGoneFromOneThatCannotBeListed() throws {
+        // The command itself, run by the system's shell with a stand-in "docker" whose answers the case sets.
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin"); try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        // "docker ps" prints what the file "listed" holds, or fails when "broken" is there; "docker rm -f" empties
+        // the listing unless "stubborn" is there, and breaks the next listing when "breaks" is there.
+        try Data("#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncase $1 in\n  ps) [ -e broken ] && exit 1; cat listed 2>/dev/null; exit 0 ;;\n  rm) [ -e breaks ] && touch broken; [ -e stubborn ] || : > listed; exit 0 ;;\nesac\n".utf8).write(to: bin.appendingPathComponent("docker"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appendingPathComponent("docker").path)
+        let remote = root.appendingPathComponent("run").path
+        try FileManager.default.createDirectory(atPath: remote, withIntermediateDirectories: true)
+        let command = CopyManager.endGuestBenchmarkCommand(remote: remote, container: "utm-qualification-1a2b3c4d")
+        func state(listed: Bool, _ marks: [String] = [], pid: String? = nil) throws -> CopyManager.GuestStop {
+            for f in ["listed", "broken", "breaks", "stubborn"] { try? FileManager.default.removeItem(at: bin.appendingPathComponent(f)) }
+            if listed { try Data("abc123\n".utf8).write(to: bin.appendingPathComponent("listed")) }
+            for m in marks { try Data().write(to: bin.appendingPathComponent(m)) }
+            try? FileManager.default.removeItem(atPath: remote + "/pid")
+            if let pid { try Data((pid + "\n").utf8).write(to: URL(fileURLWithPath: remote + "/pid")) }
+            let r = SystemRunner().run("/bin/sh", ["-c", command], input: nil, timeout: 60, environment: ["PATH": "\(bin.path):/usr/bin:/bin"], directory: nil)
+            return CopyManager.GuestStop.from(RemoteOutcome.classify(r))
+        }
+        #expect(try state(listed: false) == .nothingRan)
+        #expect(try state(listed: true) == .ended)                                 // removed, and no longer listed
+        #expect(try state(listed: true, ["stubborn"]) == .stillRunning)             // still listed after the removal
+        // A listing that fails is not an empty one, before the removal or after it.
+        #expect(try state(listed: true, ["broken"]) == .unknown("docker could not list the container"))
+        #expect(try state(listed: true, ["breaks"]) == .unknown("docker could not list the container"))
+        // And a recorded process that is gone does not turn "unknown" into "ended".
+        #expect(try state(listed: true, ["broken"], pid: "999999") == .unknown("docker could not list the container"))
+        #expect(try state(listed: false, pid: "999999") == .nothingRan)
+        // A process that really runs is ended and seen gone.
+        let sleeper = Process(); sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep"); sleeper.arguments = ["120"]; try sleeper.run()
+        #expect(try state(listed: false, pid: "\(sleeper.processIdentifier)") == .ended)
+        sleeper.waitUntilExit()
+        #expect(sleeper.terminationReason == .uncaughtSignal)
+    }
+    @Test func aLookAtTheLeftoverProcessThatCouldNotBeTakenIsNotTakenForGone() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        func run(_ name: String, failAfter looks: Int) throws -> (said: String?, folder: URL, calls: [[String]]) {
+            let folder = root.appendingPathComponent(name); try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("4242\n".utf8).write(to: folder.appendingPathComponent("pid"))
+            var seen = 0
+            let runner = ScriptedRunner { executable, arguments in
+                guard executable == "/bin/kill" else { return nil }
+                guard arguments.first == "-0" else { return ProcessResult(status: 0) }
+                seen += 1
+                // "kill" itself cannot be started from this look on: that says nothing about the process.
+                return seen > looks ? ProcessResult(status: 127, stderr: "cannot run /bin/kill", local: .notStarted) : ProcessResult(status: 0)
+            }
+            let qualifier = Qualifier(runner: runner, data: DataRoot(root)); qualifier.pause = { _ in }
+            return (qualifier.endLeftover(folder, "llama-bench"), folder, runner.calls.map(\.1))
+        }
+        // The very first look fails: nothing is signalled, the run is not called clean, and the identifier is kept.
+        let first = try run("first", failAfter: 0)
+        #expect(first.said == "it could not be found out whether llama-bench (process 4242) still runs after its time limit: the files of this run may still change")
+        #expect(first.calls == [["-0", "4242"]] && Files.text(first.folder.appendingPathComponent("leftover-pid")) == "4242\n")
+        // It was alive, was signalled, and then could not be looked at any more: not "ended".
+        let later = try run("later", failAfter: 1)
+        #expect(later.said == first.said && later.calls.contains(["4242"]) && Files.exists(later.folder.appendingPathComponent("leftover-pid")))
+        // The same for a look that was ended at its own time limit.
+        let timed = ScriptedRunner { e, a in e == "/bin/kill" ? ProcessResult(status: 124, local: .timedOut) : nil }
+        #expect(Qualifier(runner: timed, data: DataRoot(root)).endLeftover(first.folder, "llama-bench") == first.said)
+    }
+    @Test func aNumberThatNoIntegerHoldsIsRefusedOrPrintedAndNeverStopsTheProgram() throws {
+        // A bandwidth of 1e100 in a record: an unverified comparison, with the figure in its reason.
+        let source = ReferenceSource(kind: "original", location: ReferenceSource.originalURL, read: "t", bodySHA256: "b", dated: nil)
+        let row = ReferenceRow(chip: "M4", bandwidthGBs: 1e100, gpuCores: 10, promptRate: 200, generationRate: 20, revision: nil, marker: nil)
+        let r = Qualification.evaluate(Q.native(pp: 254, tg: 25, reference: ReferenceSelection(status: .found, source: source, consulted: [], row: row, reason: "the row")))
+        #expect(r.grade == .unverified && r.reasons.first?.hasPrefix("no comparison: the reference row lists a memory bandwidth of 1") == true && r.reasons.first?.hasSuffix("has 120 GB/s: it is not this Mac's row") == true)
+        // Counts in the tool's output that are no whole numbers an Int holds.
+        let good = try Q.text("llama-bench-native-metal.json")
+        _ = try LlamaBenchOutput.parse(Data(good.utf8))
+        for (was, now) in [("\"n_prompt\": 512", "\"n_prompt\": 1e100"), ("\"build_number\": 13526", "\"build_number\": 1.5"), ("\"model_size\": 3791273984", "\"model_size\": 1e300")] {
+            #expect(good.contains(was))
+            #expect(throws: UTMError.self) { try LlamaBenchOutput.parse(Data(good.replacingOccurrences(of: was, with: now).utf8)) }
+        }
+        #expect(throws: UTMError.self) { try MLXBenchOutput.parse("Timing with prompt_tokens=1e100, generation_tokens=128, batch_size=1.\nTrial 1:  prompt_tps=1, generation_tps=1, peak_memory=1, total_time=1\nAverages: prompt_tps=1, generation_tps=1, peak_memory=1") }
     }
 }

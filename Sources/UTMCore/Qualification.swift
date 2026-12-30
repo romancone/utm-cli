@@ -197,18 +197,23 @@ public struct LlamaBenchOutput: Codable, Equatable, Sendable {
             guard let n = e[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { throw UTMError(.invalidInput, "a test of llama-bench has no number \"\(key)\"") }
             return n.doubleValue
         }
+        // A count as the tool wrote it: a whole number that an Int holds. Anything else is not a count.
+        func whole(_ e: [String: Any], _ key: String) throws -> Int {
+            guard let n = Int(exactly: try number(e, key)) else { throw UTMError(.invalidInput, "\"\(key)\" of a llama-bench test is not a whole number") }
+            return n
+        }
         let perTest: Set<String> = ["n_prompt", "n_gen", "avg_ts", "stddev_ts", "avg_ns", "stddev_ns", "samples_ts", "samples_ns", "test_time"]
         let named: Set<String> = ["build_commit", "build_number", "backends", "gpu_info", "cpu_info", "model_type", "model_size", "n_gpu_layers"]
         var settings: [String: String] = [:]
         for (k, v) in first where !perTest.contains(k) && !named.contains(k) { settings[k] = text(v) }
         let tests = try entries.map { e -> Test in
             guard let rates = e["samples_ts"] as? [NSNumber], let ns = e["samples_ns"] as? [NSNumber] else { throw UTMError(.invalidInput, "a test of llama-bench has no samples") }
-            return Test(promptTokens: Int(try number(e, "n_prompt")), generatedTokens: Int(try number(e, "n_gen")), averageRate: try number(e, "avg_ts"),
+            return Test(promptTokens: try whole(e, "n_prompt"), generatedTokens: try whole(e, "n_gen"), averageRate: try number(e, "avg_ts"),
                         deviation: try number(e, "stddev_ts"), rates: rates.map(\.doubleValue), nanoseconds: ns.map(\.doubleValue), taken: text(e["test_time"]))
         }
-        return LlamaBenchOutput(buildCommit: text(first["build_commit"]), buildNumber: Int(try number(first, "build_number")), backends: text(first["backends"]),
+        return LlamaBenchOutput(buildCommit: text(first["build_commit"]), buildNumber: try whole(first, "build_number"), backends: text(first["backends"]),
                                 gpuInfo: text(first["gpu_info"]), cpuInfo: text(first["cpu_info"]), modelType: text(first["model_type"]),
-                                modelSize: Int(try number(first, "model_size")), gpuLayers: Int(try number(first, "n_gpu_layers")), settings: settings, tests: tests)
+                                modelSize: try whole(first, "model_size"), gpuLayers: try whole(first, "n_gpu_layers"), settings: settings, tests: tests)
     }
 }
 
@@ -600,8 +605,8 @@ public enum Qualification {
                 } else if let known = AppleSilicon.bandwidthGBs(chip: h.chip, gpuCores: h.gpuCores) {
                     if let listed = row.bandwidthGBs {
                         if listed == known { basePP = r.promptRate; baseTG = r.generationRate }
-                        else { baselineMissing = "the reference row lists a memory bandwidth of \(Int(listed)) GB/s, and \(h.chip) with \(h.gpuCores) GPU cores has \(Int(known)) GB/s: it is not this Mac's row" }
-                    } else { baselineMissing = "the reference row lists no memory bandwidth, so it cannot be checked against this Mac's \(Int(known)) GB/s" }
+                        else { baselineMissing = "the reference row lists a memory bandwidth of \(String(format: "%.0f", listed)) GB/s, and \(h.chip) with \(h.gpuCores) GPU cores has \(String(format: "%.0f", known)) GB/s: it is not this Mac's row" }
+                    } else { baselineMissing = "the reference row lists no memory bandwidth, so it cannot be checked against this Mac's \(String(format: "%.0f", known)) GB/s" }
                 } else { baselineMissing = "the memory bandwidth of \(h.chip) with \(h.gpuCores) GPU cores is not known to this version, so the reference row cannot be checked" }
             } else { baselineMissing = input.reference?.reason ?? "no reference was looked up" }
         case .macosGuestMetalShim, .ubuntuGuestVenus, .debianGuestVenus:
@@ -739,7 +744,10 @@ public struct MLXBenchOutput: Codable, Equatable, Sendable {
         guard let timing, let p = timing["prompt_tokens"], let g = timing["generation_tokens"], let averages, let ap = averages["prompt_tps"], let ag = averages["generation_tps"], !trials.isEmpty else {
             throw UTMError(.invalidInput, "mlx_lm.benchmark did not print its timing line, its trials and its averages")
         }
-        return MLXBenchOutput(promptTokens: Int(p), generatedTokens: Int(g), batchSize: Int(timing["batch_size"] ?? 1), trials: trials, promptRate: ap, generationRate: ag, peakMemoryGB: averages["peak_memory"] ?? 0)
+        guard let prompt = Int(exactly: p), let generated = Int(exactly: g), let batch = Int(exactly: timing["batch_size"] ?? 1) else {
+            throw UTMError(.invalidInput, "the token counts of mlx_lm.benchmark are not whole numbers")
+        }
+        return MLXBenchOutput(promptTokens: prompt, generatedTokens: generated, batchSize: batch, trials: trials, promptRate: ap, generationRate: ag, peakMemoryGB: averages["peak_memory"] ?? 0)
     }
 }
 

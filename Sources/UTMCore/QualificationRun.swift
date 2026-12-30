@@ -169,16 +169,25 @@ public final class Qualifier {
     /// nothing was left.
     func endLeftover(_ folder: URL, _ what: String) -> String? {
         guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), pid > 1 else { return nil }
-        func alive() -> Bool { runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok }
-        func gone(after signal: [String]) -> Bool {
+        // "kill -0" that ran and failed means the process is gone. One that could not be started, or was itself ended
+        // at its time limit, says nothing about the process.
+        enum Seen { case alive, gone, unknown }
+        func look() -> Seen { let r = runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10); return r.local != nil ? .unknown : (r.ok ? .alive : .gone) }
+        func after(_ signal: [String]) -> Seen {
             _ = runner.run("/bin/kill", signal + ["\(pid)"], timeout: 10)
-            for _ in 0..<20 { if !alive() { return true }; pause(0.5) }
-            return !alive()
+            var seen = look()
+            for _ in 0..<20 where seen == .alive { pause(0.5); seen = look() }
+            return seen
         }
-        guard alive() else { return nil }
-        if gone(after: []) || gone(after: ["-9"]) { return "\(what) was still running after its time limit and was ended (process \(pid))" }
+        var seen = look()
+        if seen == .gone { return nil }
+        if seen == .alive { seen = after([]) }
+        if seen == .alive { seen = after(["-9"]) }
+        if seen == .gone { return "\(what) was still running after its time limit and was ended (process \(pid))" }
         try? Files.write("\(pid)\n", to: folder.appendingPathComponent("leftover-pid"), mode: 0o644)
-        return "\(what) was still running after its time limit and could not be ended: process \(pid) is still there, and the files of this run may still change"
+        return seen == .alive
+            ? "\(what) was still running after its time limit and could not be ended: process \(pid) is still there, and the files of this run may still change"
+            : "it could not be found out whether \(what) (process \(pid)) still runs after its time limit: the files of this run may still change"
     }
 
     /// What this Mac is, from the system's own answers.
@@ -275,10 +284,13 @@ public extension CopyManager {
     /// What must hold before a benchmark is started in a guest. A guest below the minimum is never measured, and
     /// a path that is compared with native Metal is not measured without a native run on this Mac that is itself
     /// a valid reference run: its result could only be unverified.
+    /// `assignedMiB` is the machine's allocation as the adapter holds it now, not what it was created with;
+    /// `reportedMiB` is what the running guest says it has, which is a little less than it was given.
     internal static func qualificationPreflight(_ name: String, path: QualificationPath, assignedMiB: Int?, reportedMiB: Int, hardware: HostHardware, baseline: NativeBaseline?) throws {
-        let minimum = ReferenceWorkload.minimumGuestMemoryMiB
-        // A guest reports a little less than it was given; where the plan does not say, that much is allowed for.
-        let memory = assignedMiB ?? (reportedMiB >= minimum - 512 ? max(reportedMiB, minimum) : reportedMiB)
+        let minimum = ReferenceWorkload.minimumGuestMemoryMiB, allowance = 512
+        // Both must hold where both are known: the allocation, and a guest that really has about that much.
+        var memory = assignedMiB ?? (reportedMiB >= minimum - allowance ? max(reportedMiB, minimum) : reportedMiB)
+        if reportedMiB > 0, reportedMiB < minimum - allowance { memory = min(memory, reportedMiB) }
         guard memory >= minimum else {
             throw UTMError(.invalidInput, "\(name) has \(memory) MiB; the reference benchmark is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
         }
@@ -314,6 +326,7 @@ public extension CopyManager {
             case "state=none": return .nothingRan
             case "state=ended": return .ended
             case "state=running": return .stillRunning
+            case "state=unknown": return .unknown("docker could not list the container")
             default: return .unknown("the answer was not understood")
             }
         }
@@ -327,11 +340,13 @@ public extension CopyManager {
         let wait = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \"$p\" 2>/dev/null || break; sleep 0.5; done"
         let process = "p=$(cat \(remote)/pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then kill \"$p\" 2>/dev/null; \(wait); "
             + "if kill -0 \"$p\" 2>/dev/null; then kill -9 \"$p\" 2>/dev/null; \(wait); fi; "
-            + "if kill -0 \"$p\" 2>/dev/null; then r=running; elif [ \"$r\" != running ]; then r=ended; fi; fi; echo \"state=$r\""
+            + "if kill -0 \"$p\" 2>/dev/null; then r=running; elif [ \"$r\" = none ]; then r=ended; fi; fi; echo \"state=$r\""
         guard let container else { return "r=none; " + process }
         // The recorded process is the shell that started the container; the tool is the container.
-        let listed = "[ -n \"$(docker ps -q --filter name=^\(container)$)\" ]"
-        return "r=none; if \(listed); then docker rm -f \(container) >/dev/null 2>&1; if \(listed); then r=running; else r=ended; fi; fi; " + process
+        // A listing that failed is not an empty listing: the state is then unknown and stays so.
+        let listing = "docker ps -q --filter name=^\(container)$"
+        return "r=none; c=$(\(listing)) || r=unknown; if [ \"$r\" = none ] && [ -n \"$c\" ]; then docker rm -f \(container) >/dev/null 2>&1; c=$(\(listing)) || r=unknown; "
+            + "if [ \"$r\" = none ]; then if [ -n \"$c\" ]; then r=running; else r=ended; fi; fi; fi; " + process
     }
 
     /// One reading of a macOS guest's own GPU client list for the tool's process: "pid <n>", then the lines the
@@ -364,7 +379,10 @@ public extension CopyManager {
         // Nothing is started in a guest that is too small, or that has no valid native run to be compared with.
         let reported = Int(session.run(kind.isLinux ? "awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo" : "echo $(( $(sysctl -n hw.memsize) / 1048576 ))", timeout: 30).stdout) ?? 0
         let baseline = path.qualifies ? qualifier.store.baseline() : nil
-        try CopyManager.qualificationPreflight(name, path: path, assignedMiB: r.plan?.resources.memoryMiB, reportedMiB: reported, hardware: hardware, baseline: baseline)
+        // The allocation the machine has now, from the configuration the adapter holds: the plan is what it was created with.
+        let held = try? BundleConfig(bundle: try vm.registeredBundle(r.id))
+        let assigned = held.flatMap { $0.memoryMiB > 0 ? $0.memoryMiB : nil }
+        try CopyManager.qualificationPreflight(name, path: path, assignedMiB: assigned, reportedMiB: reported, hardware: hardware, baseline: baseline)
         let id = QualificationStore.identifier(path), folder = qualifier.store.folder(id)
         try Files.makeDirectory(folder, mode: 0o755)
         let progress = qualifier.progress
@@ -374,9 +392,9 @@ public extension CopyManager {
         let memoryMiB = reported
         let cores = Int(session.run(kind.isLinux ? "nproc" : "sysctl -n hw.ncpu", timeout: 30).stdout) ?? 0
         var guest = GuestConfiguration(kind: kind, system: system, base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest,
-                                       builderCommit: r.plan?.base.builderCommit, cpuCores: r.plan?.resources.cpuCores ?? cores,
-                                       // What the plan assigned; the guest reports a little less than it was given.
-                                       memoryMiB: r.plan?.resources.memoryMiB ?? memoryMiB, virtualization: kind.isLinux ? "qemu-hvf" : "apple-virtualization")
+                                       builderCommit: r.plan?.base.builderCommit, cpuCores: held.flatMap { $0.cpuCores > 0 ? $0.cpuCores : nil } ?? cores,
+                                       // What the machine is given now; the guest reports a little less than that.
+                                       memoryMiB: assigned ?? memoryMiB, virtualization: kind.isLinux ? "qemu-hvf" : "apple-virtualization")
         if kind == .macos {
             guest.shimRevision = session.run("shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library) | cut -d' ' -f1", timeout: 60).stdout
             guest.shimMode = shim && !cpu ? "on" : "off"
