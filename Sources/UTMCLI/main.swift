@@ -67,6 +67,24 @@ Instances
   utm-cli put <name> <file> <path in the guest>
   utm-cli bench <name> --url <url in the guest> --request <file.json> [--warm 5] [--metrics <key>]
                 [--evidence <pattern>]... [--artifact <path in the guest>]... [--output <folder>]
+                                               an application's HTTP interface, measured; it qualifies no hardware
+
+Hardware qualification (the reference benchmark: llama-bench with Llama 2 7B Q4_0, 512 prompt tokens, 128
+generated, 5 repetitions; the tool and the model are yours and are verified, nothing is downloaded for you)
+  utm-cli init --llama-bench <path> --model <Llama-2-7B-Q4_0.gguf> [--snapshot <file>]
+                                               once: measures native Metal on this Mac and compares it with the
+                                               developers' rates for exactly this chip and GPU core count. A path
+                                               without a valid reference benchmark is unverified. Creating and
+                                               starting instances never runs or needs a benchmark
+  utm-cli qualify native --llama-bench <path> --model <gguf> [--cpu]      a voluntary new native run; --cpu is a control
+  utm-cli qualify guest <name> (--llama-bench <path in the guest> | --container-image <image>)
+                --model <path in the guest> [--no-shim] [--cpu]
+                                               the same benchmark in a running instance of at least 8192 MiB,
+                                               compared with native Metal measured on this Mac
+  utm-cli qualify show [<record>] [--all]      each path's grade, the measurements, the evidence and the reasons
+  utm-cli qualify evaluate <record.json>       the result calculated again from a record's inputs
+  utm-cli qualify mlx [<name>] --benchmark <mlx_lm.benchmark> --model <folder> [--shim]
+                                               the additional MLX measurement, reported apart; qualifies nothing
 
 Workspace (JupyterLab is in every base built with this version, and off)
   utm-cli workspace <name> web [--port <n>]    the Web mode: JupyterLab runs in the guest, on its loopback address,
@@ -390,6 +408,8 @@ do {
     case "start", "stop", "restart", "remove", "status", "list", "ssh", "put": try instanceCommand(argv[0], rest)
     case "replace": try replaceCommand(rest)
     case "bench": try benchCommand(rest)
+    case "init": try initCommand(rest)
+    case "qualify": try qualifyCommand(rest)
     case "build": try buildCommand(rest)
     case "copy": try copyCommand(rest)
     case "verify": try verifyCommand(rest)

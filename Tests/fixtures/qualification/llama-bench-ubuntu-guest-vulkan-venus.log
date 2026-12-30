@@ -1,0 +1,12 @@
+llama_prepare_model_devices: using device Vulkan0 (Virtio-GPU Venus (Apple M4)) (0000:00:02.0) - 16384 MiB free
+load_tensors: offloading output layer to GPU
+load_tensors: offloading 31 repeating layers to GPU
+load_tensors: offloaded 33/33 layers to GPU
+load_tensors:      Vulkan0 model buffer size =  3545.33 MiB
+load_tensors:  Vulkan_Host model buffer size =    70.31 MiB
+llama_kv_cache:    Vulkan0 KV buffer size =   256.00 MiB
+sched_reserve:    Vulkan0 compute buffer size =    89.01 MiB
+sched_reserve: Vulkan_Host compute buffer size =    40.52 MiB
+llama_kv_cache:    Vulkan0 KV buffer size =   128.00 MiB
+sched_reserve:    Vulkan0 compute buffer size =    22.19 MiB
+sched_reserve: Vulkan_Host compute buffer size =    10.07 MiB

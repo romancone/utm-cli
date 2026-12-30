@@ -1,0 +1,212 @@
+{
+  "files": {
+    "bench.json": "3b6e34787fc8a390060501332eed2181836c23707c8de36b4d306bafe9e8a512",
+    "bench.log": "389e2bd7f69ed7f4d5c14d5b7065a47c089af3a2b089f1d8d8e4c2c1360159cc"
+  },
+  "id": "native-metal-20261230T085848Z",
+  "input": {
+    "bench": {
+      "backends": "MTL,BLAS",
+      "buildCommit": "d2413cefa",
+      "buildNumber": 13526,
+      "cpuInfo": "Accelerate, Apple M4",
+      "gpuInfo": "Apple M4",
+      "gpuLayers": 99,
+      "modelSize": 3791273984,
+      "modelType": "llama 7B Q4_0",
+      "settings": {
+        "cpu_mask": "0x0",
+        "cpu_strict": "false",
+        "devices": "auto",
+        "embeddings": "false",
+        "fit_min_ctx": "0",
+        "fit_target": "0",
+        "flash_attn": "-1",
+        "lazy_mode": "auto",
+        "load_mode": "auto",
+        "main_gpu": "0",
+        "model_filename": "/Users/owner/utm-data/cache/models/Llama-2-7B-GGUF/Llama-2-7B-Q4_0.gguf",
+        "model_n_params": "6738415616",
+        "n_batch": "2048",
+        "n_cpu_moe": "0",
+        "n_depth": "0",
+        "n_threads": "4",
+        "n_ubatch": "512",
+        "no_host": "false",
+        "no_kv_offload": "false",
+        "no_op_offload": "0",
+        "poll": "50",
+        "repack": "true",
+        "split_mode": "layer",
+        "tensor_buft_overrides": "none",
+        "tensor_split": "0.00",
+        "type_k": "f16",
+        "type_v": "f16"
+      },
+      "tests": [
+        {
+          "averageRate": 252.255524,
+          "deviation": 0.385872,
+          "generatedTokens": 0,
+          "nanoseconds": [
+            2034230917,
+            2028322667,
+            2030593667,
+            2029527667,
+            2025783875
+          ],
+          "promptTokens": 512,
+          "rates": [
+            251.692,
+            252.425,
+            252.143,
+            252.275,
+            252.742
+          ],
+          "taken": "2026-12-30T08:58:50Z"
+        },
+        {
+          "averageRate": 24.313688,
+          "deviation": 0.113369,
+          "generatedTokens": 128,
+          "nanoseconds": [
+            5307642917,
+            5257701875,
+            5251244542,
+            5246159000,
+            5260333333
+          ],
+          "promptTokens": 0,
+          "rates": [
+            24.1162,
+            24.3452,
+            24.3752,
+            24.3988,
+            24.3331
+          ],
+          "taken": "2026-12-30T08:59:32Z"
+        }
+      ]
+    },
+    "evidence": {
+      "device": "llama_prepare_model_devices: using device MTL0 (Apple M4) (unknown id) - 12123 MiB free",
+      "deviceBufferMiB": 3545.33,
+      "gpuProcess": "llama-bench (process 81067)",
+      "gpuSeconds": 34.11751375,
+      "layersOnGPU": 33,
+      "layersTotal": 33,
+      "lines": [
+        "load_tensors: offloaded 33/33 layers to GPU",
+        "load_tensors:   CPU_Mapped model buffer size =    70.31 MiB",
+        "load_tensors:  MTL0_Mapped model buffer size =    70.33 MiB",
+        "load_tensors:  MTL0_Mapped model buffer size =  3475.00 MiB",
+        "llama_prepare_model_devices: using device MTL0 (Apple M4) (unknown id) - 12123 MiB free"
+      ],
+      "otherBufferMiB": 70.31,
+      "process": "llama-bench, process 81067 on this Mac"
+    },
+    "failures": [],
+    "hardware": {
+      "chip": "M4",
+      "cpuCores": 10,
+      "gpuCores": 10,
+      "hostOS": "macOS 27.3 (26C62)",
+      "memoryGiB": 16,
+      "model": "Mac16,1"
+    },
+    "memory": {
+      "after": "System-wide memory free percentage: 76%; swap total = 7168.00M  used = 5472.75M  free = 1695.25M  (encrypted)",
+      "before": "System-wide memory free percentage: 76%; swap total = 7168.00M  used = 5544.75M  free = 1623.25M  (encrypted)"
+    },
+    "path": "native-metal",
+    "reference": {
+      "consulted": [
+        "original: read"
+      ],
+      "reason": "the row for M4 with 10 GPU cores in the original",
+      "row": {
+        "bandwidthGBs": 120,
+        "chip": "M4",
+        "generationRate": 24.11,
+        "gpuCores": 10,
+        "marker": "✅",
+        "promptRate": 221.29,
+        "revision": "8e672ef"
+      },
+      "source": {
+        "bodySHA256": "1073d12377966de6e519aa4c39526a1e1646633f00ded17107fbedc44a6e60c8",
+        "dated": "2026-12-12T20:30:21Z",
+        "kind": "original",
+        "location": "https://github.com/ggml-org/llama.cpp/discussions/4167",
+        "read": "2026-12-30T09:00:29Z"
+      },
+      "status": "found"
+    },
+    "taken": "2026-12-30T09:00:29Z",
+    "workload": {
+      "arguments": [
+        "-p",
+        "512",
+        "-n",
+        "128",
+        "-r",
+        "5",
+        "-ngl",
+        "99",
+        "--delay",
+        "30",
+        "-o",
+        "json",
+        "-v"
+      ],
+      "modelFile": "Llama-2-7B-Q4_0.gguf",
+      "modelSHA256": "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
+      "tool": "/Users/owner/utm-data/cache/llama-b13526/llama-bench",
+      "toolRevision": "version: 1.2.0-dev (build 13526, commit d2413cefa)",
+      "toolSHA256": "4693c5c83a4513ec3a903ddd0edd2c26d8647d8cbf696483a51dbb386ee23f99"
+    }
+  },
+  "result": {
+    "gpu": {
+      "observedBackend": "metal",
+      "reasons": [
+        "the tool placed 33 of 33 layers on a GPU device",
+        "llama_prepare_model_devices: using device MTL0 (Apple M4) (unknown id) - 12123 MiB free",
+        "3545 MiB of the model's 3616 MiB are in buffers of the GPU device",
+        "llama-bench (process 81067) spent 34.1 s on the GPU; the measured tests took 36.5 s"
+      ],
+      "status": "verified"
+    },
+    "grade": "pass",
+    "metrics": [
+      {
+        "baseline": 221.29,
+        "deviationPercent": 13.993187220389537,
+        "grade": "pass",
+        "measured": 252.255524,
+        "minimumPercent": 90,
+        "name": "PP512",
+        "ratioPercent": 113.99318722038954,
+        "reason": "113.99% of the reference, at least 90%"
+      },
+      {
+        "baseline": 24.11,
+        "deviationPercent": 0.844827872252174,
+        "grade": "pass",
+        "measured": 24.313688,
+        "minimumPercent": 90,
+        "name": "TG128",
+        "ratioPercent": 100.84482787225217,
+        "reason": "100.84% of the reference, at least 90%"
+      }
+    ],
+    "path": "native-metal",
+    "qualifies": true,
+    "reasons": [
+      "PP512: 113.99% of the reference, at least 90%",
+      "TG128: 100.84% of the reference, at least 90%",
+      "GPU check: metal, verified"
+    ]
+  },
+  "schema": 2
+}

@@ -1,0 +1,12 @@
+llama_prepare_model_devices: using device MTL0 (Apple M4) (unknown id) - 12123 MiB free
+load_tensors: offloading 0 repeating layers to GPU
+load_tensors: offloaded 0/33 layers to GPU
+load_tensors:   CPU_Mapped model buffer size =    70.33 MiB
+load_tensors:   CPU_Mapped model buffer size =     0.02 MiB
+load_tensors:   CPU_Mapped model buffer size =     0.02 MiB
+load_tensors:   CPU_Mapped model buffer size =     0.02 MiB
+load_tensors:   CPU_REPACK model buffer size =  3544.31 MiB
+llama_kv_cache:        CPU KV buffer size =   256.00 MiB
+sched_reserve:        CPU compute buffer size =   105.02 MiB
+llama_kv_cache:        CPU KV buffer size =   128.00 MiB
+sched_reserve:        CPU compute buffer size =    26.19 MiB

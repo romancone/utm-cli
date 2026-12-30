@@ -1,0 +1,15 @@
+2026-12-30 01:03:21.502 metal-capabilities[846:5736] [LumeMetalCapabilities] Enabled for metal-capabilities (appleFamilyMax=1009 maxThreadgroupMemory=65536)
+2026-12-30 01:03:21.534 llama-bench[844:5744] [LumeMetalCapabilities] Enabled for llama-bench (appleFamilyMax=1009 maxThreadgroupMemory=65536)
+llama_prepare_model_devices: using device MTL0 (Apple Paravirtual device) (unknown id) - 5461 MiB free
+load_tensors: offloading output layer to GPU
+load_tensors: offloading 31 repeating layers to GPU
+load_tensors: offloaded 33/33 layers to GPU
+load_tensors:   CPU_Mapped model buffer size =    70.31 MiB
+load_tensors:  MTL0_Mapped model buffer size =    70.33 MiB
+load_tensors:  MTL0_Mapped model buffer size =  3475.00 MiB
+llama_kv_cache:       MTL0 KV buffer size =   256.00 MiB
+sched_reserve:       MTL0 compute buffer size =    81.01 MiB
+sched_reserve:        CPU compute buffer size =    40.52 MiB
+llama_kv_cache:       MTL0 KV buffer size =   128.00 MiB
+sched_reserve:       MTL0 compute buffer size =    56.33 MiB
+sched_reserve:        CPU compute buffer size =    10.07 MiB
