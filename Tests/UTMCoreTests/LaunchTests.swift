@@ -410,6 +410,43 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         for _ in 0..<60 where !released { released = Network.loopbackPortFree(port); if !released { usleep(50_000) } }
         #expect(released)
     }
+    /// After a start the workspace forward comes back only to JupyterLab itself. Another program on the guest port
+    /// gets no forward, and the instance is started all the same.
+    @Test func aStartReopensTheWorkspaceForwardOnlyToJupyterLabItself() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: "PORT=28080\nUTM_VAR_API={PORT}/v1\n", in: w.dir))
+        w.s.m.sleep = { _ in }
+        var owned = false, said: [String] = []
+        w.s.m.log = { said.append($0) }
+        let earlier = w.s.guest.runner.handler
+        w.s.guest.runner.handler = { exe, args in
+            let command = exe == "/usr/bin/ssh" ? (args.last ?? "") : ""
+            if command.hasSuffix("utm-workspace status") { return ProcessResult(status: 0, stdout: "mode=web service=active port=8888 jupyterlab=4.7.0 files=/Users/vmuser/workspace") }
+            if command.contains("org.utm.base.workspace") { return ProcessResult(status: owned ? 0 : 1) }       // who listens on the port
+            if command.contains("/api/status") { return ProcessResult(status: 0, stdout: "403") }                // whoever it is answers 403
+            return earlier(exe, args)
+        }
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        var r = try w.s.m.load("demo")
+        r.workspace = WorkspaceState(web: true); try w.s.m.save(r)
+        let spawnedBefore = w.spawned.count
+        // Something else holds the port and answers 403: no forward, a line that says so, and the start succeeds.
+        let again = try w.s.m.start("demo", waitSeconds: 5)
+        let refused = try w.s.m.load("demo")
+        #expect(again.alreadyRunning && w.spawned.count == spawnedBefore && refused.workspace?.forward == nil)
+        #expect(said.contains { $0.contains("the workspace forward was not opened: JupyterLab does not listen and answer") })
+        // JupyterLab's own process listens: the forward is opened to the workspace port.
+        owned = true
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        let forward = try #require(try w.s.m.load("demo").workspace?.forward)
+        defer { _ = kill(forward.process.pid, SIGKILL) }
+        #expect(w.spawned.count == spawnedBefore + 1 && w.forwardArgument(w.spawned.last ?? []).hasSuffix(":127.0.0.1:8888") && forward.guestPort == 8888)
+        // It goes again as soon as another program has taken the port: the address is not left as the workspace.
+        owned = false
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        let taken = try w.s.m.load("demo")
+        #expect(taken.workspace?.forward == nil && !forward.process.isAlive(runner: SystemRunner()))
+    }
     @Test func aStartThatBootsTheMachineDropsTheForwardsOfTheEarlierRun() throws {
         let w = try World()
         let made = try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))

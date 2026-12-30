@@ -655,7 +655,7 @@ public final class CopyManager {
         }
         // An instance in the Web mode gets its workspace forward back; the guest kept the mode over the restart.
         if r.workspace?.web == true {
-            do { try openWorkspaceForward(&r, session: session, port: nil) }
+            do { if let why = try restoreWorkspaceForward(&r, session: session) { log("\(name): the workspace forward was not opened: \(why). The instance runs; utm-cli workspace \(name) status shows the service") } }
             catch let e as UTMError { log("\(name): the workspace forward was not opened: \(e.message). The instance runs; utm-cli workspace \(name) web opens it") }
         }
         return StartResult(address: address, port: session.port, seconds: Int(Date().timeIntervalSince(began)), hostKey: session.hostKeyFingerprint() ?? "",

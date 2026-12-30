@@ -36,6 +36,30 @@ public extension CopyManager {
             : "p=$(launchctl print gui/$(id -u)/org.utm.base.workspace 2>/dev/null | awk '$1 == \"pid\" {print $3; exit}'); [ -n \"$p\" ] && /usr/sbin/lsof -nP -a -p \"$p\" -iTCP:\(port) -sTCP:LISTEN >/dev/null 2>&1"
     }
 
+    /// Whether JupyterLab itself answers on the guest port: its service is up, the process of that service is the
+    /// one that listens, and a request without the token is refused the way JupyterLab refuses it. Asked at most
+    /// `tries` times, two seconds apart. Every way to a forward goes through this.
+    internal func workspaceAnswers(_ r: CopyRecord, session: GuestSSH, tries: Int) -> Bool {
+        for attempt in 0..<tries {
+            let service = CopyManager.fields(session.run("\(CopyManager.workspaceHelper) status").stdout)["service"]
+            if service == "active", session.run(CopyManager.workspaceListens(r.kind)).succeeded,
+               session.run("curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:\(CopyManager.workspaceGuestPort)/api/status").stdout == "403" { return true }
+            if attempt + 1 < tries { sleep(2) }
+        }
+        return false
+    }
+    /// The forward of an instance in the Web mode after a start: opened again only to JupyterLab itself. When
+    /// something else holds the guest port, no forward stays that would show that program as the workspace.
+    /// Returns why no forward is open, or nil.
+    internal func restoreWorkspaceForward(_ r: inout CopyRecord, session: GuestSSH) throws -> String? {
+        guard workspaceAnswers(r, session: session, tries: 30) else {
+            try closeWorkspaceForward(&r); try save(r)
+            return "JupyterLab does not listen and answer on the guest's loopback port \(CopyManager.workspaceGuestPort)"
+        }
+        try openWorkspaceForward(&r, session: session, port: nil)
+        return nil
+    }
+
     internal func workspaceSession(_ r: CopyRecord) throws -> GuestSSH {
         guard let (_, session) = reachableSession(r) else { throw UTMError(.state, "\(r.name) does not answer on SSH; start it first: utm-cli start \(r.name)") }
         guard session.run("test -x \(CopyManager.workspaceHelper)").succeeded else {
@@ -70,14 +94,7 @@ public extension CopyManager {
                 r.workspace = WorkspaceState(web: true, forward: r.workspace?.forward, lastPort: r.workspace?.lastPort); try save(r)
                 // JupyterLab itself must answer: its service is up, and a request without the token is refused the
                 // way JupyterLab refuses it. Another program on that port of the guest is not taken for it.
-                var up = false
-                for _ in 0..<60 {
-                    let service = CopyManager.fields(session.run("\(CopyManager.workspaceHelper) status").stdout)["service"]
-                    if service == "active", session.run(CopyManager.workspaceListens(r.kind)).succeeded,
-                       session.run("curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:\(CopyManager.workspaceGuestPort)/api/status").stdout == "403" { up = true; break }
-                    sleep(2)
-                }
-                guard up else { throw UTMError(.guest, "the workspace of \(name) was enabled, but JupyterLab does not listen and answer on the guest's loopback port \(CopyManager.workspaceGuestPort). If another program uses that port in the guest, give it another one; utm-cli workspace \(name) status shows the service") }
+                guard workspaceAnswers(r, session: session, tries: 60) else { throw UTMError(.guest, "the workspace of \(name) was enabled, but JupyterLab does not listen and answer on the guest's loopback port \(CopyManager.workspaceGuestPort). If another program uses that port in the guest, give it another one; utm-cli workspace \(name) status shows the service") }
                 try openWorkspaceForward(&r, session: session, port: port)
             } else {
                 // The guest first: the record says CLI only once the guest has confirmed it.
