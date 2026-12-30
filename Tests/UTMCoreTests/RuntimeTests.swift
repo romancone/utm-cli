@@ -181,6 +181,28 @@ enum Shared {
         #expect(Shared.kind { try verifier.checkManifest(a.manifest, pin: pinned) } == .digestMismatch)
         #expect(Shared.kind { try verifier.checkManifest(a.manifest, pin: BasePin(os: .ubuntu, release: "26.04", revision: "r2")) } == .incompatible)
     }
+    /// A published archive is one build of its inputs. A run counts for it only when the record names that build.
+    @Test func aRunOnTheInputsAloneDoesNotMakeADownloadedArchiveTested() throws {
+        let dir = try Fixture.temporary(), a = try Self.archive(dir), verifier = ArtifactVerifier(runner: SystemRunner())
+        let checked = try verifier.verifyArchive(a.zip, manifest: a.manifest, pin: Self.pin)
+        let base = try verifier.extract(a.zip, checked: checked, pin: Self.pin, into: dir.appendingPathComponent("bases"))
+        #expect(base.origin == .downloadedArchive)
+        let folder = dir.appendingPathComponent("app"); try Files.makeDirectory(folder)
+        try Files.write("services: {}\n", to: folder.appendingPathComponent("compose.yaml"), mode: 0o644)
+        let app = try ApplicationRecipe.load(folder: folder, os: .linux)
+        let inputs = ["source_sha256": String(repeating: "1", count: 64), "cloud_init_sha256": String(repeating: "7", count: 64)]
+        let archive = checked.archiveSHA256, builder = String(repeating: "8", count: 40)
+        func verdict(_ more: [String: String]) -> (Compatibility.Verdict, [String]) {
+            let record = Compatibility.Tested(base: Self.tag, baseInputs: inputs.merging(more) { $1 }, application: app.id,
+                                              applicationFiles: Dictionary(uniqueKeysWithValues: app.files.map { ($0.name, $0.sha256) }), runtime: "Docker Compose", backend: "vulkan-venus", evidence: "results.md")
+            return (Compatibility.evaluate(base: base, application: app, hostArchitecture: "arm64", tested: [record]).verdict, record.differences(base: base, application: app))
+        }
+        #expect(verdict([:]) == (.untested, ["the record does not name the archive_sha256 of the published build", "the record does not name the builder_commit of the published build"]))
+        #expect(verdict(["archive_sha256": archive]) == (.untested, ["the record does not name the builder_commit of the published build"]))
+        #expect(verdict(["archive_sha256": String(repeating: "0", count: 64), "builder_commit": builder]) == (.untested, ["the archive_sha256 of the base differs"]))
+        #expect(verdict(["archive_sha256": archive, "builder_commit": String(repeating: "9", count: 40)]) == (.untested, ["the builder_commit of the base differs"]))
+        #expect(verdict(["archive_sha256": archive, "builder_commit": builder]) == (.verified, []))
+    }
     @Test func aBaseForAnotherArchitectureIsIncompatible() throws {
         let dir = try Fixture.temporary(), a = try Self.archive(dir)
         var verifier = ArtifactVerifier(runner: SystemRunner())

@@ -198,6 +198,11 @@ public struct Compatibility: Equatable, Codable {
             if mine["builder_commit"] == nil, let builder = base.builderCommit { mine["builder_commit"] = builder }
             // A record that leaves an input out has not shown that input to be the same: it is no exact match.
             for k in BasePin.requiredInputs(base.guest) where baseInputs[k] == nil { out.append("the record does not name the \(k) of the base it was run on") }
+            // A published archive is one build of its inputs, and another build of them is another archive. A run
+            // counts for it only when the record names that build: its archive and its builder.
+            if base.origin == .downloadedArchive {
+                for k in ["archive_sha256", "builder_commit"] where baseInputs[k] == nil { out.append("the record does not name the \(k) of the published build") }
+            }
             for (k, v) in baseInputs.sorted(by: { $0.key < $1.key }) where mine[k] != v { out.append(mine[k] == nil ? "the base in hand does not show its \(k)" : "the \(k) of the base differs") }
             if base.guest.runtime != runtime { out.append("the runtime is \(base.guest.runtime)") }
             if base.guest.computeBackend != backend { out.append("the guest's GPU path is \(base.guest.computeBackend)") }

@@ -293,6 +293,10 @@ import Testing
                                  application: app.id, applicationFiles: Dictionary(uniqueKeysWithValues: app.files.map { ($0.name, $0.sha256) }), runtime: "Docker Compose", backend: "vulkan-venus", evidence: "results.md")
         }
         #expect(tested(commit).differences(base: base, application: app).isEmpty)
+        // A base built here is made from the inputs: a run on the inputs alone is a run on such a base.
+        let alone = Compatibility.Tested(base: "debian-13-arm64-r1", baseInputs: ["source_sha512": source, "cloud_init_sha256": document], application: app.id,
+                                         applicationFiles: Dictionary(uniqueKeysWithValues: app.files.map { ($0.name, $0.sha256) }), runtime: "Docker Compose", backend: "vulkan-venus", evidence: "results.md")
+        #expect(alone.differences(base: base, application: app).isEmpty)
         #expect(tested(String(repeating: "6", count: 40)).differences(base: base, application: app) == ["the builder_commit of the base differs"])
     }
     @Test func aSealedBundleIsPackedTheSameWhateverTheTimeZoneAndPassesTheArchiveCheck() throws {
