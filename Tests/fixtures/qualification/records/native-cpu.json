@@ -1,0 +1,242 @@
+{
+  "files" : {
+    "bench.json" : "b6c0b1b0b76d82ed1ae613a48833667621e355a4d0d35324e432a94f22df1801",
+    "bench.log" : "478f722356b13d7511ce0b4c6dc9efd22110328a75bcd97984afb11cadf3b516"
+  },
+  "id" : "native-cpu-20261230T090029Z",
+  "input" : {
+    "bench" : {
+      "backends" : "MTL,BLAS",
+      "buildCommit" : "d2413cefa",
+      "buildNumber" : 13526,
+      "cpuInfo" : "Accelerate, Apple M4",
+      "gpuInfo" : "Apple M4",
+      "gpuLayers" : 0,
+      "modelSize" : 3791273984,
+      "modelType" : "llama 7B Q4_0",
+      "settings" : {
+        "cpu_mask" : "0x0",
+        "cpu_strict" : "false",
+        "devices" : "auto",
+        "embeddings" : "false",
+        "fit_min_ctx" : "0",
+        "fit_target" : "0",
+        "flash_attn" : "-1",
+        "lazy_mode" : "auto",
+        "load_mode" : "auto",
+        "main_gpu" : "0",
+        "model_filename" : "/Users/owner/utm-data/cache/models/Llama-2-7B-GGUF/Llama-2-7B-Q4_0.gguf",
+        "model_n_params" : "6738415616",
+        "n_batch" : "2048",
+        "n_cpu_moe" : "0",
+        "n_depth" : "0",
+        "n_threads" : "4",
+        "n_ubatch" : "512",
+        "no_host" : "false",
+        "no_kv_offload" : "false",
+        "no_op_offload" : "0",
+        "poll" : "50",
+        "repack" : "true",
+        "split_mode" : "layer",
+        "tensor_buft_overrides" : "none",
+        "tensor_split" : "0.00",
+        "type_k" : "f16",
+        "type_v" : "f16"
+      },
+      "tests" : [
+        {
+          "averageRate" : 88.816661,
+          "deviation" : 1.190469,
+          "generatedTokens" : 0,
+          "nanoseconds" : [
+            5792391958,
+            5664441625,
+            5722500958,
+            5778067208,
+            5870162959
+          ],
+          "promptTokens" : 512,
+          "rates" : [
+            88.3918,
+            90.3884,
+            89.4714,
+            88.6109,
+            87.2207
+          ],
+          "taken" : "2026-12-30T09:00:32Z"
+        },
+        {
+          "averageRate" : 18.861283,
+          "deviation" : 0.035464,
+          "generatedTokens" : 128,
+          "nanoseconds" : [
+            6795060166,
+            6775779458,
+            6790077083,
+            6800529500,
+            6770593375
+          ],
+          "promptTokens" : 0,
+          "rates" : [
+            18.8372,
+            18.8908,
+            18.851,
+            18.8221,
+            18.9053
+          ],
+          "taken" : "2026-12-30T09:01:37Z"
+        }
+      ]
+    },
+    "evidence" : {
+      "device" : "llama_prepare_model_devices: using device MTL0 (Apple M4) (unknown id) - 12123 MiB free",
+      "deviceBufferMiB" : 0,
+      "gpuProcess" : "llama-bench (process 81280)",
+      "gpuSeconds" : 0.0003805,
+      "layersOnGPU" : 0,
+      "layersTotal" : 33,
+      "lines" : [
+        "load_tensors: offloaded 0/33 layers to GPU",
+        "load_tensors:   CPU_Mapped model buffer size =    70.33 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_Mapped model buffer size =     0.02 MiB",
+        "load_tensors:   CPU_REPACK model buffer size =  3544.31 MiB",
+        "llama_prepare_model_devices: using device MTL0 (Apple M4) (unknown id) - 12123 MiB free"
+      ],
+      "otherBufferMiB" : 3615.9199999999996,
+      "process" : "llama-bench, process 81280 on this Mac"
+    },
+    "failures" : [
+
+    ],
+    "hardware" : {
+      "chip" : "M4",
+      "cpuCores" : 10,
+      "gpuCores" : 10,
+      "hostOS" : "macOS 27.3 (26C62)",
+      "memoryGiB" : 16,
+      "model" : "Mac16,1"
+    },
+    "memory" : {
+      "after" : "System-wide memory free percentage: 71%; swap total = 6144.00M  used = 4924.25M  free = 1219.75M  (encrypted)",
+      "before" : "System-wide memory free percentage: 76%; swap total = 7168.00M  used = 5464.75M  free = 1703.25M  (encrypted)"
+    },
+    "path" : "native-cpu",
+    "taken" : "2026-12-30T09:02:42Z",
+    "workload" : {
+      "arguments" : [
+        "-p",
+        "512",
+        "-n",
+        "128",
+        "-r",
+        "5",
+        "-ngl",
+        "0",
+        "--delay",
+        "30",
+        "-o",
+        "json",
+        "-v"
+      ],
+      "modelFile" : "Llama-2-7B-Q4_0.gguf",
+      "modelSHA256" : "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
+      "tool" : "/Users/owner/utm-data/cache/llama-b13526/llama-bench",
+      "toolRevision" : "version: 1.2.0-dev (build 13526, commit d2413cefa)",
+      "toolSHA256" : "4693c5c83a4513ec3a903ddd0edd2c26d8647d8cbf696483a51dbb386ee23f99"
+    }
+  },
+  "result" : {
+    "gpu" : {
+      "observedBackend" : "cpu",
+      "reasons" : [
+        "the tool placed 0 of 33 layers on a GPU device"
+      ],
+      "status" : "verified"
+    },
+    "grade" : "unverified",
+    "metrics" : [
+      {
+        "grade" : "unverified",
+        "measured" : 88.816661,
+        "name" : "PP512",
+        "reason" : "a diagnostic control is not compared"
+      },
+      {
+        "grade" : "unverified",
+        "measured" : 18.861283,
+        "name" : "TG128",
+        "reason" : "a diagnostic control is not compared"
+      }
+    ],
+    "path" : "native-cpu",
+    "qualifies" : false,
+    "reasons" : [
+      "native-cpu is a diagnostic control; only the reference benchmark on a GPU path qualifies",
+      "GPU check: cpu, verified"
+    ]
+  },
+  "schema" : 1
+}

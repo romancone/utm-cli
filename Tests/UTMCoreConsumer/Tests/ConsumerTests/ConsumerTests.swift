@@ -429,3 +429,37 @@ import UTMCore
         #expect(throws: UTMError.self) { try LinuxSource(os: .debian, release: "13", url: "https://example.invalid/debian-13-generic-arm64-20261217-2695.qcow2", build: "20261217-2695", digest: "00") }
     }
 }
+
+@Suite struct HardwareQualification {
+    /// A consumer holds recorded measurements and nothing else: no executable, no stock adapter, no network
+    /// service. The grades and the reasons it calculates are the ones the record was stored with.
+    @Test func recordedMeasurementsAreEvaluatedByTheLibraryAlone() throws {
+        let expected: [(String, QualificationGrade, String)] = [("native-metal", .pass, "metal"), ("macos-guest-metal-shim", .pass, "metal-shim"),
+                                                                ("ubuntu-guest-vulkan-venus", .pass, "vulkan-venus"), ("native-cpu", .unverified, "cpu")]
+        for (name, grade, backend) in expected {
+            let record = try JSONDecoder().decode(QualificationRecord.self, from: Data(contentsOf: Scratch.fixtures.appendingPathComponent("qualification/records/\(name).json")))
+            let result = Qualification.evaluate(record.input)
+            #expect(result == record.result)
+            #expect(result.grade == grade && result.gpu.status == "verified" && result.gpu.observedBackend == backend)
+            #expect(result.reasons == record.result.reasons && result.metrics.map(\.reason) == record.result.metrics.map(\.reason))
+        }
+    }
+    @Test func aConsumerSeesARegressionACPUFallbackAndAMissingReferenceInTheSameInputs() throws {
+        let record = try JSONDecoder().decode(QualificationRecord.self, from: Data(contentsOf: Scratch.fixtures.appendingPathComponent("qualification/records/ubuntu-guest-vulkan-venus.json")))
+        // The same run against a native baseline twice as fast: below the minimum for prompts.
+        var slow = record.input
+        let b = try #require(slow.baseline)
+        slow.baseline = NativeBaseline(record: b.record, hardware: b.hardware, modelSHA256: b.modelSHA256, promptRate: b.promptRate * 2, generationRate: b.generationRate, gpuVerified: true)
+        let regression = Qualification.evaluate(slow)
+        #expect(regression.grade == .fail && regression.gpu.status == "verified" && regression.reasons[0].hasPrefix("PP512: ") && regression.reasons[0].hasSuffix("below the minimum of 60%"))
+        // No layer on the GPU: a failed GPU check at the same speed.
+        var cpu = record.input; cpu.evidence.layersOnGPU = 0
+        #expect(Qualification.evaluate(cpu).grade == .fail && Qualification.evaluate(cpu).gpu.observedBackend == "cpu")
+        // No native run to compare with: unverified, with the measurements kept.
+        var alone = record.input; alone.baseline = nil
+        let unverified = Qualification.evaluate(alone)
+        #expect(unverified.grade == .unverified && unverified.metrics.allSatisfy { $0.measured != nil })
+        // A configuration with no record at all is unverified on every path.
+        #expect(QualificationSummary.of(latest: [:]).lines.map(\.grade) == [.unverified, .unverified, .unverified, .unverified])
+    }
+}

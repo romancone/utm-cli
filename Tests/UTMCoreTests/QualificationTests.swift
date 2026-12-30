@@ -1,0 +1,492 @@
+import Foundation
+import Testing
+@testable import UTMCore
+
+// Hardware qualification: the rules are deterministic, so every case here is a recorded input and the result
+// that must follow from it. The fixtures under Tests/fixtures/qualification are real output of the reference
+// benchmark on the tested Mac, with local paths and instance names replaced.
+
+enum Q {
+    static let fixtures = Fixture.repository.appendingPathComponent("Tests/fixtures/qualification")
+    static func text(_ name: String) throws -> String { try String(contentsOf: fixtures.appendingPathComponent(name), encoding: .utf8) }
+    static func record(_ name: String) throws -> QualificationRecord { try Files.readJSON(QualificationRecord.self, from: fixtures.appendingPathComponent("records/\(name).json")) }
+    static let mac = HostHardware(chip: "M4", gpuCores: 10, cpuCores: 10, memoryGiB: 16, model: "Mac16,1", hostOS: "macOS 27.3 (26C62)")
+
+    /// A run of the reference workload with the given average rates; everything else as a real run has it.
+    static func bench(pp: Double, tg: Double, prompt: Int = 512, generated: Int = 128, repetitions: Int = 5, type: String = "llama 7B Q4_0") -> LlamaBenchOutput {
+        func test(_ p: Int, _ n: Int, _ rate: Double, tokens: Int) -> LlamaBenchOutput.Test {
+            LlamaBenchOutput.Test(promptTokens: p, generatedTokens: n, averageRate: rate, deviation: 0.1, rates: Array(repeating: rate, count: repetitions),
+                                  nanoseconds: Array(repeating: Double(tokens) / rate * 1e9, count: repetitions), taken: "2026-12-30T09:00:00Z")
+        }
+        return LlamaBenchOutput(buildCommit: "d2413cefa", buildNumber: 13526, backends: "MTL,BLAS", gpuInfo: "Apple M4", cpuInfo: "Apple M4", modelType: type, modelSize: 3_791_273_984,
+                                gpuLayers: 99, settings: ["n_threads": "4"], tests: [test(prompt, 0, pp, tokens: prompt), test(0, generated, tg, tokens: generated)])
+    }
+    /// Evidence of a run that really was on the GPU of its path, for the time its tests took.
+    static func evidence(_ path: QualificationPath, bench: LlamaBenchOutput) -> WorkloadEvidence {
+        let seconds = bench.tests.reduce(0) { $0 + $1.seconds }
+        let linux = path.guest?.isLinux == true
+        return WorkloadEvidence(layersOnGPU: 33, layersTotal: 33, device: linux ? "using device Vulkan0 (Virtio-GPU Venus (Apple M4))" : "using device MTL0 (Apple M4)",
+                                deviceBufferMiB: 3545.33, otherBufferMiB: 70.31, lines: [], shimLoaded: path.guest == .macos ? (path == .macosGuestMetalShim) : nil,
+                                process: "llama-bench", gpuProcess: "llama-bench", gpuSeconds: 0.9 * seconds)
+    }
+    static let workload = WorkloadIdentity(modelFile: ReferenceWorkload.modelFile, modelSHA256: ReferenceWorkload.modelSHA256, tool: "/opt/llama-bench", toolSHA256: String(repeating: "a", count: 64),
+                                           toolRevision: "version: 1.2.0-dev (build 13526, commit d2413cefa)", arguments: ReferenceWorkload.arguments())
+    static func reference(pp: Double = 200, tg: Double = 20) -> ReferenceSelection {
+        ReferenceSelection(status: .found, source: ReferenceSource(kind: "original", location: ReferenceSource.originalURL, read: "2026-12-30T09:00:00Z", bodySHA256: String(repeating: "b", count: 64), dated: nil),
+                           consulted: ["original: read"], row: ReferenceRow(chip: "M4", bandwidthGBs: 120, gpuCores: 10, promptRate: pp, generationRate: tg, revision: "8e672ef", marker: "✅"), reason: "the row")
+    }
+    static func native(pp: Double, tg: Double, reference: ReferenceSelection? = Q.reference()) -> QualificationInput {
+        let b = bench(pp: pp, tg: tg)
+        return QualificationInput(path: .nativeMetal, taken: "2026-12-30T09:00:00Z", hardware: mac, workload: workload, bench: b, evidence: evidence(.nativeMetal, bench: b), reference: reference)
+    }
+    static func guest(_ path: QualificationPath, pp: Double, tg: Double, memoryMiB: Int = 8192) -> QualificationInput {
+        let b = bench(pp: pp, tg: tg), kind = path.guest!
+        return QualificationInput(path: path, taken: "2026-12-30T09:00:00Z", hardware: mac,
+                                  guest: GuestConfiguration(kind: kind, system: "guest", base: "base-r1", baseTreeSHA256: String(repeating: "c", count: 64), cpuCores: 4, memoryMiB: memoryMiB,
+                                                            virtualization: kind.isLinux ? "qemu-hvf" : "apple-virtualization"),
+                                  workload: workload, bench: b, evidence: evidence(path, bench: b),
+                                  baseline: NativeBaseline(record: "native-metal-x", hardware: mac, modelSHA256: ReferenceWorkload.modelSHA256, promptRate: 200, generationRate: 20, gpuVerified: true))
+    }
+    static func grade(_ i: QualificationInput) -> QualificationGrade { Qualification.evaluate(i).grade }
+}
+
+@Suite struct QualificationThresholdBoundaries {
+    @Test func nativeMetalPassesAtNinetyPercentAndWarnsJustBelow() {
+        #expect(Q.grade(Q.native(pp: 180, tg: 18)) == .pass)                 // exactly 90% of 200 and of 20
+        #expect(Q.grade(Q.native(pp: 179.99, tg: 18)) == .warning)
+        #expect(Q.grade(Q.native(pp: 180, tg: 17.999)) == .warning)
+    }
+    @Test func nativeMetalWarnsFromEightyPercentAndFailsJustBelow() {
+        #expect(Q.grade(Q.native(pp: 160, tg: 16)) == .warning)              // exactly 80%
+        #expect(Q.grade(Q.native(pp: 159.99, tg: 16)) == .fail)
+        #expect(Q.grade(Q.native(pp: 160, tg: 15.999)) == .fail)
+    }
+    @Test func eachNativeMetricIsGradedByItselfAndTheWorseGradeGoverns() {
+        let r = Qualification.evaluate(Q.native(pp: 250, tg: 17))            // 125% and 85%
+        #expect(r.metrics.map(\.grade) == [.pass, .warning] && r.grade == .warning && r.qualifies)
+        let f = Qualification.evaluate(Q.native(pp: 150, tg: 30))            // 75% and 150%
+        #expect(f.metrics.map(\.grade) == [.fail, .pass] && f.grade == .fail && !f.qualifies)
+    }
+    @Test func aGainAboveOneHundredPercentIsKeptInFull() {
+        let r = Qualification.evaluate(Q.native(pp: 254.57, tg: 24.98, reference: Q.reference(pp: 221.29, tg: 24.11)))
+        #expect(r.grade == .pass)
+        #expect(abs(r.metrics[0].ratioPercent! - 115.0391) < 0.001 && abs(r.metrics[0].deviationPercent! - 15.0391) < 0.001)
+        #expect(abs(r.metrics[1].ratioPercent! - 103.6084) < 0.001)
+        let g = Qualification.evaluate(Q.guest(.ubuntuGuestVenus, pp: 230, tg: 21))
+        #expect(g.grade == .pass && g.metrics[0].ratioPercent == 115 && g.metrics[1].ratioPercent == 105)
+    }
+    @Test func theMacOSGuestNeedsEightyPercentOfNativeOnBothMetrics() {
+        #expect(Q.grade(Q.guest(.macosGuestMetalShim, pp: 160, tg: 16)) == .pass)
+        #expect(Q.grade(Q.guest(.macosGuestMetalShim, pp: 159.99, tg: 16)) == .fail)
+        #expect(Q.grade(Q.guest(.macosGuestMetalShim, pp: 160, tg: 15.999)) == .fail)
+    }
+    @Test(arguments: [QualificationPath.ubuntuGuestVenus, .debianGuestVenus])
+    func aLinuxGuestNeedsSixtyPercentForPromptsAndEightyForGeneration(path: QualificationPath) {
+        #expect(Q.grade(Q.guest(path, pp: 120, tg: 16)) == .pass)
+        #expect(Q.grade(Q.guest(path, pp: 119.99, tg: 16)) == .fail)
+        #expect(Q.grade(Q.guest(path, pp: 120, tg: 15.999)) == .fail)
+        // Between the two minimums: enough for prompts, which would not be enough for generation.
+        #expect(Q.grade(Q.guest(path, pp: 130, tg: 20)) == .pass)
+    }
+    @Test func aThresholdIsAppliedBeforeRounding() {
+        // 79.996% would print as 80.00%.
+        let r = Qualification.evaluate(Q.guest(.macosGuestMetalShim, pp: 159.992, tg: 20))
+        #expect(r.grade == .fail && String(format: "%.2f", r.metrics[0].ratioPercent!) == "80.00")
+        #expect(Q.grade(Q.native(pp: 179.9999, tg: 20)) == .warning)
+    }
+    @Test func aGuestHasNoWarningBand() {
+        #expect(Qualification.evaluate(Q.guest(.debianGuestVenus, pp: 121, tg: 16.1)).metrics.allSatisfy { $0.grade == .pass })
+    }
+}
+
+@Suite struct ReferenceSources {
+    static let source = ReferenceSource(kind: "original", location: ReferenceSource.originalURL, read: "2026-12-30T09:00:00Z", bodySHA256: "x", dated: nil)
+    static func original() throws -> ReferenceReading { .available(source, body: try Q.text("opening-post-summary.md")) }
+    static func snapshot() throws -> ReferenceReading {
+        let text = try String(contentsOf: Fixture.repository.appendingPathComponent("docs/llama-bench-4167-2026-12-26.md"), encoding: .utf8)
+        return .available(ReferenceSource(kind: "snapshot", location: "docs/llama-bench-4167-2026-12-26.md", read: "2026-12-30T09:00:00Z", bodySHA256: "y", dated: nil), body: text)
+    }
+
+    @Test func theOriginalIsUsedWhenItCanBeReadAndTheSnapshotIsNotConsulted() throws {
+        var asked = false
+        let s = ReferenceSelection.select(chip: "M4", gpuCores: 10, original: try Self.original()) { asked = true; return .unavailable("not asked") }
+        #expect(s.status == .found && s.source?.kind == "original" && !asked)
+        #expect(s.promptRate == 221.29 && s.generationRate == 24.11 && s.row?.bandwidthGBs == 120 && s.row?.revision == "8e672ef")
+        #expect(s.consulted == ["original: read"])
+    }
+    @Test func theOpeningPostIsReadWithItsCarriageReturnsAndEveryRowOfItsSummary() throws {
+        let rows = try #require(ReferenceTable.parseOriginal(try Q.text("opening-post-summary.md")))
+        #expect(rows.count == 42)
+        #expect(rows.first == ReferenceRow(chip: "M1", bandwidthGBs: 68, gpuCores: 7, promptRate: 107.81, generationRate: 14.19, revision: "8e672ef", marker: "✅"))
+        #expect(rows.contains(ReferenceRow(chip: "M5 Pro", bandwidthGBs: 307, gpuCores: 16, promptRate: 1340.44, generationRate: 67.59, revision: "60081bb", marker: "✅")))
+        // A row that ends after the core count has no rates.
+        #expect(rows.contains(ReferenceRow(chip: "M4", bandwidthGBs: 120, gpuCores: 8, promptRate: nil, generationRate: nil, revision: nil, marker: "🟥")))
+    }
+    @Test func theSnapshotStandsInOnlyWhenTheOriginalCannotBeRead() throws {
+        let s = ReferenceSelection.select(chip: "M4", gpuCores: 10, original: .unavailable("the request failed with status 22"), snapshot: { try! Self.snapshot() })
+        #expect(s.status == .found && s.source?.kind == "snapshot" && s.source?.dated == "2026-12-26")
+        #expect(s.promptRate == 221.29 && s.generationRate == 24.11)
+        #expect(s.consulted == ["original: unavailable (the request failed with status 22)", "snapshot: read, captured 2026-12-26"])
+    }
+    @Test func theSnapshotHoldsTheSameRatesAsTheOriginal() throws {
+        guard case .available(_, let body) = try Self.snapshot() else { return }
+        let snapshot = try #require(ReferenceTable.parseSnapshot(body)).rows, original = try #require(ReferenceTable.parseOriginal(try Q.text("opening-post-summary.md")))
+        #expect(snapshot.count == original.count)
+        for (a, b) in zip(snapshot, original) { #expect(a.chip == b.chip && a.gpuCores == b.gpuCores && a.promptRate == b.promptRate && a.generationRate == b.generationRate) }
+    }
+    @Test func withBothSourcesUnavailableTheMeasurementsStayAndTheRunIsUnverified() {
+        let s = ReferenceSelection.select(chip: "M4", gpuCores: 10, original: .unavailable("no network"), snapshot: { .unavailable("no network") })
+        #expect(s.status == .unavailable && s.source == nil && s.promptRate == nil)
+        let r = Qualification.evaluate(Q.native(pp: 254, tg: 25, reference: s))
+        #expect(r.grade == .unverified && !r.qualifies)
+        #expect(r.metrics.map(\.measured) == [254, 25] && r.metrics.allSatisfy { $0.ratioPercent == nil && $0.grade == .unverified })
+        #expect(r.reasons.first == "no comparison: neither the original nor the snapshot could be read")
+        #expect(r.gpu.status == "verified")
+    }
+    @Test func anOriginalWithoutTheRowIsTheAnswerAndNeitherTheSnapshotNorASimilarChipStandsIn() throws {
+        var asked = false
+        // The table has M4 with 10 GPU cores; a Mac with 8 has its own row, which is empty.
+        let eight = ReferenceSelection.select(chip: "M4", gpuCores: 8, original: try Self.original()) { asked = true; return try! Self.snapshot() }
+        #expect(eight.status == .incomplete && eight.promptRate == nil && !asked)
+        // A chip the table does not list at all.
+        let none = ReferenceSelection.select(chip: "M7", gpuCores: 10, original: try Self.original()) { asked = true; return try! Self.snapshot() }
+        #expect(none.status == .noRow && none.row == nil && !asked)
+        #expect(Q.grade(Q.native(pp: 300, tg: 30, reference: none)) == .unverified)
+        // The same chip name with another core count is another row.
+        #expect(ReferenceSelection.select(chip: "M4 Pro", gpuCores: 18, original: try Self.original(), snapshot: { .unavailable("") }).status == .noRow)
+    }
+    @Test func aRowWithOnlyOneOfTheTwoRatesIsIncomplete() {
+        let body = "  | BW <br> [GB/s] | GPU <br> Cores | Q4_0 PP <br> [t/s] | Q4_0 TG <br> [t/s] | commit\n-- | -- | -- | -- | -- | --\n✅ M9 [^9] | 100 | 10 | 300.5 |  | abc1234\n"
+        let s = ReferenceSelection.select(chip: "M9", gpuCores: 10, original: .available(Self.source, body: body), snapshot: { .unavailable("") })
+        #expect(s.status == .incomplete && s.row?.promptRate == 300.5 && s.row?.generationRate == nil && s.promptRate == nil)
+        #expect(Q.grade(Q.native(pp: 300, tg: 30, reference: s)) == .unverified)
+    }
+    @Test func anOriginalThatWasReadAndHasNoTableDoesNotFallBackToTheSnapshot() {
+        var asked = false
+        let s = ReferenceSelection.select(chip: "M4", gpuCores: 10, original: .available(Self.source, body: "The post was edited and holds a picture now.")) { asked = true; return .unavailable("") }
+        #expect(s.status == .noTable && !asked && s.source?.kind == "original")
+    }
+    @Test func aSnapshotWithoutItsCaptureDateOrItsLinkToTheOriginalIsNotUsed() throws {
+        guard case .available(let source, let body) = try Self.snapshot() else { return }
+        for broken in [body.replacingOccurrences(of: "opening post on 2026-12-26", with: "opening post"), body.replacingOccurrences(of: ReferenceSource.originalURL, with: "the discussion")] {
+            let s = ReferenceSelection.select(chip: "M4", gpuCores: 10, original: .unavailable("offline"), snapshot: { .available(source, body: broken) })
+            #expect(s.status == .unavailable && s.promptRate == nil)
+        }
+    }
+    @Test func twoRowsForOneChipAndCoreCountAreAmbiguous() {
+        let body = "  | BW <br> [GB/s] | GPU <br> Cores | Q4_0 PP <br> [t/s] | Q4_0 TG <br> [t/s] | commit\n✅ M9 | 100 | 10 | 300 | 30 | a\n✅ M9 | 150 | 10 | 310 | 40 | a\n"
+        #expect(ReferenceSelection.select(chip: "M9", gpuCores: 10, original: .available(Self.source, body: body), snapshot: { .unavailable("") }).status == .ambiguous)
+    }
+}
+
+@Suite struct GPUEvidenceRules {
+    @Test func aMatchingRunIsVerifiedOnEveryPathFromItsRecordedInput() throws {
+        for (name, backend) in [("native-metal", "metal"), ("macos-guest-metal-shim", "metal-shim"), ("ubuntu-guest-vulkan-venus", "vulkan-venus")] {
+            let record = try Q.record(name), result = Qualification.evaluate(record.input)
+            #expect(result.gpu.status == "verified" && result.gpu.observedBackend == backend && result.grade == .pass && result.qualifies)
+            // The stored verdict is what the stored input gives.
+            #expect(result == record.result)
+        }
+    }
+    @Test func aRegressionFailsWithTheGPUStillVerifiedAndSaysByHowMuch() {
+        let r = Qualification.evaluate(Q.guest(.ubuntuGuestVenus, pp: 100, tg: 20))
+        #expect(r.grade == .fail && r.gpu.status == "verified")
+        #expect(r.reasons.first == "PP512: 50.00% of native Metal on this Mac, below the minimum of 60%")
+        #expect(r.metrics[0].measured == 100 && r.metrics[0].baseline == 200)
+    }
+    @Test func aMissingReferenceLeavesAVerifiedGPURunUnverifiedAsAQualification() {
+        let r = Qualification.evaluate(Q.native(pp: 254, tg: 25, reference: nil))
+        #expect(r.grade == .unverified && r.gpu.status == "verified" && r.reasons.first == "no comparison: no reference was looked up")
+        var g = Q.guest(.macosGuestMetalShim, pp: 200, tg: 20); g.baseline = nil
+        #expect(Qualification.evaluate(g).reasons.first == "no comparison: no native Metal run on this Mac to compare with")
+    }
+    @Test func aConfigurationMismatchIsNotAReferenceRunWhateverItsSpeed() {
+        var other = Q.native(pp: 400, tg: 40); other.workload.modelSHA256 = String(repeating: "0", count: 64)
+        #expect(Q.grade(other) == .unverified && Qualification.evaluate(other).reasons[0].hasPrefix("not a reference run: the model is not the reference file"))
+        var tokens = Q.native(pp: 400, tg: 40); tokens.bench = Q.bench(pp: 400, tg: 40, generated: 256)
+        #expect(Qualification.evaluate(tokens).reasons == ["not a reference run: the generation test produced 256 tokens, not 128"])
+        var reps = Q.native(pp: 400, tg: 40); reps.bench = Q.bench(pp: 400, tg: 40, repetitions: 3); reps.evidence = Q.evidence(.nativeMetal, bench: reps.bench!)
+        #expect(Qualification.evaluate(reps).reasons.count == 2 && Q.grade(reps) == .unverified)
+        var quant = Q.native(pp: 400, tg: 40); quant.bench = Q.bench(pp: 400, tg: 40, type: "llama 7B Q8_0")
+        #expect(Q.grade(quant) == .unverified)
+        var warm = Q.native(pp: 400, tg: 40); warm.workload.arguments.append("--no-warmup")
+        #expect(Q.grade(warm) == .unverified)
+        // A guest below 8 GB is never a reference run.
+        #expect(Qualification.evaluate(Q.guest(.debianGuestVenus, pp: 200, tg: 20, memoryMiB: 6144)).reasons == ["not a reference run: the guest has 6144 MiB; a reference run needs at least 8192 MiB"])
+        // The guest of another kind than the path, another Mac's native run, another model in the native run.
+        var kind = Q.guest(.ubuntuGuestVenus, pp: 200, tg: 20); kind.guest?.kind = .debian
+        #expect(Q.grade(kind) == .unverified)
+        var elsewhere = Q.guest(.ubuntuGuestVenus, pp: 200, tg: 20)
+        elsewhere.baseline = NativeBaseline(record: "n", hardware: HostHardware(chip: "M4 Pro", gpuCores: 16, cpuCores: 12, memoryGiB: 24, model: "Mac16,8", hostOS: "macOS 27.3"), modelSHA256: ReferenceWorkload.modelSHA256, promptRate: 200, generationRate: 20, gpuVerified: true)
+        #expect(Qualification.evaluate(elsewhere).reasons == ["no comparison: the native run was measured on another Mac"])
+        var unproven = Q.guest(.ubuntuGuestVenus, pp: 200, tg: 20)
+        unproven.baseline = NativeBaseline(record: "n", hardware: Q.mac, modelSHA256: ReferenceWorkload.modelSHA256, promptRate: 200, generationRate: 20, gpuVerified: false)
+        #expect(Qualification.evaluate(unproven).reasons == ["no comparison: the native run's own GPU check is not verified"])
+        // A tool that failed is no run.
+        var failed = Q.native(pp: 400, tg: 40); failed.failures = ["llama-bench ended with status 1"]
+        #expect(Q.grade(failed) == .unverified)
+        var empty = Q.native(pp: 400, tg: 40); empty.bench = nil
+        #expect(Qualification.evaluate(empty).reasons.contains("not a reference run: llama-bench gave no result"))
+    }
+    @Test func ambiguousOrMissingEvidenceLeavesTheGPUClaimUnverifiedAtAnySpeed() {
+        func gpu(_ change: (inout WorkloadEvidence) -> Void, path: QualificationPath = .nativeMetal) -> QualificationResult {
+            var i = path == .nativeMetal ? Q.native(pp: 400, tg: 40) : Q.guest(path, pp: 400, tg: 40)
+            change(&i.evidence)
+            return Qualification.evaluate(i)
+        }
+        for r in [gpu { $0.layersOnGPU = nil }, gpu { $0.device = nil }, gpu { $0.deviceBufferMiB = nil }, gpu { $0.gpuSeconds = nil },
+                  gpu { $0.deviceBufferMiB = 1000 },                                    // most of the weights are somewhere else
+                  gpu { $0.gpuSeconds = 0.5 },                                          // GPU time far below the measured time
+                  gpu { $0.device = "using device Vulkan0 (Some Other GPU)" },           // not the device of the path
+                  gpu({ $0.shimLoaded = nil }, path: .macosGuestMetalShim),             // the shim could not be told
+                  gpu({ $0.shimLoaded = false }, path: .macosGuestMetalShim),           // ran on stock Metal, not what the path measures
+                  gpu({ $0.device = "using device MTL0 (Apple M4)" }, path: .ubuntuGuestVenus)] {
+            #expect(r.gpu.status == "unverified" && r.grade == .unverified && !r.qualifies)
+            #expect(r.reasons.first?.hasPrefix("GPU use is not verified: ") == true)
+            // The measurements are still there.
+            #expect(r.metrics.map(\.measured) == [400, 40])
+        }
+        // A reason is passed on when one is known.
+        let noted = gpu { $0.gpuSeconds = nil; $0.gpuNote = "no render-server worker appeared during the run" }
+        #expect(noted.gpu.reasons.last == "no render-server worker appeared during the run")
+    }
+    @Test func aSilentCPUFallbackFailsTheGPUCheckEvenWhenTheSpeedWouldPass() {
+        func fallback(_ change: (inout WorkloadEvidence) -> Void) -> QualificationResult { var i = Q.guest(.debianGuestVenus, pp: 400, tg: 40); change(&i.evidence); return Qualification.evaluate(i) }
+        let none = fallback { $0.layersOnGPU = 0 }
+        #expect(none.grade == .fail && none.gpu.status == "failed" && none.gpu.observedBackend == "cpu" && none.reasons.first == "GPU check failed: CPU fallback: no layer ran on the GPU")
+        let part = fallback { $0.layersOnGPU = 20 }
+        #expect(part.grade == .fail && part.reasons.first == "GPU check failed: CPU fallback for 13 of 33 layers")
+        let software = fallback { $0.device = "using device Vulkan0 (llvmpipe (LLVM 19.1.7, 128 bits))" }
+        #expect(software.grade == .fail && software.gpu.observedBackend == "cpu")
+        // It fails even when the run was no reference run for another reason too.
+        var both = Q.guest(.debianGuestVenus, pp: 400, tg: 40, memoryMiB: 4096); both.evidence.layersOnGPU = 0
+        #expect(Q.grade(both) == .fail)
+    }
+    @Test func aCPUControlIsVerifiedAsCPUAndNeverQualifies() throws {
+        let record = try Q.record("native-cpu"), r = Qualification.evaluate(record.input)
+        #expect(r.gpu.status == "verified" && r.gpu.observedBackend == "cpu" && r.grade == .unverified && !r.qualifies && r == record.result)
+        #expect(r.metrics.allSatisfy { $0.measured != nil && $0.ratioPercent == nil })
+        var stock = Q.guest(.macosGuestStockMetal, pp: 100, tg: 10)
+        #expect(Qualification.evaluate(stock).gpu.observedBackend == "metal" && Q.grade(stock) == .unverified)
+        stock.evidence.shimLoaded = true
+        #expect(Qualification.evaluate(stock).gpu.status == "unverified")
+    }
+    @Test func theInputIsPreservedThroughItsRecordAndGivesTheSameResultAgain() throws {
+        for name in ["native-metal", "native-cpu", "macos-guest-metal-shim", "ubuntu-guest-vulkan-venus"] {
+            let record = try Q.record(name)
+            let again = try JSONDecoder().decode(QualificationRecord.self, from: try JSONEncoder().encode(record))
+            #expect(again == record && Qualification.evaluate(again.input) == record.result)
+            #expect(record.input.bench?.tests.allSatisfy { $0.rates.count == 5 && $0.nanoseconds.count == 5 } == true)
+            #expect(Names.sha256(record.input.workload.modelSHA256) && Names.sha256(record.input.workload.toolSHA256) && Names.sha256(record.files["bench.json"] ?? ""))
+        }
+    }
+    @Test func aPathWithoutAValidReferenceBenchmarkIsUnverifiedInTheSummary() throws {
+        let native = try Q.record("native-metal"), ubuntu = try Q.record("ubuntu-guest-vulkan-venus")
+        let s = QualificationSummary.of(latest: [.nativeMetal: native, .ubuntuGuestVenus: ubuntu])
+        #expect(s.lines.map(\.path) == QualificationPath.qualifying)
+        #expect(s.lines.map(\.grade) == [.pass, .unverified, .pass, .unverified])
+        #expect(s.lines[1].reason == "no reference benchmark was recorded for this path" && s.lines[3].record == nil)
+        #expect(QualificationSummary.of(latest: [:]).lines.allSatisfy { $0.grade == .unverified })
+    }
+    @Test func theGuestsOfARecordCarryTheirConfigurationApartFromTheApplication() throws {
+        let mac = try #require(try Q.record("macos-guest-metal-shim").input.guest)
+        #expect(mac.kind == .macos && mac.memoryMiB == 8192 && mac.virtualization == "apple-virtualization" && mac.shimMode == "on" && Names.sha256(mac.shimRevision ?? ""))
+        #expect(mac.hostOverride == "ForceUnrestrictedDeviceFeatureLevel=1" && mac.guestSignIn == "vmuser" && mac.base == "macos-27-arm64-r1")
+        let ubuntu = try #require(try Q.record("ubuntu-guest-vulkan-venus").input.guest)
+        #expect(ubuntu.kind == .ubuntu && ubuntu.virtualization == "qemu-hvf" && ubuntu.shimMode == nil && Names.sha256(ubuntu.baseTreeSHA256))
+        // Nothing of an application, a model choice of the user or an environment is in a record.
+        let text = try Q.text("records/macos-guest-metal-shim.json")
+        #expect(!text.contains("application") && !text.contains("MODEL_PATH"))
+    }
+}
+
+@Suite struct QualificationParsers {
+    @Test func llamaBenchOutputIsReadAsTheToolWroteIt() throws {
+        let b = try LlamaBenchOutput.parse(Data(try Q.text("llama-bench-native-metal.json").utf8))
+        #expect(b.buildCommit == "d2413cefa" && b.buildNumber == 13526 && b.backends == "MTL,BLAS" && b.gpuInfo == "Apple M4" && b.modelType == "llama 7B Q4_0" && b.gpuLayers == 99)
+        #expect(b.modelSize == 3_791_273_984 && b.tests.count == 2)
+        let pp = try #require(b.promptTest), tg = try #require(b.generationTest)
+        #expect(pp.promptTokens == 512 && tg.generatedTokens == 128 && pp.rates.count == 5 && tg.rates.count == 5)
+        #expect(abs(pp.averageRate - pp.rates.reduce(0, +) / 5) < 0.5 && pp.seconds > 9 && tg.seconds > 20)
+        #expect(b.settings["n_threads"] == "4" && b.settings["flash_attn"] == "-1" && b.settings["no_kv_offload"] == "false" && b.settings["n_batch"] == "2048")
+        let v = try LlamaBenchOutput.parse(Data(try Q.text("llama-bench-ubuntu-guest-vulkan-venus.json").utf8))
+        #expect(v.backends == "Vulkan" && v.gpuInfo == "Virtio-GPU Venus (Apple M4)" && v.buildCommit == "79513e8fb")
+        #expect(throws: UTMError.self) { try LlamaBenchOutput.parse(Data("not json".utf8)) }
+        #expect(throws: UTMError.self) { try LlamaBenchOutput.parse(Data("[{\"build_commit\":\"x\"}]".utf8)) }
+    }
+    @Test func theToolsLogSaysWhereTheLayersAndTheWeightsAre() throws {
+        let native = WorkloadEvidence.fromLog(try Q.text("llama-bench-native-metal.log"))
+        #expect(native.layersOnGPU == 33 && native.layersTotal == 33 && native.device?.contains("using device MTL0 (Apple M4)") == true && native.shimLoaded == nil)
+        #expect(abs(native.deviceBufferMiB! - 3545.33) < 0.01 && abs(native.otherBufferMiB! - 70.31) < 0.01)
+        let venus = WorkloadEvidence.fromLog(try Q.text("llama-bench-ubuntu-guest-vulkan-venus.log"))
+        // "Vulkan_Host" is the guest's own memory, not the device.
+        #expect(venus.layersOnGPU == 33 && venus.device?.contains("Virtio-GPU Venus (Apple M4)") == true && abs(venus.deviceBufferMiB! - 3545.33) < 0.01 && abs(venus.otherBufferMiB! - 70.31) < 0.01)
+        let shim = WorkloadEvidence.fromLog(try Q.text("llama-bench-macos-guest-metal-shim.log"))
+        #expect(shim.shimLoaded == true && shim.device?.contains("Apple Paravirtual device") == true && shim.layersOnGPU == 33)
+        // The launcher's probe alone says nothing about the tool.
+        #expect(WorkloadEvidence.fromLog("x [LumeMetalCapabilities] Enabled for metal-capabilities (appleFamilyMax=1009)").shimLoaded == nil)
+        let cpu = WorkloadEvidence.fromLog(try Q.text("llama-bench-native-cpu.log"))
+        #expect(cpu.layersOnGPU == 0 && cpu.layersTotal == 33 && cpu.deviceBufferMiB == 0 && cpu.otherBufferMiB! > 70)
+        #expect(WorkloadEvidence.fromLog("nothing of the kind") == WorkloadEvidence())
+    }
+    @Test func gpuTimeIsReadForEachProcessFromTheRegistrysClientList() {
+        let listing = """
+        +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1, !registered, !matched, active, busy 0, retain 6>
+            {
+              "AppUsage" = ({"API"="Metal","lastSubmittedTime"=532920443420791,"accumulatedGPUTime"=13273053708},{"API"="Metal","lastSubmittedTime"=0,"accumulatedGPUTime"=428385083})
+              "IOUserClientCreator" = "pid 960, llama-bench"
+            }
+        +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x2>
+            {
+              "IOUserClientCreator" = "pid 421, WindowServer"
+              "AppUsage" = ()
+            }
+        +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x3>
+            {
+              "IOUserClientCreator" = "pid 960, llama-bench"
+              "AppUsage" = ({"API"="Metal","lastSubmittedTime"=1,"accumulatedGPUTime"=1000000000})
+            }
+        """
+        let seconds = GPUClients.parse(listing)
+        #expect(abs(seconds[960]! - 14.701438791) < 1e-6 && seconds[421] == 0 && seconds.count == 2)
+        #expect(GPUClients.parse("").isEmpty)
+    }
+    @Test func aLinuxGuestsGPUWorkIsFoundInTheRenderWorkersOfItsOwnQEMU() {
+        let listing = """
+        100 1 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMULauncher.app/Contents/MacOS/QEMULauncher /x/qemu -name a -uuid D6B82014-2A56-4DDA-AF05-A83280E133D5 -device virtio-rng-pci
+        101 100 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer --socket-fd 28
+        102 101 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer --worker
+        200 1 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMULauncher.app/Contents/MacOS/QEMULauncher /x/qemu -name b -uuid 11111111-2222-3333-4444-555555555555
+        201 200 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer --socket-fd 28
+        202 201 /Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer --worker
+        """
+        let mine = CopyManager.renderWorkers(of: "d6b82014-2a56-4dda-af05-a83280e133d5", in: listing)
+        #expect(mine.qemu == 100 && mine.workers == [101, 102])
+        #expect(CopyManager.renderWorkers(of: "99999999-0000-0000-0000-000000000000", in: listing).qemu == nil)
+    }
+    @Test func mlxBenchmarkOutputIsReadAndItsRecordNeverQualifies() throws {
+        let text = """
+        Running warmup..
+        Timing with prompt_tokens=512, generation_tokens=128, batch_size=1.
+        Trial 1:  prompt_tps=243.729, generation_tps=20.130, peak_memory=4.429, total_time=8.478
+        Trial 2:  prompt_tps=240.956, generation_tps=21.401, peak_memory=4.429, total_time=8.122
+        Trial 3:  prompt_tps=231.422, generation_tps=21.444, peak_memory=4.429, total_time=8.196
+        Trial 4:  prompt_tps=228.555, generation_tps=22.034, peak_memory=4.429, total_time=8.065
+        Trial 5:  prompt_tps=228.451, generation_tps=22.527, peak_memory=4.429, total_time=7.939
+        Averages: prompt_tps=234.622, generation_tps=21.507, peak_memory=4.429
+        """
+        let o = try MLXBenchOutput.parse(text)
+        #expect(o.promptTokens == 512 && o.generatedTokens == 128 && o.batchSize == 1 && o.trials.count == 5 && o.promptRate == 234.622 && o.generationRate == 21.507 && o.peakMemoryGB == 4.429)
+        #expect(o.trials[4] == MLXBenchOutput.Trial(promptRate: 228.451, generationRate: 22.527, peakMemoryGB: 4.429, seconds: 7.939))
+        #expect(throws: UTMError.self) { try MLXBenchOutput.parse("Running warmup..") }
+        func record(weights: String = MLXWorkload.weightsSHA256, gpu: Double? = 35) -> MLXRecord {
+            MLXRecord(id: "mlx-native-x", taken: "t", hardware: Q.mac, guest: nil, weightsSHA256: weights, tool: "mlx_lm.benchmark", toolSHA256: "t", runtime: "mlx 0.33.0 | mlx-lm 0.32.2",
+                      arguments: MLXWorkload.arguments, output: o, gpuProcess: "p", gpuSeconds: gpu, files: [:], failures: [])
+        }
+        #expect(record().findings.isEmpty)
+        #expect(record(weights: String(repeating: "0", count: 64)).findings.count == 1 && record(gpu: 1).findings.count == 1 && record(gpu: nil).findings.count == 1)
+        // An MLX record is another type: nothing takes it for a qualification.
+        #expect(QualificationSummary.of(latest: [:]).lines.count == 4 && MLXRecord.note.contains("qualifies nothing"))
+    }
+}
+
+@Suite struct QualificationRuns {
+    /// This Mac and the tool, as a scripted system: llama-bench writes the recorded output of a real run.
+    static func system(bench: String, log: String, gpuSeconds: Double, original: String?, status: String = "0") -> ScriptedRunner {
+        ScriptedRunner { executable, arguments in
+            switch executable {
+            case "/usr/sbin/sysctl":
+                return ProcessResult(status: 0, stdout: ["machdep.cpu.brand_string": "Apple M4", "hw.memsize": "17179869184", "hw.ncpu": "10", "hw.model": "Mac16,1", "vm.swapusage": "total = 0.00M"][arguments.last ?? ""] ?? "")
+            case "/usr/bin/sw_vers": return ProcessResult(status: 0, stdout: arguments == ["-productVersion"] ? "27.3" : "26C62")
+            case "/usr/bin/memory_pressure": return ProcessResult(status: 0, stdout: "System-wide memory free percentage: 70%")
+            case "/usr/sbin/ioreg":
+                if arguments.contains("AGXAccelerator") { return ProcessResult(status: 0, stdout: "    \"gpu-core-count\" = 10\n") }
+                return ProcessResult(status: 0, stdout: "+-o client\n  \"IOUserClientCreator\" = \"pid 4242, llama-bench\"\n  \"AppUsage\" = ({\"API\"=\"Metal\",\"accumulatedGPUTime\"=\(Int(gpuSeconds * 1e9))})\n")
+            case "/usr/bin/curl":
+                if arguments.last == ReferenceSource.originalAPI, let original {
+                    let object: [String: Any] = ["body": original, "updated_at": "2026-12-12T20:30:21Z"]
+                    return ProcessResult(status: 0, stdout: String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self))
+                }
+                return ProcessResult(status: 22, stderr: "curl: (22) The requested URL returned error: 503")
+            case "/bin/bash":
+                // "bash -c <script> bash <tool> <model> <folder> <arguments…>"
+                let folder = URL(fileURLWithPath: arguments[5])
+                try! Data(bench.utf8).write(to: folder.appendingPathComponent("bench.json")); try! Data(log.utf8).write(to: folder.appendingPathComponent("bench.log"))
+                try! Data("4242\n".utf8).write(to: folder.appendingPathComponent("pid"))
+                Thread.sleep(forTimeInterval: 1.5)      // long enough for one reading of the GPU clients
+                try! Data("\(status)\n".utf8).write(to: folder.appendingPathComponent("status"))
+                return ProcessResult(status: 0)
+            default:
+                return executable.hasSuffix("llama-bench") ? ProcessResult(status: 0, stdout: "version: 1.2.0-dev (build 13526, commit d2413cefa)\nbuilt with AppleClang") : nil
+            }
+        }
+    }
+    static func files(_ root: URL) throws -> (tool: URL, model: URL) {
+        let tool = root.appendingPathComponent("llama-bench"), model = root.appendingPathComponent(ReferenceWorkload.modelFile)
+        try Data("tool".utf8).write(to: tool); try Data("not the model".utf8).write(to: model)
+        return (tool, model)
+    }
+
+    @Test func initializationMeasuresNativeMetalRecordsItAndComparesWithTheOriginal() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let runner = Self.system(bench: try Q.text("llama-bench-native-metal.json"), log: try Q.text("llama-bench-native-metal.log"), gpuSeconds: 34, original: try Q.text("opening-post-summary.md"))
+        let qualifier = Qualifier(runner: runner, data: DataRoot(root))
+        let (tool, model) = try Self.files(root)
+        let record = try qualifier.native(tool: tool, model: model, reference: ReferenceReader(runner: runner))
+        // The measurement, the evidence and the reference are all there; the file that stands in for the model is
+        // not the reference model, and that alone keeps the run from qualifying.
+        #expect(record.input.path == .nativeMetal && record.input.hardware == Q.mac)
+        #expect(record.input.bench?.promptTest?.rates.count == 5 && record.input.evidence.gpuSeconds == 34 && record.input.evidence.layersOnGPU == 33)
+        #expect(record.input.reference?.status == .found && record.input.reference?.promptRate == 221.29 && record.input.reference?.source?.kind == "original")
+        #expect(record.input.workload.modelSHA256 == Digest.sha256(Data("not the model".utf8)) && record.input.workload.toolSHA256 == Digest.sha256(Data("tool".utf8)))
+        #expect(record.input.workload.toolRevision == "version: 1.2.0-dev (build 13526, commit d2413cefa)" && record.input.workload.arguments == ["-p", "512", "-n", "128", "-r", "5", "-ngl", "99", "--delay", "30", "-o", "json", "-v"])
+        #expect(record.result.grade == .unverified && record.result.gpu.status == "verified" && record.result.reasons[0].hasPrefix("not a reference run: the model is not the reference file"))
+        // It is kept with the tool's own output, and found again.
+        #expect(qualifier.store.latest()[.nativeMetal] == record && Set(record.files.keys) == ["bench.json", "bench.log"])
+        #expect(Files.text(qualifier.store.folder(record.id).appendingPathComponent("bench.json")) == (try Q.text("llama-bench-native-metal.json")))
+        // With the reference model's digest the same input passes: 113.99% and 100.84% of the reference.
+        var real = record.input; real.workload.modelSHA256 = ReferenceWorkload.modelSHA256
+        let result = Qualification.evaluate(real)
+        #expect(result.grade == .pass && result.qualifies && String(format: "%.2f", result.metrics[0].ratioPercent!) == "113.99" && String(format: "%.2f", result.metrics[1].ratioPercent!) == "100.84")
+    }
+    @Test func theSnapshotIsReadOnlyWhenTheOriginalIsUnavailableAndTheSourceIsRecorded() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let runner = Self.system(bench: try Q.text("llama-bench-native-metal.json"), log: try Q.text("llama-bench-native-metal.log"), gpuSeconds: 34, original: nil)
+        let (tool, model) = try Self.files(root)
+        let snapshot = Fixture.repository.appendingPathComponent("docs/llama-bench-4167-2026-12-26.md")
+        let record = try Qualifier(runner: runner, data: DataRoot(root)).native(tool: tool, model: model, reference: ReferenceReader(runner: runner, snapshotFile: snapshot))
+        let reference = try #require(record.input.reference)
+        #expect(reference.status == .found && reference.source?.kind == "snapshot" && reference.source?.dated == "2026-12-26" && reference.source?.location == snapshot.path)
+        #expect(reference.consulted.count == 2 && reference.consulted[0].hasPrefix("original: unavailable") && reference.promptRate == 221.29)
+        // Neither source: the pinned snapshot's address is asked after the original and fails as well.
+        let neither = try Qualifier(runner: runner, data: DataRoot(root)).native(tool: tool, model: model, reference: ReferenceReader(runner: runner))
+        #expect(neither.input.reference?.status == .unavailable && neither.input.bench != nil)
+        #expect(runner.calls.filter { $0.0 == "/usr/bin/curl" }.map { $0.1.last! }.suffix(2) == [ReferenceSource.originalAPI, ReferenceReader.snapshotURL])
+    }
+    @Test func aToolThatFailsOrACPURunIsRecordedAsWhatItWas() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let (tool, model) = try Self.files(root)
+        let broken = Self.system(bench: "", log: "error: failed to load model", gpuSeconds: 0, original: try Q.text("opening-post-summary.md"), status: "1")
+        let failed = try Qualifier(runner: broken, data: DataRoot(root)).native(tool: tool, model: model, reference: ReferenceReader(runner: broken))
+        #expect(failed.input.bench == nil && failed.input.failures == ["llama-bench ended with status 1"] && failed.result.grade == .unverified)
+        let cpu = Self.system(bench: try Q.text("llama-bench-native-cpu.json"), log: try Q.text("llama-bench-native-cpu.log"), gpuSeconds: 0, original: nil)
+        let control = try Qualifier(runner: cpu, data: DataRoot(root)).native(tool: tool, model: model, cpu: true, reference: ReferenceReader(runner: cpu))
+        #expect(control.input.path == .nativeCPU && control.input.reference == nil && control.result.gpu.observedBackend == "cpu" && !control.result.qualifies)
+        #expect(control.input.workload.arguments.contains("0") && cpu.called("/usr/bin/curl") == 0)
+        // A missing tool or model is an error before anything runs.
+        #expect(throws: UTMError.self) { try Qualifier(runner: cpu, data: DataRoot(root)).native(tool: root.appendingPathComponent("absent"), model: model, reference: ReferenceReader(runner: cpu)) }
+    }
+    @Test func theStoreKeepsEveryRunAndGivesTheLatestOfEachPathAndTheNativeBaseline() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = QualificationStore(DataRoot(root))
+        #expect(store.all().isEmpty && store.baseline() == nil)
+        let native = try Q.record("native-metal"), ubuntu = try Q.record("ubuntu-guest-vulkan-venus")
+        try store.save(native); try store.save(ubuntu)
+        var older = native.input; older.taken = "2026-12-01T00:00:00Z"
+        try store.save(QualificationRecord(id: "native-metal-20261201T000000Z", input: older, files: [:]))
+        #expect(store.all().count == 3 && store.latest()[.nativeMetal]?.id == native.id && store.latest()[.debianGuestVenus] == nil)
+        let baseline = try #require(store.baseline())
+        #expect(baseline.record == native.id && baseline.gpuVerified && baseline.promptRate == native.input.bench?.promptTest?.averageRate)
+        #expect(throws: UTMError.self) { try store.load("absent") }
+    }
+}

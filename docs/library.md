@@ -108,6 +108,22 @@ try instances.remove("lab")
 
 The evidence comes only from the process that answers the measured address: the one container (Linux) or process (macOS) with a TCP listener on that port and loopback address. It must be the same run before the requests, after them and after its log was read, and only what its current start logged counts. The log is read for what a llama.cpp server says when it loads a model (`offloaded N/M layers`, `using device …`). If that process cannot be singled out or identified, or its log says nothing of the kind, the result is `unverified`, never a guess.
 
+## Hardware qualification
+
+The reference benchmark and its rules, described for an operator in [qualification.md](qualification.md), are three layers:
+
+| Layer | Types | Needs |
+| --- | --- | --- |
+| The rules | `Qualification.evaluate`, `Qualification.gpuCheck`, `ReferenceSelection.select`, `ReferenceTable`, `QualificationSummary`, `QualificationThresholds` | nothing: calculations on recorded values |
+| The records | `QualificationInput`, `QualificationResult`, `QualificationRecord`, `QualificationStore`, `MLXRecord` | the data root, for the store |
+| The runs | `Qualifier.native`, `CopyManager.qualify`, `ReferenceReader`, `Qualifier.mlxNative`, `CopyManager.mlxBenchmark` | a `CommandRunner`, and an adapter for a guest |
+
+- **A consumer with recorded measurements needs only the first two.** Decode a `QualificationRecord`, or build a `QualificationInput` yourself, and call `Qualification.evaluate(input)`: no executable, no stock adapter, no network. The same input always gives the same `grade`, ratios, GPU check and `reasons`. The repository's consumer package does exactly that with the records in `Tests/fixtures/qualification/records/`.
+- **A stored verdict is never trusted.** `QualificationSummary.of(latest:)` and the CLI calculate the result again from the stored input.
+- **The identity of a configuration** is `HostHardware` and, for a guest, `GuestConfiguration`. The shim's revision and mode, the host override and the guest's sign-in are fields of their own. The instance's application is not in it.
+- **A run** starts the caller's tool, keeps its output next to the record, reads the GPU time of the measured process from the system's GPU client list through the runner, and stores the record. `ReferenceReader` reads the opening post with `curl`, and the snapshot only when that fails.
+- **Nothing else calls it.** `create`, `start`, `replace` and the other instance operations neither run a benchmark nor read a record.
+
 ## Building a base
 
 The builders are part of the library. Each takes explicit values and reads no catalog:
