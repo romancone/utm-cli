@@ -10,6 +10,8 @@ enum Q {
     static let fixtures = Fixture.repository.appendingPathComponent("Tests/fixtures/qualification")
     static func text(_ name: String) throws -> String { try String(contentsOf: fixtures.appendingPathComponent(name), encoding: .utf8) }
     static func record(_ name: String) throws -> QualificationRecord { try Files.readJSON(QualificationRecord.self, from: fixtures.appendingPathComponent("records/\(name).json")) }
+    /// What "kill -0" says of a process that is not there.
+    static let gone = ProcessResult(status: 1, stderr: "kill: 4242: No such process\n")
     static let mac = HostHardware(chip: "M4", gpuCores: 10, cpuCores: 10, memoryGiB: 16, model: "Mac16,1", hostOS: "macOS 27.3 (26C62)")
 
     /// A run of the reference workload with the given average rates; everything else as a real run has it.
@@ -577,9 +579,14 @@ enum Q {
         // The assigned memory decides; the guest reports a little less than it was given.
         #expect(throws: UTMError.self) { try check(assigned: 8191) }
         #expect(throws: UTMError.self) { try check(assigned: 6144, reported: 5930) }
-        // Without a plan the guest's own figure is used, with that allowance and no more.
-        try check(assigned: nil, reported: 7910)
-        #expect(throws: UTMError.self) { try check(assigned: nil, reported: 7600) }
+        // An allocation that could not be read is never taken to be the minimum: the guest's own figure must reach it.
+        try check(assigned: nil, reported: 8192)
+        #expect(throws: UTMError.self) { try check(assigned: nil, reported: 8191) }
+        #expect(throws: UTMError.self) { try check(assigned: nil, reported: 7910) }
+        #expect(throws: UTMError.self) { try check(assigned: nil, reported: 0) }
+        do { try check(assigned: nil, reported: 7910); Issue.record("let through") } catch let e as UTMError {
+            #expect(e.kind == .invalidInput && e.code == 2 && e.message == "demo reports 7910 MiB, and the memory it is given could not be read; the reference benchmark is never run in a guest with less than 8192 MiB. Nothing was started")
+        }
         // The allocation alone is not enough when the running guest has far less: a change that the guest has not taken.
         #expect(throws: UTMError.self) { try check(assigned: 8192, reported: 3900) }
         #expect(throws: UTMError.self) { try check(assigned: 16384, reported: 5930) }
@@ -613,12 +620,25 @@ enum Q {
             try CopyManager.qualificationPreflight("demo", path: .debianGuestVenus, assignedMiB: assigned, reportedMiB: reported, hardware: Q.mac, baseline: valid)
         }
         #expect(try accepted(8192, 7910) == 8192 && accepted(16384, 15900) == 16384 && accepted(nil, 12000) == 12000)
-        // Without the held configuration a guest that reports a little less than the minimum is let through as one
-        // of the minimum, and that figure, not the reported one, is what its record is checked with afterwards.
-        let memory = try accepted(nil, 7910)
-        #expect(memory == 8192)
-        #expect(!Qualification.mismatches(Q.guest(.debianGuestVenus, pp: 160, tg: 18, memoryMiB: memory)).contains { $0.contains("MiB") })
-        #expect(Qualification.mismatches(Q.guest(.debianGuestVenus, pp: 160, tg: 18, memoryMiB: 7910)).contains { $0.contains("7910 MiB") })
+        // The record holds the accepted figure, which the check after the run accepts as well. An unknown allocation
+        // is never rounded up: such a guest is not let through at all.
+        #expect(Qualification.mismatches(Q.guest(.debianGuestVenus, pp: 160, tg: 18, memoryMiB: try accepted(8192, 7910))).allSatisfy { !$0.contains("MiB") })
+        #expect(throws: UTMError.self) { _ = try accepted(nil, 7910) }
+    }
+    @Test func anMLXGuestRunIsHeldToTheSameMinimumBeforeItStarts() throws {
+        func accepted(_ assigned: Int?, _ reported: Int) throws -> Int {
+            try CopyManager.guestMemoryPreflight("mac", assignedMiB: assigned, reportedMiB: reported, benchmark: "mlx_lm.benchmark")
+        }
+        #expect(try accepted(8192, 7900) == 8192 && accepted(nil, 8192) == 8192 && accepted(12288, 0) == 12288)
+        for (assigned, reported) in [(6144, 6000), (8192, 3900), (nil, 8000), (nil, 0)] as [(Int?, Int)] {
+            #expect(throws: UTMError.self) { _ = try accepted(assigned, reported) }
+        }
+        do { _ = try accepted(6144, 0); Issue.record("let through") } catch let e as UTMError {
+            #expect(e.kind == .invalidInput && e.code == 2 && e.message == "mac has 6144 MiB; mlx_lm.benchmark is never run in a guest with less than 8192 MiB. Nothing was started")
+        }
+        do { _ = try accepted(nil, 0); Issue.record("let through") } catch let e as UTMError {
+            #expect(e.message == "mac has a memory that could not be read; mlx_lm.benchmark is never run in a guest with less than 8192 MiB. Nothing was started")
+        }
     }
     @Test func aNativeRunWithoutBothRatesDoesNotCountAsInitialization() throws {
         let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
@@ -646,7 +666,11 @@ enum Q {
         let folder = qualifier.store.folder("native-metal-old"), mark = folder.appendingPathComponent("leftover-pid")
         try Files.makeDirectory(folder, mode: 0o755); try Files.write("4242\n", to: mark, mode: 0o644)
         #expect(qualifier.store.leftovers().map(\.pid) == [4242])
-        for answer in [ProcessResult(status: 0), ProcessResult(status: -1, local: .timedOut)] {
+        // Still there, not to be told, refused for a process that exists, or failed with no word about the process.
+        #expect(Qualifier.seen(ProcessResult(status: 0)) == .alive && Qualifier.seen(Q.gone) == .gone)
+        #expect(Qualifier.seen(ProcessResult(status: 1, stderr: "kill: 4242: Operation not permitted\n")) == .alive)
+        #expect(Qualifier.seen(ProcessResult(status: 1)) == .unknown && Qualifier.seen(ProcessResult(status: -1, local: .timedOut)) == .unknown)
+        for answer in [ProcessResult(status: 0), ProcessResult(status: -1, local: .timedOut), ProcessResult(status: 1, stderr: "kill: 4242: Operation not permitted\n"), ProcessResult(status: 1)] {
             state = answer
             do { _ = try qualifier.native(tool: files.tool, model: files.model, reference: ReferenceReader(runner: runner)); Issue.record("started") } catch let e as UTMError {
                 #expect(e.kind == .state && e.message.contains("process 4242") && e.message.hasSuffix("Nothing was started"))
@@ -654,7 +678,7 @@ enum Q {
             #expect(runner.called("/bin/bash") == 0 && Files.exists(mark))
         }
         // A process that is gone is forgotten, and the run goes on.
-        state = ProcessResult(status: 1)
+        state = Q.gone
         _ = try? qualifier.native(tool: files.tool, model: files.model, reference: ReferenceReader(runner: runner))
         #expect(!Files.exists(mark) && runner.called("/bin/bash") == 1)
     }
@@ -682,9 +706,9 @@ enum Q {
         #expect(CopyManager.renderWorkersBefore(of: machine, listing: ProcessResult(status: 0, stdout: "1 0 /sbin/launchd")) == nil)
     }
     @Test func aGuestIsRecordedWithWhatItIsGivenNowAndASessionlessConsoleIsNoSignIn() {
-        #expect(CopyManager.guestResources(heldCores: 6, heldMiB: 8192, reportedCores: 4, reportedMiB: 6100) == (6, 8192))
-        #expect(CopyManager.guestResources(heldCores: nil, heldMiB: nil, reportedCores: 4, reportedMiB: 8100) == (4, 8100))
-        #expect(CopyManager.guestResources(heldCores: 0, heldMiB: 0, reportedCores: 4, reportedMiB: 8100) == (4, 8100))
+        #expect(CopyManager.guestResources(heldCores: 6, heldMiB: 8192, reportedCores: 4, reportedMiB: 6100) == (6, 8192, 6100))
+        #expect(CopyManager.guestResources(heldCores: nil, heldMiB: nil, reportedCores: 4, reportedMiB: 8100) == (4, 8100, 8100))
+        #expect(CopyManager.guestResources(heldCores: 0, heldMiB: 0, reportedCores: 4, reportedMiB: 8100) == (4, 8100, 8100))
         #expect(CopyManager.consoleSignIn("root") == "none" && CopyManager.consoleSignIn("vmuser") == "vmuser")
     }
     @Test func aShimStateThatWasNotObservedIsUnknownNotARunWithoutTheShim() {
@@ -771,7 +795,7 @@ enum Q {
                 try! Data("4242\n".utf8).write(to: URL(fileURLWithPath: arguments[5]).appendingPathComponent("pid"))
                 return ProcessResult(status: 124, stderr: "[timed out after 1 s]", local: .timedOut)
             }
-            if executable == "/bin/kill" { signals.append(arguments); if arguments.first == "-0" { alive -= 1; return ProcessResult(status: alive >= 0 ? 0 : 1) }; return ProcessResult(status: 0) }
+            if executable == "/bin/kill" { signals.append(arguments); if arguments.first == "-0" { alive -= 1; return alive >= 0 ? ProcessResult(status: 0) : Q.gone }; return ProcessResult(status: 0) }
             return inner(executable, arguments)
         }
         let qualifier = Qualifier(runner: runner, data: DataRoot(root)); qualifier.timeoutSeconds = 1
@@ -823,7 +847,7 @@ enum Q {
                 signals.append(arguments)
                 if arguments.first == "-9" { killed = true }
                 // It ignores the request to end; whether the kill ends it is the case.
-                return ProcessResult(status: arguments.first == "-0" && killed && !survivesKill ? 1 : 0)
+                return arguments.first == "-0" && killed && !survivesKill ? Q.gone : ProcessResult(status: 0)
             }
             let qualifier = Qualifier(runner: runner, data: DataRoot(root)); qualifier.pause = { _ in }
             return (qualifier.endLeftover(folder, "llama-bench"), signals, folder)
@@ -836,7 +860,7 @@ enum Q {
         #expect(stubborn.said == "llama-bench was still running after its time limit and could not be ended: process 4242 is still there, and the files of this run may still change")
         #expect(Files.text(stubborn.folder.appendingPathComponent("leftover-pid")) == "4242\n" && stubborn.signals.last == ["-0", "4242"])
         // Nothing recorded, or nothing left: nothing is signalled.
-        let quiet = ScriptedRunner { e, a in e == "/bin/kill" ? ProcessResult(status: 1) : nil }
+        let quiet = ScriptedRunner { e, a in e == "/bin/kill" ? Q.gone : nil }
         #expect(Qualifier(runner: quiet, data: DataRoot(root)).endLeftover(killed.folder, "llama-bench") == nil && quiet.calls.map(\.1) == [["-0", "4242"]])
         #expect(Qualifier(runner: quiet, data: DataRoot(root)).endLeftover(root.appendingPathComponent("absent"), "llama-bench") == nil)
     }

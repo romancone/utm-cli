@@ -181,10 +181,8 @@ public final class Qualifier {
     /// nothing was left.
     func endLeftover(_ folder: URL, _ what: String) -> String? {
         guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), pid > 1 else { return nil }
-        // "kill -0" that ran and failed means the process is gone. One that could not be started, or was itself ended
-        // at its time limit, says nothing about the process.
-        enum Seen { case alive, gone, unknown }
-        func look() -> Seen { let r = runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10); return r.local != nil ? .unknown : (r.ok ? .alive : .gone) }
+        typealias Seen = ProcessSeen
+        func look() -> Seen { Qualifier.seen(runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10)) }
         func after(_ signal: [String]) -> Seen {
             _ = runner.run("/bin/kill", signal + ["\(pid)"], timeout: 10)
             var seen = look()
@@ -202,14 +200,24 @@ public final class Qualifier {
             : "it could not be found out whether \(what) (process \(pid)) still runs after its time limit: the files of this run may still change"
     }
 
+    enum ProcessSeen: Equatable { case alive, gone, unknown }
+    /// What "kill -0" says about a process. Only its own "No such process" means the process is gone. A signal
+    /// that may not be sent is refused for a process that exists. A query that could not be started, was ended
+    /// at its time limit, or failed with anything else says nothing about the process.
+    static func seen(_ r: ProcessResult) -> ProcessSeen {
+        if r.local != nil { return .unknown }
+        if r.ok || r.stderr.contains("not permitted") { return .alive }
+        return r.stderr.contains("No such process") ? .gone : .unknown
+    }
+
     /// Nothing is measured on this Mac while a program of an earlier run that could not be ended may still be
     /// using its GPU and memory. One that is gone by now is forgotten.
     func requireNoLeftover() throws {
         for (run, pid) in store.leftovers() {
-            let r = runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10)
+            let state = Qualifier.seen(runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10))
             let file = store.folder(run).appendingPathComponent("leftover-pid")
-            if r.local == nil, !r.ok { try? FileManager.default.removeItem(at: file); continue }
-            throw UTMError(.state, "the run \(run) left process \(pid), which \(r.local == nil ? "is still running" : "may still be running"). End it first, or remove \(file.path) if that process is not the run's. Nothing was started", code: 2)
+            if state == .gone { try? FileManager.default.removeItem(at: file); continue }
+            throw UTMError(.state, "the run \(run) left process \(pid), which \(state == .alive ? "is still running" : "may still be running"). End it first, or remove \(file.path) if that process is not the run's. Nothing was started", code: 2)
         }
     }
 
@@ -302,8 +310,8 @@ public extension CopyManager {
     }
     /// The memory a guest is recorded with and its cores: what the machine is given now, as the adapter holds it,
     /// and the guest's own figure only where that is not known.
-    internal static func guestResources(heldCores: Int?, heldMiB: Int?, reportedCores: Int, reportedMiB: Int) -> (cpuCores: Int, memoryMiB: Int) {
-        ((heldCores ?? 0) > 0 ? heldCores! : reportedCores, (heldMiB ?? 0) > 0 ? heldMiB! : reportedMiB)
+    internal static func guestResources(heldCores: Int?, heldMiB: Int?, reportedCores: Int, reportedMiB: Int) -> (cpuCores: Int, memoryMiB: Int, reportedMiB: Int) {
+        ((heldCores ?? 0) > 0 ? heldCores! : reportedCores, (heldMiB ?? 0) > 0 ? heldMiB! : reportedMiB, reportedMiB)
     }
     /// Whether the measured process has the capability shim in its environment, from the count the guest printed.
     /// Anything else there means its environment could not be read, which says nothing either way.
@@ -323,25 +331,38 @@ public extension CopyManager {
         return (qemu, command.filter { $0.value.contains("QEMURenderServer") && descends($0.key) }.map(\.key).sorted())
     }
 
-    /// What must hold before a benchmark is started in a guest. A guest below the minimum is never measured, and
-    /// a path that is compared with native Metal is not measured without a native run on this Mac that is itself
-    /// a valid reference run: its result could only be unverified.
+    /// The memory a guest must have before any benchmark is started in it: never less than the minimum.
     /// `assignedMiB` is the machine's allocation as the adapter holds it now, not what it was created with;
-    /// `reportedMiB` is what the running guest says it has, which is a little less than it was given.
-    /// Returns the memory the guest was accepted with, which is what its record says.
+    /// `reportedMiB` is what the running guest says it has. A guest reports a little less than it was given, and
+    /// that is allowed for only where the allocation itself is known. Where it is not, nothing is assumed: the
+    /// guest's own figure must reach the minimum. Returns the memory the guest was accepted with, which is what
+    /// its record says.
     @discardableResult
-    internal static func qualificationPreflight(_ name: String, path: QualificationPath, assignedMiB: Int?, reportedMiB: Int, hardware: HostHardware, baseline: NativeBaseline?) throws -> Int {
+    internal static func guestMemoryPreflight(_ name: String, assignedMiB: Int?, reportedMiB: Int, benchmark: String = "the reference benchmark") throws -> Int {
         let minimum = ReferenceWorkload.minimumGuestMemoryMiB, allowance = 512
-        // Both must hold where both are known: the allocation, and a guest that really has about that much.
-        var memory = assignedMiB ?? (reportedMiB >= minimum - allowance ? max(reportedMiB, minimum) : reportedMiB)
-        var has = "has \(memory) MiB"
-        if reportedMiB > 0, reportedMiB < minimum - allowance, reportedMiB < memory {
-            has = assignedMiB.map { "is given \($0) MiB and its guest reports \(reportedMiB) MiB" } ?? "reports \(reportedMiB) MiB"
-            memory = reportedMiB
+        var memory = reportedMiB
+        var has = reportedMiB > 0 ? "reports \(reportedMiB) MiB, and the memory it is given could not be read" : "has a memory that could not be read"
+        if let assignedMiB {
+            // Both must hold: the allocation, and a guest that really has about that much.
+            memory = assignedMiB; has = "has \(assignedMiB) MiB"
+            if reportedMiB > 0, reportedMiB < minimum - allowance, reportedMiB < assignedMiB {
+                has = "is given \(assignedMiB) MiB and its guest reports \(reportedMiB) MiB"
+                memory = reportedMiB
+            }
         }
         guard memory >= minimum else {
-            throw UTMError(.invalidInput, "\(name) \(has); the reference benchmark is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
+            throw UTMError(.invalidInput, "\(name) \(has); \(benchmark) is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
         }
+        return memory
+    }
+
+    /// What must hold before the reference benchmark is started in a guest. A guest below the minimum is never
+    /// measured, and a path that is compared with native Metal is not measured without a native run on this Mac
+    /// that is itself a valid reference run: its result could only be unverified.
+    /// Returns the memory the guest was accepted with.
+    @discardableResult
+    internal static func qualificationPreflight(_ name: String, path: QualificationPath, assignedMiB: Int?, reportedMiB: Int, hardware: HostHardware, baseline: NativeBaseline?) throws -> Int {
+        let memory = try guestMemoryPreflight(name, assignedMiB: assignedMiB, reportedMiB: reportedMiB)
         guard path.qualifies else { return memory }
         let how = "Measure native Metal on this Mac first: utm-cli init, or utm-cli qualify native. Nothing was started in \(name)"
         guard let baseline else { throw UTMError(.missingData, "no native Metal run is recorded to compare \(name) with. \(how)", code: 2) }
@@ -647,6 +668,13 @@ public extension CopyManager {
             guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { throw UTMError(.state, "\(name) is not running; start it first") }
             let session = found.session
             if r.address != found.address { r.address = found.address; try save(r) }
+            // The allocation the machine has now, from the configuration the adapter holds, not what it was created with.
+            let held = try? BundleConfig(bundle: try vm.registeredBundle(r.id))
+            let resources = CopyManager.guestResources(heldCores: held?.cpuCores, heldMiB: held?.memoryMiB,
+                                                       reportedCores: Int(session.run("sysctl -n hw.ncpu", timeout: 30).stdout) ?? 0,
+                                                       reportedMiB: Int(session.run("echo $(( $(sysctl -n hw.memsize) / 1048576 ))", timeout: 30).stdout) ?? 0)
+            // The same minimum as for the reference benchmark, before anything is started or written.
+            let accepted = try CopyManager.guestMemoryPreflight(name, assignedMiB: held.flatMap { $0.memoryMiB > 0 ? $0.memoryMiB : nil }, reportedMiB: resources.reportedMiB, benchmark: "mlx_lm.benchmark")
             let id = QualificationStore.unique("mlx-macos-guest-\(Stamp.compact())"), folder = qualifier.store.folder(id)
             try Files.makeDirectory(folder, mode: 0o755)
             func absolute(_ path: String) -> String { let a = session.run("realpath -- \(ShellQuote.quote(path))", timeout: 30); return a.succeeded && a.stdout.hasPrefix("/") ? a.stdout : path }
@@ -659,14 +687,9 @@ public extension CopyManager {
             guard Names.sha256(toolDigest) else { throw UTMError(.missingData, "\(benchmark) cannot be read in \(name)", code: 2) }
             let python = ((benchmark as NSString).deletingLastPathComponent as NSString).appendingPathComponent("python")
             let runtime = session.run("\(ShellQuote.quote(python)) -c \"import mlx.core, mlx_lm, platform; print('mlx', mlx.core.__version__, '| mlx-lm', mlx_lm.__version__, '| python', platform.python_version())\"", timeout: 120).stdout
-            // The allocation the machine has now, from the configuration the adapter holds, not what it was created with.
-            let held = try? BundleConfig(bundle: try vm.registeredBundle(r.id))
-            let resources = CopyManager.guestResources(heldCores: held?.cpuCores, heldMiB: held?.memoryMiB,
-                                                       reportedCores: Int(session.run("sysctl -n hw.ncpu", timeout: 30).stdout) ?? 0,
-                                                       reportedMiB: Int(session.run("echo $(( $(sysctl -n hw.memsize) / 1048576 ))", timeout: 30).stdout) ?? 0)
             var guest = GuestConfiguration(kind: .macos, system: session.run("echo \"macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)\"", timeout: 30).stdout,
                                            base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest, builderCommit: r.plan?.base.builderCommit,
-                                           cpuCores: resources.cpuCores, memoryMiB: resources.memoryMiB, virtualization: "apple-virtualization")
+                                           cpuCores: resources.cpuCores, memoryMiB: accepted, virtualization: "apple-virtualization")
             guest.shimRevision = session.run("shasum -a 256 \(ShimBuild.guestDirectory)/\(ShimBuild.library) | cut -d' ' -f1", timeout: 60).stdout
             guest.shimMode = shim ? "on" : "off"
             guest.guestSignIn = CopyManager.consoleSignIn(session.run("stat -f %Su /dev/console", timeout: 30).stdout)
