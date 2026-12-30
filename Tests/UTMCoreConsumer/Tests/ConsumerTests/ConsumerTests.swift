@@ -464,12 +464,19 @@ import UTMCore
         // The same run against a native baseline twice as fast: below the minimum for prompts.
         var slow = record.input
         let b = try #require(slow.baseline)
-        slow.baseline = NativeBaseline(record: b.record, hardware: b.hardware, modelSHA256: b.modelSHA256, promptRate: b.promptRate * 2, generationRate: b.generationRate, gpuVerified: true)
+        slow.baseline = NativeBaseline(record: b.record, hardware: b.hardware, modelSHA256: b.modelSHA256, promptRate: b.promptRate * 2, generationRate: b.generationRate, gpuVerified: true, referenceValid: true)
         let regression = Qualification.evaluate(slow)
         #expect(regression.grade == .fail && regression.gpu.status == "verified" && regression.reasons[0].hasPrefix("PP512: ") && regression.reasons[0].hasSuffix("below the minimum of 60%"))
         // No layer on the GPU: a failed GPU check at the same speed.
         var cpu = record.input; cpu.evidence.layersOnGPU = 0
         #expect(Qualification.evaluate(cpu).grade == .fail && Qualification.evaluate(cpu).gpu.observedBackend == "cpu")
+        // A native run that was not itself compared with the developers' rates is nothing to qualify a guest against.
+        var loose = record.input
+        loose.baseline = NativeBaseline(record: b.record, hardware: b.hardware, modelSHA256: b.modelSHA256, promptRate: b.promptRate, generationRate: b.generationRate, gpuVerified: true, referenceValid: false)
+        #expect(Qualification.evaluate(loose).grade == .unverified)
+        // Two candidates for the GPU work: the claim is not verified.
+        var shared = record.input; shared.evidence.gpuCandidates = 2
+        #expect(Qualification.evaluate(shared).gpu.status == "unverified" && Qualification.evaluate(shared).grade == .unverified)
         // No native run to compare with: unverified, with the measurements kept.
         var alone = record.input; alone.baseline = nil
         let unverified = Qualification.evaluate(alone)

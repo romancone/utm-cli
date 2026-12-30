@@ -9,7 +9,9 @@ public struct QualificationStore {
     public let directory: URL
     public init(_ data: DataRoot) { directory = data.root.appendingPathComponent("qualification") }
     public func folder(_ id: String) -> URL { directory.appendingPathComponent(id) }
-    public static func identifier(_ path: QualificationPath, _ date: Date = Date()) -> String { "\(path.rawValue)-\(Stamp.compact(date))" }
+    /// "<path>-<time>-<eight random characters>": two runs of one path in the same second still get folders of their own.
+    public static func identifier(_ path: QualificationPath, _ date: Date = Date()) -> String { unique("\(path.rawValue)-\(Stamp.compact(date))") }
+    static func unique(_ stem: String) -> String { "\(stem)-\(UUID().uuidString.prefix(8).lowercased())" }
 
     public func save(_ record: QualificationRecord) throws {
         try Files.makeDirectory(folder(record.id), mode: 0o755)
@@ -36,7 +38,9 @@ public struct QualificationStore {
         guard let r = latest()[.nativeMetal], let pp = r.input.bench?.promptTest?.averageRate, let tg = r.input.bench?.generationTest?.averageRate else { return nil }
         let again = Qualification.evaluate(r.input)
         return NativeBaseline(record: r.id, hardware: r.input.hardware, modelSHA256: r.input.workload.modelSHA256, promptRate: pp, generationRate: tg,
-                              gpuVerified: again.gpu.status == "verified" && Qualification.mismatches(r.input).isEmpty)
+                              gpuVerified: again.gpu.status == "verified" && Qualification.mismatches(r.input).isEmpty,
+                              // Compared with the developers' rates and not failed: only then is it something to compare a guest with.
+                              referenceValid: again.qualifies)
     }
 }
 
@@ -106,31 +110,39 @@ public enum GPUClients {
 }
 
 /// Calls a reading every second on a thread of its own until stopped, and keeps the largest value it saw for
-/// each key. A process that is gone at the end still counts with what it had reached.
+/// each key. A process that is gone at the end still counts with what it had reached. A reading that could not
+/// be taken is nil and is not counted: no reading at all is something else than readings that found nothing.
 final class PeakSampler {
-    private let read: () -> [Int: Double]
+    private let read: () -> [Int: Double]?
     private var peaks: [Int: Double] = [:]
+    private var readings = 0
     private let lock = NSLock()
     private var running = false
     private let finished = DispatchSemaphore(value: 0)
     let interval: TimeInterval
-    init(interval: TimeInterval = 1, read: @escaping () -> [Int: Double]) { self.interval = interval; self.read = read }
+    init(interval: TimeInterval = 1, read: @escaping () -> [Int: Double]?) { self.interval = interval; self.read = read }
     func start() {
         running = true
-        DispatchQueue.global().async { [self] in
+        // A thread of its own, not a block on a shared queue: the caller waits for the benchmark on its thread, and
+        // a queue whose threads are all waiting like that would never get round to the readings.
+        Thread.detachNewThread { [self] in
             var go = true
             while go {
                 let now = read()
-                lock.lock(); for (k, v) in now { peaks[k] = max(peaks[k] ?? 0, v) }; go = running; lock.unlock()
+                lock.lock()
+                if let now { readings += 1; for (k, v) in now { peaks[k] = max(peaks[k] ?? 0, v) } }
+                go = running
+                lock.unlock()
                 if go { Thread.sleep(forTimeInterval: interval) }
             }
             finished.signal()
         }
     }
-    func stop() -> [Int: Double] {
+    /// The peaks, and how many readings were taken.
+    func stop() -> (peaks: [Int: Double], readings: Int) {
         lock.lock(); running = false; lock.unlock()
         finished.wait()
-        return peaks
+        return (peaks, readings)
     }
 }
 
@@ -144,7 +156,20 @@ public final class Qualifier {
     let runner: CommandRunner
     public let store: QualificationStore
     public var progress: (String) -> Void = { _ in }
+    /// How long one benchmark may take before it is ended and recorded as failed.
+    public var timeoutSeconds: TimeInterval = 3600
     public init(runner: CommandRunner, data: DataRoot) { self.runner = runner; self.store = QualificationStore(data) }
+
+    /// Ends the process a run left behind when it was ended at its time limit: the shell that started the tool is
+    /// gone by then and the tool is not. Only that one process is signalled, never a group. Returns what was done.
+    func endLeftover(_ folder: URL, _ what: String) -> String? {
+        guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), pid > 1 else { return nil }
+        guard runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok else { return nil }
+        _ = runner.run("/bin/kill", ["\(pid)"], timeout: 10)
+        for _ in 0..<20 where runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok { Thread.sleep(forTimeInterval: 0.5) }
+        if runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok { _ = runner.run("/bin/kill", ["-9", "\(pid)"], timeout: 10) }
+        return "\(what) was still running after its time limit and was ended (process \(pid))"
+    }
 
     /// What this Mac is, from the system's own answers.
     public func hostHardware(utmVersion: String? = nil) throws -> HostHardware {
@@ -176,16 +201,18 @@ public final class Qualifier {
         // The tool runs in the background of one shell so that its process identifier is known while it runs.
         let script = "\"$1\" -m \"$2\" \"${@:4}\" > \"$3/bench.json\" 2> \"$3/bench.log\" & echo $! > \"$3/pid\"; wait $!; echo $? > \"$3/status\""
         let sampler = PeakSampler { [runner] in
-            guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { return [:] }
-            let clients = GPUClients.parse(runner.run("/usr/sbin/ioreg", GPUClients.command, timeout: 20).stdout)
-            return clients[pid].map { [pid: $0] } ?? [:]
+            guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { return nil }
+            let listing = runner.run("/usr/sbin/ioreg", GPUClients.command, timeout: 20)
+            guard listing.ok else { return nil }
+            return GPUClients.parse(listing.stdout)[pid].map { [pid: $0] } ?? [:]
         }
         progress("running llama-bench: \(ReferenceWorkload.promptTokens) prompt tokens, \(ReferenceWorkload.generatedTokens) generated, \(ReferenceWorkload.repetitions) repetitions, \(ReferenceWorkload.delaySeconds) s rest before each test")
         let memoryBefore = hostMemory()
         sampler.start()
-        let ran = runner.run("/bin/bash", ["-c", script, "bash", tool.path, model.path, folder.path] + arguments, timeout: 3600)
-        let peaks = sampler.stop()
+        let ran = runner.run("/bin/bash", ["-c", script, "bash", tool.path, model.path, folder.path] + arguments, timeout: timeoutSeconds)
+        let (peaks, readings) = sampler.stop()
         var failures: [String] = []
+        if ran.local == .timedOut, let ended = endLeftover(folder, "llama-bench") { failures.append(ended) }
         let status = Files.text(folder.appendingPathComponent("status"))?.trimmingCharacters(in: .whitespacesAndNewlines)
         if !ran.ok || status != "0" { failures.append("llama-bench ended with status \(status ?? "unknown")") }
         let log = Files.text(folder.appendingPathComponent("bench.log")) ?? ""
@@ -193,7 +220,8 @@ public final class Qualifier {
         let pid = Files.text(folder.appendingPathComponent("pid"))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
         evidence.process = "llama-bench, process \(pid) on this Mac"
         evidence.gpuProcess = "llama-bench (process \(pid))"
-        if let seconds = peaks.values.max() { evidence.gpuSeconds = seconds }
+        if readings == 0 { evidence.gpuNote = "the system's GPU client list could not be read while the tool ran" }
+        else if let seconds = peaks.values.max() { evidence.gpuSeconds = seconds }
         else { evidence.gpuSeconds = 0; evidence.gpuNote = "the system lists no GPU client for the tool's process" }
         let bench = (try? Data(contentsOf: folder.appendingPathComponent("bench.json"))).flatMap { try? LlamaBenchOutput.parse($0) }
         let input = QualificationInput(path: path, taken: Stamp.iso(), hardware: hardware,
@@ -234,6 +262,40 @@ public extension CopyManager {
         return (qemu, command.filter { $0.value.contains("QEMURenderServer") && descends($0.key) }.map(\.key).sorted())
     }
 
+    /// What must hold before a benchmark is started in a guest. A guest below the minimum is never measured, and
+    /// a path that is compared with native Metal is not measured without a native run on this Mac that is itself
+    /// a valid reference run: its result could only be unverified.
+    internal static func qualificationPreflight(_ name: String, path: QualificationPath, assignedMiB: Int?, reportedMiB: Int, hardware: HostHardware, baseline: NativeBaseline?) throws {
+        let minimum = ReferenceWorkload.minimumGuestMemoryMiB
+        // A guest reports a little less than it was given; where the plan does not say, that much is allowed for.
+        let memory = assignedMiB ?? (reportedMiB >= minimum - 512 ? max(reportedMiB, minimum) : reportedMiB)
+        guard memory >= minimum else {
+            throw UTMError(.invalidInput, "\(name) has \(memory) MiB; the reference benchmark is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
+        }
+        guard path.qualifies else { return }
+        let how = "Measure native Metal on this Mac first: utm-cli init, or utm-cli qualify native. Nothing was started in \(name)"
+        guard let baseline else { throw UTMError(.missingData, "no native Metal run is recorded to compare \(name) with. \(how)", code: 2) }
+        guard baseline.hardware.sameMac(hardware) else { throw UTMError(.incompatible, "the recorded native Metal run \(baseline.record) was measured on another Mac. \(how)", code: 2) }
+        guard baseline.gpuVerified, baseline.referenceValid == true else {
+            throw UTMError(.state, "the recorded native Metal run \(baseline.record) is not a valid reference run: its GPU use is not verified, it was not compared with the developers' rates, or it failed. \(how)", code: 2)
+        }
+    }
+
+    /// Ends a benchmark that is still running in a guest and waits until it is gone: the container by its name,
+    /// otherwise the one process recorded in the run's folder. Returns what was done, or nil when nothing ran.
+    internal static func endGuestBenchmark(_ session: GuestSSH, remote: String, container: String?) -> String? {
+        let stop = endGuestBenchmarkCommand(remote: remote, container: container)
+        guard case .exited(0, let out, _) = session.run(stop, timeout: 120), out.contains("ended") else { return nil }
+        return "the benchmark was still running in the guest after its time limit and was ended"
+    }
+    internal static func endGuestBenchmarkCommand(remote: String, container: String?) -> String {
+        let gone = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \"$p\" 2>/dev/null || break; sleep 0.5; done; kill -9 \"$p\" 2>/dev/null"
+        let process = "p=$(cat \(remote)/pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then kill \"$p\" 2>/dev/null; \(gone); echo ended; fi"
+        guard let container else { return process }
+        // The recorded process is the shell that started the container; the tool is the container.
+        return "if [ -n \"$(docker ps -q --filter name=^\(container)$)\" ]; then docker rm -f \(container) >/dev/null 2>&1; echo ended; fi; \(process)"
+    }
+
     /// The reference benchmark in a running instance. The tool and the model are the caller's and are already in
     /// the guest; nothing is installed, downloaded or changed there except the run's own output folder. The
     /// instance's application, if it has one, is not part of the measured configuration and should be stopped.
@@ -250,14 +312,18 @@ public extension CopyManager {
         let kind = r.kind
         if case .container = tool, !kind.isLinux { throw UTMError(.invalidInput, "a container image is a Linux guest's way to run the tool; name a program for a macOS guest", code: 2) }
         let path = QualificationPath.guest(kind, shim: shim, cpu: cpu)
+        let hardware = try qualifier.hostHardware(utmVersion: try? vm.version())
+        // Nothing is started in a guest that is too small, or that has no valid native run to be compared with.
+        let reported = Int(session.run(kind.isLinux ? "awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo" : "echo $(( $(sysctl -n hw.memsize) / 1048576 ))", timeout: 30).stdout) ?? 0
+        let baseline = path.qualifies ? qualifier.store.baseline() : nil
+        try CopyManager.qualificationPreflight(name, path: path, assignedMiB: r.plan?.resources.memoryMiB, reportedMiB: reported, hardware: hardware, baseline: baseline)
         let id = QualificationStore.identifier(path), folder = qualifier.store.folder(id)
         try Files.makeDirectory(folder, mode: 0o755)
-        let hardware = try qualifier.hostHardware(utmVersion: try? vm.version())
         let progress = qualifier.progress
 
         // The guest as it is now.
         let system = session.run(kind.isLinux ? ". /etc/os-release; echo \"$PRETTY_NAME, kernel $(uname -r), $(uname -m)\"" : "echo \"macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)\"", timeout: 30).stdout
-        let memoryMiB = Int(session.run(kind.isLinux ? "awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo" : "echo $(( $(sysctl -n hw.memsize) / 1048576 ))", timeout: 30).stdout) ?? 0
+        let memoryMiB = reported
         let cores = Int(session.run(kind.isLinux ? "nproc" : "sysctl -n hw.ncpu", timeout: 30).stdout) ?? 0
         var guest = GuestConfiguration(kind: kind, system: system, base: r.plan?.base.id ?? URL(fileURLWithPath: r.base).deletingPathExtension().lastPathComponent, baseTreeSHA256: r.baseDigest,
                                        builderCommit: r.plan?.base.builderCommit, cpuCores: r.plan?.resources.cpuCores ?? cores,
@@ -273,6 +339,12 @@ public extension CopyManager {
         }
 
         // The model and the tool, as the guest holds them.
+        // A path the caller gave relative to the login folder is made absolute there: the tool starts in the run's own folder.
+        func absolute(_ path: String) -> String { let a = session.run("realpath -- \(ShellQuote.quote(path))", timeout: 30); return a.succeeded && a.stdout.hasPrefix("/") ? a.stdout : path }
+        let model = absolute(model)
+        var tool = tool
+        if case .program(let program) = tool { tool = .program(absolute(program)) }
+        let container = "utm-qualification-\(id.suffix(8))"
         progress("hashing the model in the guest")
         let hash = kind.isLinux ? "sha256sum" : "shasum -a 256"
         let modelDigest = session.run("\(hash) \(ShellQuote.quote(model)) | cut -d' ' -f1", timeout: 900).stdout
@@ -294,7 +366,7 @@ public extension CopyManager {
             let v = session.run("docker run --rm --entrypoint /app/llama \(ShellQuote.quote(image)) bench --version 2>&1 | grep '^version:'", timeout: 300)
             revision = v.stdout.isEmpty ? "unknown" : v.stdout
             let folder = (model as NSString).deletingLastPathComponent, file = (model as NSString).lastPathComponent
-            start = "docker run --rm --device /dev/dri/renderD128 -v \(ShellQuote.quote(folder + ":/models:ro")) --entrypoint /app/llama \(ShellQuote.quote(image)) bench -m \(ShellQuote.quote("/models/" + file)) \(ShellQuote.join(arguments))"
+            start = "docker run --rm --name \(container) --device /dev/dri/renderD128 -v \(ShellQuote.quote(folder + ":/models:ro")) --entrypoint /app/llama \(ShellQuote.quote(image)) bench -m \(ShellQuote.quote("/models/" + file)) \(ShellQuote.join(arguments))"
         }
         guard Names.sha256(toolDigest) else { throw UTMError(.missingData, "llama-bench (\(toolText)) cannot be read in \(name)", code: 2) }
 
@@ -316,28 +388,37 @@ public extension CopyManager {
             let listing = { [runner] in runner.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 20).stdout }
             workersBefore = Set(CopyManager.renderWorkers(of: r.id, in: listing()).workers)
             sampler = PeakSampler { [runner] in
-                let workers = CopyManager.renderWorkers(of: r.id, in: listing()).workers.filter { !workersBefore.contains($0) }
+                let found = CopyManager.renderWorkers(of: r.id, in: listing())
+                // Without this instance's QEMU in the process list, or without the client list, nothing was observed.
+                guard found.qemu != nil else { return nil }
+                let workers = found.workers.filter { !workersBefore.contains($0) }
+                let clientList = runner.run("/usr/sbin/ioreg", GPUClients.command, timeout: 20)
+                guard clientList.ok else { return nil }
                 guard !workers.isEmpty else { return [:] }
-                let clients = GPUClients.parse(runner.run("/usr/sbin/ioreg", GPUClients.command, timeout: 20).stdout)
+                let clients = GPUClients.parse(clientList.stdout)
                 let facts = session.run(memoryFacts, timeout: 20).stdout
                 lock.lock(); if !facts.isEmpty { during = facts }; lock.unlock()
-                return Dictionary(uniqueKeysWithValues: workers.compactMap { w in clients[w].map { (w, $0) } })
+                // A new worker counts from its first sighting, also before it has a GPU client.
+                return Dictionary(uniqueKeysWithValues: workers.map { ($0, clients[$0] ?? 0) })
             }
         } else {
             // The guest's own registry lists the GPU time of the tool's process.
             sampler = PeakSampler(interval: 3) {
                 let out = session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ps eww -o command= -p $p 2>/dev/null | grep -c 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities'; \(memoryFacts); ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30).stdout
                 let lines = out.split(separator: "\n", omittingEmptySubsequences: false)
-                guard lines.count > 3, lines[0].hasPrefix("pid "), let pid = Int(lines[0].dropFirst(4)) else { return [:] }
+                // No answer, or one without the registry's listing, is no reading.
+                guard lines.count > 3, lines[0].hasPrefix("pid "), let pid = Int(lines[0].dropFirst(4)), out.contains("+-o ") else { return nil }
                 lock.lock(); if let n = Int(lines[1]), shimSeen != true { shimSeen = n > 0 }; during = String(lines[2]); lock.unlock()
                 return GPUClients.parse(out)[pid].map { [pid: $0] } ?? [:]
             }
         }
         progress("running llama-bench in \(name): \(ReferenceWorkload.promptTokens) prompt tokens, \(ReferenceWorkload.generatedTokens) generated, \(ReferenceWorkload.repetitions) repetitions, \(ReferenceWorkload.delaySeconds) s rest before each test")
         sampler.start()
-        let ran = session.run(command, timeout: 3600)
-        let peaks = sampler.stop()
+        let ran = session.run(command, timeout: qualifier.timeoutSeconds)
+        let (peaks, readings) = sampler.stop()
         let status = session.run("cat \(remote)/status", timeout: 30).stdout
+        // A run that did not end by itself has left its tool running in the guest: it is ended before anything is kept.
+        if status.isEmpty, let ended = CopyManager.endGuestBenchmark(session, remote: remote, container: { if case .container = tool { return container }; return nil }()) { failures.append(ended) }
         if !ran.succeeded || status != "0" { failures.append("llama-bench ended with status \(status.isEmpty ? "unknown" : status)\(ran.succeeded ? "" : ": \(String(ran.output.suffix(200)))")") }
         // The tool's own output, kept as it wrote it.
         for file in ["bench.json", "bench.log"] {
@@ -349,10 +430,16 @@ public extension CopyManager {
         let pid = session.run("cat \(remote)/pid", timeout: 30).stdout
         if case .container = tool { evidence.process = "llama-bench in a container of \(name), started by shell process \(pid)" } else { evidence.process = "llama-bench, process \(pid) in \(name)" }
         if kind.isLinux {
-            if let (worker, seconds) = peaks.max(by: { $0.value < $1.value }) {
-                evidence.gpuProcess = "render-server worker \(worker) of \(name)'s QEMU on this Mac, started during the run"
+            evidence.gpuCandidates = peaks.count
+            if readings == 0 {
+                evidence.gpuNote = "the render-server workers of \(name)'s QEMU could not be read on this Mac while the tool ran"
+            } else if peaks.count > 1 {
+                // Each guest process that opens the GPU gets a worker. Which of several is the tool's cannot be told
+                // from this Mac, so none is credited to it.
+                evidence.gpuNote = "\(peaks.count) render-server workers of \(name)'s QEMU appeared during the run (\(peaks.keys.sorted().map(String.init).joined(separator: ", "))), so GPU work cannot be tied to the measured process"
+            } else if let (worker, seconds) = peaks.first {
+                evidence.gpuProcess = "render-server worker \(worker) of \(name)'s QEMU on this Mac, the only one started during the run"
                 evidence.gpuSeconds = seconds
-                if peaks.count > 1 { evidence.gpuNote = "\(peaks.count) workers appeared during the run; the busiest one is counted" }
             } else {
                 evidence.gpuSeconds = 0
                 evidence.gpuNote = "no render-server worker of \(name)'s QEMU appeared during the run, so no GPU work on this Mac can be tied to it"
@@ -361,14 +448,15 @@ public extension CopyManager {
             // The shim's own line in the tool's log settles it; without that line, what the process list showed.
             lock.lock(); if evidence.shimLoaded != true { evidence.shimLoaded = shimSeen ?? false }; lock.unlock()
             evidence.gpuProcess = "llama-bench (process \(pid) in \(name), from the guest's own GPU client list)"
-            if let seconds = peaks.values.max() { evidence.gpuSeconds = seconds }
+            if readings == 0 { evidence.gpuNote = "the guest's GPU client list could not be read while the tool ran" }
+            else if let seconds = peaks.values.max() { evidence.gpuSeconds = seconds }
             else { evidence.gpuSeconds = 0; evidence.gpuNote = "the guest lists no GPU client for the tool's process" }
         }
         let bench = (try? Data(contentsOf: folder.appendingPathComponent("bench.json"))).flatMap { try? LlamaBenchOutput.parse($0) }
         lock.lock(); let seenDuring = during; lock.unlock()
         let input = QualificationInput(path: path, taken: Stamp.iso(), hardware: hardware, guest: guest,
                                        workload: WorkloadIdentity(modelFile: (model as NSString).lastPathComponent, modelSHA256: modelDigest, tool: toolText, toolSHA256: toolDigest, toolRevision: revision, arguments: arguments),
-                                       bench: bench, evidence: evidence, baseline: path.qualifies ? qualifier.store.baseline() : nil,
+                                       bench: bench, evidence: evidence, baseline: baseline,
                                        memory: ["before": memoryBefore, "during": seenDuring, "after": session.run(memoryFacts, timeout: 30).stdout], failures: failures)
         _ = session.run("rm -rf \(remote)", timeout: 60)
         return try qualifier.finish(id, input, folder)
@@ -394,7 +482,7 @@ public extension Qualifier {
     func mlxNative(benchmark: URL, model: URL) throws -> MLXRecord {
         let weights = model.appendingPathComponent(MLXWorkload.weightsFile)
         guard Files.exists(benchmark), Files.exists(weights) else { throw UTMError(.missingData, "mlx_lm.benchmark or \(MLXWorkload.weightsFile) is not where it was named", code: 2) }
-        let id = "mlx-native-\(Stamp.compact())", folder = store.folder(id)
+        let id = QualificationStore.unique("mlx-native-\(Stamp.compact())"), folder = store.folder(id)
         try Files.makeDirectory(folder, mode: 0o755)
         progress("hashing the weights")
         let digest = try Digest.sha256(weights)
@@ -402,14 +490,17 @@ public extension Qualifier {
         let runtime = runner.run(python, ["-c", "import mlx.core, mlx_lm, platform; print('mlx', mlx.core.__version__, '| mlx-lm', mlx_lm.__version__, '| python', platform.python_version())"], timeout: 120).out
         let script = "\"$1\" --model \"$2\" \"${@:4}\" > \"$3/mlx.out\" 2> \"$3/mlx.log\" & echo $! > \"$3/pid\"; wait $!; echo $? > \"$3/status\""
         let sampler = PeakSampler { [runner] in
-            guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { return [:] }
-            return GPUClients.parse(runner.run("/usr/sbin/ioreg", GPUClients.command, timeout: 20).stdout)[pid].map { [pid: $0] } ?? [:]
+            guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { return nil }
+            let listing = runner.run("/usr/sbin/ioreg", GPUClients.command, timeout: 20)
+            guard listing.ok else { return nil }
+            return GPUClients.parse(listing.stdout)[pid].map { [pid: $0] } ?? [:]
         }
         progress("running mlx_lm.benchmark: \(MLXWorkload.promptTokens) prompt tokens, \(MLXWorkload.generatedTokens) generated, \(MLXWorkload.trials) trials")
         sampler.start()
-        let ran = runner.run("/bin/bash", ["-c", script, "bash", benchmark.path, model.path, folder.path] + MLXWorkload.arguments, timeout: 3600)
-        let peaks = sampler.stop()
+        let ran = runner.run("/bin/bash", ["-c", script, "bash", benchmark.path, model.path, folder.path] + MLXWorkload.arguments, timeout: timeoutSeconds)
+        let (peaks, readings) = sampler.stop()
         var failures: [String] = []
+        if ran.local == .timedOut, let ended = endLeftover(folder, "mlx_lm.benchmark") { failures.append(ended) }
         let status = Files.text(folder.appendingPathComponent("status"))?.trimmingCharacters(in: .whitespacesAndNewlines)
         if !ran.ok || status != "0" { failures.append("mlx_lm.benchmark ended with status \(status ?? "unknown")") }
         let pid = Files.text(folder.appendingPathComponent("pid"))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
@@ -418,7 +509,7 @@ public extension Qualifier {
         for name in ["mlx.out", "mlx.log"] where Files.exists(folder.appendingPathComponent(name)) { files[name] = try Digest.sha256(folder.appendingPathComponent(name)) }
         for name in ["pid", "status"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
         let record = MLXRecord(id: id, taken: Stamp.iso(), hardware: try hostHardware(), guest: nil, weightsSHA256: digest, tool: benchmark.path, toolSHA256: try Digest.sha256(benchmark),
-                               runtime: runtime, arguments: MLXWorkload.arguments, output: output, gpuProcess: "mlx_lm.benchmark (process \(pid) on this Mac)", gpuSeconds: peaks.values.max(), files: files, failures: failures)
+                               runtime: runtime, arguments: MLXWorkload.arguments, output: output, gpuProcess: "mlx_lm.benchmark (process \(pid) on this Mac)", gpuSeconds: readings == 0 ? nil : (peaks.values.max() ?? 0), files: files, failures: failures)
         try store.save(record)
         return record
     }
@@ -434,8 +525,10 @@ public extension CopyManager {
             guard let info = try ownedMachine(r), info.status == "started", let found = reachableSession(r) else { throw UTMError(.state, "\(name) is not running; start it first") }
             let session = found.session
             if r.address != found.address { r.address = found.address; try save(r) }
-            let id = "mlx-macos-guest-\(Stamp.compact())", folder = qualifier.store.folder(id)
+            let id = QualificationStore.unique("mlx-macos-guest-\(Stamp.compact())"), folder = qualifier.store.folder(id)
             try Files.makeDirectory(folder, mode: 0o755)
+            func absolute(_ path: String) -> String { let a = session.run("realpath -- \(ShellQuote.quote(path))", timeout: 30); return a.succeeded && a.stdout.hasPrefix("/") ? a.stdout : path }
+            let model = absolute(model), benchmark = absolute(benchmark)
             let weights = "\(model)/\(MLXWorkload.weightsFile)"
             qualifier.progress("hashing the weights in the guest")
             let digest = session.run("shasum -a 256 \(ShellQuote.quote(weights)) | cut -d' ' -f1", timeout: 900).stdout
@@ -458,15 +551,16 @@ public extension CopyManager {
             let command = "mkdir -p \(remote) && cd \(remote) && { ( exec \(start) > mlx.out 2> mlx.log ) & echo $! > pid; wait $!; echo $? > status; }"
             let sampler = PeakSampler(interval: 3) {
                 let out = session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30).stdout
-                guard let first = out.split(separator: "\n").first, first.hasPrefix("pid "), let pid = Int(first.dropFirst(4)) else { return [:] }
+                guard let first = out.split(separator: "\n").first, first.hasPrefix("pid "), let pid = Int(first.dropFirst(4)), out.contains("+-o ") else { return nil }
                 return GPUClients.parse(out)[pid].map { [pid: $0] } ?? [:]
             }
             qualifier.progress("running mlx_lm.benchmark in \(name): \(MLXWorkload.promptTokens) prompt tokens, \(MLXWorkload.generatedTokens) generated, \(MLXWorkload.trials) trials")
             sampler.start()
-            let ran = session.run(command, timeout: 3600)
-            let peaks = sampler.stop()
+            let ran = session.run(command, timeout: qualifier.timeoutSeconds)
+            let (peaks, readings) = sampler.stop()
             var failures: [String] = []
             let status = session.run("cat \(remote)/status", timeout: 30).stdout
+            if status.isEmpty, let ended = CopyManager.endGuestBenchmark(session, remote: remote, container: nil) { failures.append(ended) }
             if !ran.succeeded || status != "0" { failures.append("mlx_lm.benchmark ended with status \(status.isEmpty ? "unknown" : status)") }
             var files: [String: String] = [:]
             for file in ["mlx.out", "mlx.log"] {
@@ -478,7 +572,7 @@ public extension CopyManager {
             _ = session.run("rm -rf \(remote)", timeout: 60)
             let record = MLXRecord(id: id, taken: Stamp.iso(), hardware: try qualifier.hostHardware(utmVersion: try? vm.version()), guest: guest, weightsSHA256: digest, tool: benchmark, toolSHA256: toolDigest,
                                    runtime: runtime, arguments: MLXWorkload.arguments, output: Files.text(folder.appendingPathComponent("mlx.out")).flatMap { try? MLXBenchOutput.parse($0) },
-                                   gpuProcess: "mlx_lm.benchmark (process \(pid) in \(name), from the guest's own GPU client list)", gpuSeconds: peaks.values.max(), files: files, failures: failures)
+                                   gpuProcess: "mlx_lm.benchmark (process \(pid) in \(name), from the guest's own GPU client list)", gpuSeconds: readings == 0 ? nil : (peaks.values.max() ?? 0), files: files, failures: failures)
             try qualifier.store.save(record)
             return record
         }

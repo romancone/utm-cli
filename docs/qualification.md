@@ -42,7 +42,8 @@ The rates come from the opening post of discussion #4167, read at every native r
 1. The original is read first, always.
 2. The [snapshot of 2026-12-26](llama-bench-4167-2026-12-26.md) is read only when the original cannot be read at all. `--snapshot <file>` names another snapshot; it must state its capture date and link the original.
 3. The row is the one for exactly this chip and GPU core count. If the source that was read has no such row, or the row lacks one of the two Q4_0 rates, the run stays unverified: the other source does not stand in, and neither does a similar chip.
-4. If neither source can be read, the run stays unverified with its measurements kept.
+4. The row must list this Mac's memory bandwidth. The bandwidth of each Apple Silicon variant, by chip and GPU core count, is a table in the library; a row with another bandwidth or with none is not this Mac's row, and a variant the table does not know cannot be checked. Either way the run stays unverified.
+5. If neither source can be read, the run stays unverified with its measurements kept.
 
 The record names the source used, when it was read, its digest and date, the row, and what became of each source that was tried.
 
@@ -58,9 +59,9 @@ Speed never shows GPU use. The GPU check looks at the measured process only:
 | Capability shim | the shim's own line in the tool's log, else the process's environment | a macOS guest's shim path must run with it; the stock Metal control without it |
 | GPU time of the process | the system's GPU client list (`ioreg`, no privileges) | at least 25% of the measured time |
 
-The GPU time is read for the tool's own process: on this Mac for a native run, in the guest's own client list for a macOS guest, and for a Linux guest from the render-server worker of that instance's QEMU that appeared during the run. On the tested Mac a GPU run spends about 90% to 105% of the measured time on the GPU and a CPU run 0%.
+The GPU time is read for the tool's own process: on this Mac for a native run, in the guest's own client list for a macOS guest, and for a Linux guest from the render-server worker of that instance's QEMU that appeared during the run. Each guest process that opens the GPU gets a worker of its own, so exactly one new worker must appear: with two or more, none can be tied to the tool and the GPU claim stays unverified. On the tested Mac a GPU run spends about 90% to 105% of the measured time on the GPU and a CPU run 0%.
 
-Missing or ambiguous evidence leaves the GPU claim **unverified**, at any speed. A silent CPU fallback **fails**, at any speed.
+Missing or ambiguous evidence leaves the GPU claim **unverified**, at any speed. A GPU client list that could not be read is missing evidence, not a reading of zero: a CPU control is not accepted without a reading either. A silent CPU fallback **fails**, at any speed.
 
 ## Commands
 
@@ -85,7 +86,9 @@ utm-cli qualify native --cpu --llama-bench … --model …    # the CPU control
 utm-cli qualify evaluate <record.json>    # the result calculated again from a record's inputs
 ```
 
-Add `--json` for the record itself. A run ends with status 1 when its grade is `fail`; `unverified` is a state, not an error.
+Add `--json` for the record itself; `qualify show --all --json` prints `records` and, apart from them, `mlx`. A run ends with status 1 when its grade is `fail`; `unverified` is a state, not an error.
+
+**Before a guest run starts**, two things are checked and nothing is started when one fails: the instance has at least 8192 MiB, and a native Metal run of this Mac is recorded that is itself a valid reference run (GPU verified, compared with the developers' rates, not failed). A guest's record keeps that fact about its baseline; without it a guest result is unverified. A benchmark that exceeds its time limit of one hour is ended, on this Mac and in the guest, before its record is written.
 
 **What you need.** `llama-bench` for this Mac (upstream's macOS ARM64 release archive holds it), the model file, and for a guest the same two inside it: upstream's macOS archive in a macOS guest, the image of an upstream `server-vulkan` build in a Linux guest. Stop an instance's application before you measure the instance: it would share the GPU and the memory, and it is not part of the measured configuration.
 
@@ -109,7 +112,7 @@ native-metal-20261230T085848Z  PASS  qualifies
 
 ## What a record holds
 
-Each run is a folder under `qualification/` of the data root: `record.json`, and the tool's own output as it wrote it (`bench.json`, `bench.log`).
+Each run is a folder under `qualification/` of the data root, named by path, time and eight random characters: `record.json`, and the tool's own output as it wrote it (`bench.json`, `bench.log`).
 
 - **The Mac:** chip, GPU and CPU cores, memory, model identifier, macOS version and build, and the UTM version for a guest.
 - **The guest:** kind, system, base name and tree digest, the builder commit where the base records one, assigned cores and memory, the virtualization path. For macOS, each on its own: the shim's library digest and its mode, the host override `ForceUnrestrictedDeviceFeatureLevel`, and who is signed in at the guest's console.
@@ -139,6 +142,6 @@ utm-cli qualify mlx mac --benchmark <path in the guest>/mlx_lm.benchmark --model
 
 - The reference table is the developers' community measurement. A Mac whose chip and GPU core count it does not list with both rates cannot be compared and stays unverified.
 - A guest is measured with the memory it has; nothing below 8192 MiB is a reference run. Which allocation is the smallest that works is found by measuring instances of different sizes; the tool does not resize an instance.
-- The GPU time of a Linux guest is the render-server worker's, on this Mac. Another guest process that opens the GPU during the run gets a worker of its own; the busiest new worker is counted and the record says how many appeared.
+- The GPU time of a Linux guest is the render-server worker's, on this Mac. Another guest process that opens the GPU during the run gets a worker of its own; the run's GPU claim is then unverified and has to be measured again with nothing else using the GPU.
 - GPU time is cumulative time of the process's GPU clients as the system lists it, read once a second (every three seconds in a macOS guest). A process that ends between two readings counts with the last value seen.
 - The thresholds are initial values.

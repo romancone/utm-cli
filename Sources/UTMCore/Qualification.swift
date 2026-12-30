@@ -225,10 +225,11 @@ public struct WorkloadEvidence: Codable, Equatable, Sendable {
     public var gpuProcess: String?          // the process on the Mac whose GPU time was read: the tool itself, or the VM's
     public var gpuSeconds: Double?          // GPU time that process accumulated from the tool's start to its end
     public var gpuNote: String?             // why the GPU time is missing, where a reason is known
+    public var gpuCandidates: Int?          // how many processes the GPU time could belong to; more than one is no answer
     public init(layersOnGPU: Int? = nil, layersTotal: Int? = nil, device: String? = nil, deviceBufferMiB: Double? = nil, otherBufferMiB: Double? = nil, lines: [String] = [],
-                shimLoaded: Bool? = nil, process: String? = nil, gpuProcess: String? = nil, gpuSeconds: Double? = nil, gpuNote: String? = nil) {
+                shimLoaded: Bool? = nil, process: String? = nil, gpuProcess: String? = nil, gpuSeconds: Double? = nil, gpuNote: String? = nil, gpuCandidates: Int? = nil) {
         self.layersOnGPU = layersOnGPU; self.layersTotal = layersTotal; self.device = device; self.deviceBufferMiB = deviceBufferMiB; self.otherBufferMiB = otherBufferMiB
-        self.lines = lines; self.shimLoaded = shimLoaded; self.process = process; self.gpuProcess = gpuProcess; self.gpuSeconds = gpuSeconds; self.gpuNote = gpuNote
+        self.lines = lines; self.shimLoaded = shimLoaded; self.process = process; self.gpuProcess = gpuProcess; self.gpuSeconds = gpuSeconds; self.gpuNote = gpuNote; self.gpuCandidates = gpuCandidates
     }
 
     /// Reads the tool's own log (`-v`, standard error): where it placed the layers, which device it names and
@@ -262,6 +263,21 @@ public struct WorkloadEvidence: Codable, Equatable, Sendable {
         }
         return e
     }
+}
+
+/// The memory bandwidth of each Apple Silicon variant, in GB/s, by chip and GPU core count: the manufacturer's
+/// figures, as the developers' table also lists them. A reference row counts for a Mac only when it carries this
+/// Mac's bandwidth; a variant that is not here cannot be checked and stays unverified.
+public enum AppleSilicon {
+    static let bandwidth: [String: [Int: Double]] = [
+        "M1": [7: 68, 8: 68], "M1 Pro": [14: 200, 16: 200], "M1 Max": [24: 400, 32: 400], "M1 Ultra": [48: 800, 64: 800],
+        "M2": [8: 100, 10: 100], "M2 Pro": [16: 200, 19: 200], "M2 Max": [30: 400, 38: 400], "M2 Ultra": [60: 800, 76: 800],
+        "M3": [8: 100, 10: 100], "M3 Pro": [14: 150, 18: 150], "M3 Max": [30: 300, 40: 400], "M3 Ultra": [60: 800, 80: 800],
+        "M4": [8: 120, 10: 120], "M4 Pro": [16: 273, 20: 273], "M4 Max": [32: 410, 40: 546], "M4 Ultra": [64: 820, 80: 1092],
+        "M5": [8: 154, 10: 154], "M5 Pro": [16: 307, 20: 307], "M5 Max": [32: 460, 40: 614], "M5 Ultra": [64: 1228, 80: 1228],
+        "M6": [8: 154, 12: 170],
+    ]
+    public static func bandwidthGBs(chip: String, gpuCores: Int) -> Double? { bandwidth[chip]?[gpuCores] }
 }
 
 // MARK: the developers' reference
@@ -386,7 +402,7 @@ public struct ReferenceSelection: Codable, Equatable, Sendable {
             guard fits.count == 1 else {
                 return ReferenceSelection(status: .ambiguous, source: source, consulted: consulted, row: nil, reason: "the \(source.kind) has \(fits.count) rows for \(what)")
             }
-            guard row.promptRate != nil, row.generationRate != nil else {
+            guard let pp = row.promptRate, let tg = row.generationRate, pp > 0, tg > 0, pp.isFinite, tg.isFinite else {
                 return ReferenceSelection(status: .incomplete, source: source, consulted: consulted, row: row, reason: "the row for \(what) in the \(source.kind) lacks a Q4_0 rate; no other source stands in for it")
             }
             return ReferenceSelection(status: .found, source: source, consulted: consulted, row: row, reason: "the row for \(what) in the \(source.kind)")
@@ -425,8 +441,12 @@ public struct NativeBaseline: Codable, Equatable, Sendable {
     public let modelSHA256: String
     public let promptRate: Double, generationRate: Double
     public let gpuVerified: Bool
-    public init(record: String, hardware: HostHardware, modelSHA256: String, promptRate: Double, generationRate: Double, gpuVerified: Bool) {
-        self.record = record; self.hardware = hardware; self.modelSHA256 = modelSHA256; self.promptRate = promptRate; self.generationRate = generationRate; self.gpuVerified = gpuVerified
+    /// Whether that run was itself a valid reference run that was compared with the developers' rates and did not
+    /// fail. nil in a record written before this was kept: such a baseline is not known to be valid.
+    public let referenceValid: Bool?
+    public init(record: String, hardware: HostHardware, modelSHA256: String, promptRate: Double, generationRate: Double, gpuVerified: Bool, referenceValid: Bool?) {
+        self.record = record; self.hardware = hardware; self.modelSHA256 = modelSHA256; self.promptRate = promptRate; self.generationRate = generationRate
+        self.gpuVerified = gpuVerified; self.referenceValid = referenceValid
     }
 }
 
@@ -486,11 +506,12 @@ public enum Qualification {
         if expected == ObservedBackend.cpu {
             guard onGPU == 0 else { return out("unverified", ObservedBackend.unverified, seen + ["a CPU control must place no layer on a GPU device"]) }
             // No layer on the GPU is not yet a CPU-only run: the tool can still hand single operations to a GPU device.
-            if let gpu = e.gpuSeconds, let bench = input.bench {
-                let measured = bench.tests.reduce(0) { $0 + $1.seconds }
-                if measured > 0, gpu >= QualificationThresholds.cpuControlGPUShare * measured {
-                    return out("unverified", ObservedBackend.unverified, seen + [String(format: "%@ still spent %.1f s on the GPU in %.1f s of tests: not a CPU-only run", e.gpuProcess ?? "the measured process", gpu, measured)])
-                }
+            // And a reading that is missing is not a reading of zero.
+            guard let gpu = e.gpuSeconds, let measured = measuredSeconds(input), (e.gpuCandidates ?? 1) <= 1 else {
+                return out("unverified", ObservedBackend.unverified, seen + [e.gpuNote ?? "the GPU time of the measured process could not be read, so a CPU-only run is not shown"])
+            }
+            if gpu >= QualificationThresholds.cpuControlGPUShare * measured {
+                return out("unverified", ObservedBackend.unverified, seen + [String(format: "%@ still spent %.1f s on the GPU in %.1f s of tests: not a CPU-only run", e.gpuProcess ?? "the measured process", gpu, measured)])
             }
             return out("verified", ObservedBackend.cpu, seen)
         }
@@ -519,16 +540,27 @@ public enum Qualification {
             seen.append(shim ? "the measured process ran with the capability shim" : "the measured process ran without the capability shim")
             backend = shim ? ObservedBackend.metalShim : ObservedBackend.metal
         }
-        guard let gpu = e.gpuSeconds, let bench = input.bench else {
+        // More than one process the GPU time could belong to is no answer, however busy one of them was.
+        if let candidates = e.gpuCandidates, candidates > 1 {
+            return out("unverified", ObservedBackend.unverified, seen + [e.gpuNote ?? "\(candidates) processes could have done the GPU work, so none of it can be tied to the measured one"])
+        }
+        guard let gpu = e.gpuSeconds, let measured = measuredSeconds(input) else {
             return out("unverified", ObservedBackend.unverified, seen + [e.gpuNote ?? "the GPU time of the measured process could not be read"])
         }
-        let measured = bench.tests.reduce(0) { $0 + $1.seconds }
         seen.append(String(format: "%@ spent %.1f s on the GPU; the measured tests took %.1f s", e.gpuProcess ?? "the measured process", gpu, measured))
-        guard measured > 0, gpu >= QualificationThresholds.gpuTimeShare * measured else {
+        guard gpu >= QualificationThresholds.gpuTimeShare * measured else {
             return out("unverified", ObservedBackend.unverified, seen + ["that is less than \(Int(QualificationThresholds.gpuTimeShare * 100))% of the measured time, so GPU work of this process is not shown"])
         }
         guard backend == expected else { return out("unverified", backend, seen + ["the observed backend is \(backend), not the \(expected) of this path"]) }
         return out("verified", backend, seen)
+    }
+
+    /// The time the measured tests took, when every repetition of both tests has a time: nothing less is used to
+    /// judge GPU time against.
+    static func measuredSeconds(_ input: QualificationInput) -> Double? {
+        guard let b = input.bench, let pp = b.promptTest, let tg = b.generationTest else { return nil }
+        for t in [pp, tg] { guard t.nanoseconds.count == ReferenceWorkload.repetitions, t.nanoseconds.allSatisfy({ $0.isFinite && $0 > 0 }) else { return nil } }
+        return pp.seconds + tg.seconds
     }
 
     /// What makes a run no reference run at all, whatever its speed: each entry says what does not match.
@@ -541,8 +573,10 @@ public enum Qualification {
         guard let pp = b.promptTest, let tg = b.generationTest, b.tests.count == 2 else { m.append("the tool did not report exactly one prompt test and one generation test"); return m }
         if pp.promptTokens != ReferenceWorkload.promptTokens { m.append("the prompt test used \(pp.promptTokens) tokens, not \(ReferenceWorkload.promptTokens)") }
         if tg.generatedTokens != ReferenceWorkload.generatedTokens { m.append("the generation test produced \(tg.generatedTokens) tokens, not \(ReferenceWorkload.generatedTokens)") }
-        for (name, t) in [("prompt", pp), ("generation", tg)] where t.rates.count != ReferenceWorkload.repetitions {
-            m.append("the \(name) test has \(t.rates.count) repetitions, not \(ReferenceWorkload.repetitions)")
+        for (name, t) in [("prompt", pp), ("generation", tg)] {
+            if t.rates.count != ReferenceWorkload.repetitions { m.append("the \(name) test has \(t.rates.count) repetitions, not \(ReferenceWorkload.repetitions)") }
+            else if t.nanoseconds.count != ReferenceWorkload.repetitions { m.append("the \(name) test has \(t.nanoseconds.count) times for its \(ReferenceWorkload.repetitions) repetitions") }
+            else if !(t.rates + t.nanoseconds + [t.averageRate]).allSatisfy({ $0.isFinite && $0 > 0 }) { m.append("the \(name) test has a rate or a time that is not a positive number") }
         }
         if let g = input.guest {
             if g.kind != input.path.guest { m.append("the guest is \(g.kind.rawValue), which is not what the path \(input.path.rawValue) measures") }
@@ -559,13 +593,26 @@ public enum Qualification {
         let minimum = QualificationThresholds.guestMinimum(input.path)
         switch input.path {
         case .nativeMetal:
-            if let r = input.reference, r.status == .found { basePP = r.promptRate; baseTG = r.generationRate }
-            else { baselineMissing = input.reference?.reason ?? "no reference was looked up" }
+            if let r = input.reference, r.status == .found, let row = r.row {
+                let h = input.hardware
+                if row.chip != h.chip || row.gpuCores != h.gpuCores {
+                    baselineMissing = "the reference row is for \(row.chip) with \(row.gpuCores) GPU cores, and this Mac is \(h.chip) with \(h.gpuCores)"
+                } else if let known = AppleSilicon.bandwidthGBs(chip: h.chip, gpuCores: h.gpuCores) {
+                    if let listed = row.bandwidthGBs {
+                        if listed == known { basePP = r.promptRate; baseTG = r.generationRate }
+                        else { baselineMissing = "the reference row lists a memory bandwidth of \(Int(listed)) GB/s, and \(h.chip) with \(h.gpuCores) GPU cores has \(Int(known)) GB/s: it is not this Mac's row" }
+                    } else { baselineMissing = "the reference row lists no memory bandwidth, so it cannot be checked against this Mac's \(Int(known)) GB/s" }
+                } else { baselineMissing = "the memory bandwidth of \(h.chip) with \(h.gpuCores) GPU cores is not known to this version, so the reference row cannot be checked" }
+            } else { baselineMissing = input.reference?.reason ?? "no reference was looked up" }
         case .macosGuestMetalShim, .ubuntuGuestVenus, .debianGuestVenus:
             if let b = input.baseline {
                 if !b.hardware.sameMac(input.hardware) { baselineMissing = "the native run was measured on another Mac" }
                 else if b.modelSHA256 != input.workload.modelSHA256 { baselineMissing = "the native run used another model file" }
                 else if !b.gpuVerified { baselineMissing = "the native run's own GPU check is not verified" }
+                else if b.referenceValid != true {
+                    baselineMissing = b.referenceValid == nil ? "the record does not say whether the native run was itself a valid reference run" : "the native run is not a valid reference run: it was not compared with the developers' rates, or it failed"
+                }
+                else if !(b.promptRate.isFinite && b.generationRate.isFinite && b.promptRate > 0 && b.generationRate > 0) { baselineMissing = "the native run has a rate that is not a positive number" }
                 else { basePP = b.promptRate; baseTG = b.generationRate }
             } else { baselineMissing = "no native Metal run on this Mac to compare with" }
         default:
@@ -604,6 +651,8 @@ public enum Qualification {
             grade = .unverified; reasons.append("GPU use is not verified: \(gpu.reasons.last ?? "")")
         } else if let baselineMissing {
             grade = .unverified; reasons.append("no comparison: \(baselineMissing)")
+        } else if let open = metrics.first(where: { $0.grade == .unverified }) {
+            grade = .unverified; reasons.append("no comparison: \(open.name): \(open.reason)")
         } else {
             grade = metrics.map(\.grade).reduce(.pass, QualificationGrade.worse)
             reasons.append(contentsOf: metrics.map { "\($0.name): \($0.reason)" })
@@ -615,7 +664,8 @@ public enum Qualification {
 
 /// One stored run: what was recorded and what followed from it when it was recorded.
 public struct QualificationRecord: Codable, Equatable, Sendable {
-    public static let schema = 1
+    /// 2: a guest's baseline says whether the native run was itself a valid reference run.
+    public static let schema = 2
     public let schema: Int
     public let id: String                   // "<path>-<time>"
     public let input: QualificationInput

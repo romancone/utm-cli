@@ -14,6 +14,9 @@ utm-cli qualify evaluate <record.json> [--json]
 utm-cli qualify mlx [<name>] --benchmark <mlx_lm.benchmark> --model <model folder> [--shim] [--json]
 """
 
+/// Every stored run, as `qualify show --all --json` prints it: the reference runs, and the MLX measurements apart.
+struct AllRuns: Encodable { let records: [QualificationRecord]; let mlx: [MLXRecord] }
+
 func rate(_ v: Double?) -> String { v.map { String(format: "%.2f", $0) } ?? "-" }
 
 func show(_ record: QualificationRecord, folder: URL?) {
@@ -139,11 +142,12 @@ func qualifyCommand(_ argv: [String]) throws {
     case "show":
         let a = try Arguments(rest, options: [], flags: ["json", "all"])
         if let id = a.positional.first {
-            let record = try qualifier.store.load(id)
+            // The result is calculated again from the stored input, for a person and for a program alike.
+            let stored = try qualifier.store.load(id), record = QualificationRecord(id: stored.id, input: stored.input, files: stored.files)
             if a.flag("json") { try printJSON(record) } else { show(record, folder: qualifier.store.folder(id)) }
         } else if a.flag("all") {
-            let all = qualifier.store.all()
-            if a.flag("json") { try printJSON(all) } else {
+            let all = qualifier.store.all().map { QualificationRecord(id: $0.id, input: $0.input, files: $0.files) }
+            if a.flag("json") { try printJSON(AllRuns(records: all, mlx: qualifier.store.mlx())) } else {
                 for r in all { let again = Qualification.evaluate(r.input); print("\(r.id)  \(again.grade.rawValue)  \(again.reasons.first ?? "")") }
                 for m in qualifier.store.mlx() { print("\(m.id)  mlx  prompt \(rate(m.output?.promptRate)) t/s, generation \(rate(m.output?.generationRate)) t/s") }
             }

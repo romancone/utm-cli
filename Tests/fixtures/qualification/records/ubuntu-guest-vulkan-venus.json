@@ -1,154 +1,153 @@
 {
-  "files" : {
-    "bench.json" : "915f6bb6c2e224ea1001b03e756ac8b888160c282753d9b3dc5553ea6c957a1c",
-    "bench.log" : "e558b0e21f7de3b3f9b1ae3eaafa6598b31c42c6baf4f5c52c832138d205f4c7"
+  "files": {
+    "bench.json": "915f6bb6c2e224ea1001b03e756ac8b888160c282753d9b3dc5553ea6c957a1c",
+    "bench.log": "e558b0e21f7de3b3f9b1ae3eaafa6598b31c42c6baf4f5c52c832138d205f4c7"
   },
-  "id" : "ubuntu-guest-vulkan-venus-20261230T090724Z",
-  "input" : {
-    "baseline" : {
-      "generationRate" : 24.313688,
-      "gpuVerified" : true,
-      "hardware" : {
-        "chip" : "M4",
-        "cpuCores" : 10,
-        "gpuCores" : 10,
-        "hostOS" : "macOS 27.3 (26C62)",
-        "memoryGiB" : 16,
-        "model" : "Mac16,1"
+  "id": "ubuntu-guest-vulkan-venus-20261230T090724Z",
+  "input": {
+    "baseline": {
+      "generationRate": 24.313688,
+      "gpuVerified": true,
+      "hardware": {
+        "chip": "M4",
+        "cpuCores": 10,
+        "gpuCores": 10,
+        "hostOS": "macOS 27.3 (26C62)",
+        "memoryGiB": 16,
+        "model": "Mac16,1"
       },
-      "modelSHA256" : "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
-      "promptRate" : 252.255524,
-      "record" : "native-metal-20261230T085848Z"
+      "modelSHA256": "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
+      "promptRate": 252.255524,
+      "record": "native-metal-20261230T085848Z",
+      "referenceValid": true
     },
-    "bench" : {
-      "backends" : "Vulkan",
-      "buildCommit" : "79513e8fb",
-      "buildNumber" : 13499,
-      "cpuInfo" : "CPU",
-      "gpuInfo" : "Virtio-GPU Venus (Apple M4)",
-      "gpuLayers" : 99,
-      "modelSize" : 3791273984,
-      "modelType" : "llama 7B Q4_0",
-      "settings" : {
-        "cpu_mask" : "0x0",
-        "cpu_strict" : "false",
-        "devices" : "auto",
-        "embeddings" : "false",
-        "fit_min_ctx" : "0",
-        "fit_target" : "0",
-        "flash_attn" : "-1",
-        "lazy_mode" : "auto",
-        "load_mode" : "auto",
-        "main_gpu" : "0",
-        "model_filename" : "/models/Llama-2-7B-Q4_0.gguf",
-        "model_n_params" : "6738415616",
-        "n_batch" : "2048",
-        "n_cpu_moe" : "0",
-        "n_depth" : "0",
-        "n_threads" : "4",
-        "n_ubatch" : "512",
-        "no_host" : "false",
-        "no_kv_offload" : "false",
-        "no_op_offload" : "0",
-        "poll" : "50",
-        "repack" : "true",
-        "split_mode" : "layer",
-        "tensor_buft_overrides" : "none",
-        "tensor_split" : "0.00",
-        "type_k" : "f16",
-        "type_v" : "f16"
+    "bench": {
+      "backends": "Vulkan",
+      "buildCommit": "79513e8fb",
+      "buildNumber": 13499,
+      "cpuInfo": "CPU",
+      "gpuInfo": "Virtio-GPU Venus (Apple M4)",
+      "gpuLayers": 99,
+      "modelSize": 3791273984,
+      "modelType": "llama 7B Q4_0",
+      "settings": {
+        "cpu_mask": "0x0",
+        "cpu_strict": "false",
+        "devices": "auto",
+        "embeddings": "false",
+        "fit_min_ctx": "0",
+        "fit_target": "0",
+        "flash_attn": "-1",
+        "lazy_mode": "auto",
+        "load_mode": "auto",
+        "main_gpu": "0",
+        "model_filename": "/models/Llama-2-7B-Q4_0.gguf",
+        "model_n_params": "6738415616",
+        "n_batch": "2048",
+        "n_cpu_moe": "0",
+        "n_depth": "0",
+        "n_threads": "4",
+        "n_ubatch": "512",
+        "no_host": "false",
+        "no_kv_offload": "false",
+        "no_op_offload": "0",
+        "poll": "50",
+        "repack": "true",
+        "split_mode": "layer",
+        "tensor_buft_overrides": "none",
+        "tensor_split": "0.00",
+        "type_k": "f16",
+        "type_v": "f16"
       },
-      "tests" : [
+      "tests": [
         {
-          "averageRate" : 196.94565,
-          "deviation" : 0.750836,
-          "generatedTokens" : 0,
-          "nanoseconds" : [
+          "averageRate": 196.94565,
+          "deviation": 0.750836,
+          "generatedTokens": 0,
+          "nanoseconds": [
             2592694799,
             2595721219,
             2594850551,
             2598204389,
             2617190910
           ],
-          "promptTokens" : 512,
-          "rates" : [
+          "promptTokens": 512,
+          "rates": [
             197.478,
             197.248,
             197.314,
             197.059,
             195.63
           ],
-          "taken" : "2026-12-30T09:07:32Z"
+          "taken": "2026-12-30T09:07:32Z"
         },
         {
-          "averageRate" : 22.615998,
-          "deviation" : 0.350567,
-          "generatedTokens" : 128,
-          "nanoseconds" : [
+          "averageRate": 22.615998,
+          "deviation": 0.350567,
+          "generatedTokens": 128,
+          "nanoseconds": [
             5651197226,
             5664259155,
             5618902106,
             5804141646,
             5565551894
           ],
-          "promptTokens" : 0,
-          "rates" : [
+          "promptTokens": 0,
+          "rates": [
             22.6501,
             22.5978,
             22.7803,
             22.0532,
             22.9986
           ],
-          "taken" : "2026-12-30T09:08:18Z"
+          "taken": "2026-12-30T09:08:18Z"
         }
       ]
     },
-    "evidence" : {
-      "device" : "llama_prepare_model_devices: using device Vulkan0 (Virtio-GPU Venus (Apple M4)) (0000:00:02.0) - 16384 MiB free",
-      "deviceBufferMiB" : 3545.33,
-      "gpuProcess" : "render-server worker 82654 of ubuntu-demo's QEMU on this Mac, started during the run",
-      "gpuSeconds" : 37.428709,
-      "layersOnGPU" : 33,
-      "layersTotal" : 33,
-      "lines" : [
+    "evidence": {
+      "device": "llama_prepare_model_devices: using device Vulkan0 (Virtio-GPU Venus (Apple M4)) (0000:00:02.0) - 16384 MiB free",
+      "deviceBufferMiB": 3545.33,
+      "gpuProcess": "render-server worker 82654 of ubuntu-demo's QEMU on this Mac, started during the run",
+      "gpuSeconds": 37.428709,
+      "layersOnGPU": 33,
+      "layersTotal": 33,
+      "lines": [
         "load_tensors: offloaded 33/33 layers to GPU",
         "load_tensors:      Vulkan0 model buffer size =  3545.33 MiB",
         "load_tensors:  Vulkan_Host model buffer size =    70.31 MiB",
         "llama_prepare_model_devices: using device Vulkan0 (Virtio-GPU Venus (Apple M4)) (0000:00:02.0) - 16384 MiB free"
       ],
-      "otherBufferMiB" : 70.31,
-      "process" : "llama-bench in a container of ubuntu-demo, started by shell process 2389"
+      "otherBufferMiB": 70.31,
+      "process": "llama-bench in a container of ubuntu-demo, started by shell process 2389"
     },
-    "failures" : [
-
-    ],
-    "guest" : {
-      "base" : "ubuntu-26.04-arm64-r1",
-      "baseTreeSHA256" : "6c4c5dd02c2374b565c3a8717dff69cbd6bd62916c07e2066a5d9cfbafc03889",
-      "cpuCores" : 4,
-      "kind" : "ubuntu",
-      "memoryMiB" : 8192,
-      "system" : "Ubuntu 26.04.1 LTS, kernel 7.0.0-48-generic, aarch64",
-      "virtualization" : "qemu-hvf"
+    "failures": [],
+    "guest": {
+      "base": "ubuntu-26.04-arm64-r1",
+      "baseTreeSHA256": "6c4c5dd02c2374b565c3a8717dff69cbd6bd62916c07e2066a5d9cfbafc03889",
+      "cpuCores": 4,
+      "kind": "ubuntu",
+      "memoryMiB": 8192,
+      "system": "Ubuntu 26.04.1 LTS, kernel 7.0.0-48-generic, aarch64",
+      "virtualization": "qemu-hvf"
     },
-    "hardware" : {
-      "chip" : "M4",
-      "cpuCores" : 10,
-      "gpuCores" : 10,
-      "hostOS" : "macOS 27.3 (26C62)",
-      "memoryGiB" : 16,
-      "model" : "Mac16,1",
-      "utmVersion" : "5.0.9"
+    "hardware": {
+      "chip": "M4",
+      "cpuCores": 10,
+      "gpuCores": 10,
+      "hostOS": "macOS 27.3 (26C62)",
+      "memoryGiB": 16,
+      "model": "Mac16,1",
+      "utmVersion": "5.0.9"
     },
-    "memory" : {
-      "after" : "MemTotal: 8100512 kB;MemAvailable: 7573088 kB;SwapTotal: 0 kB;SwapFree: 0 kB; pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=0",
-      "before" : "MemTotal: 8100512 kB;MemAvailable: 7523912 kB;SwapTotal: 0 kB;SwapFree: 0 kB; pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=0",
-      "during" : "MemTotal: 8100512 kB;MemAvailable: 7484136 kB;SwapTotal: 0 kB;SwapFree: 0 kB; pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=0"
+    "memory": {
+      "after": "MemTotal: 8100512 kB;MemAvailable: 7573088 kB;SwapTotal: 0 kB;SwapFree: 0 kB; pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=0",
+      "before": "MemTotal: 8100512 kB;MemAvailable: 7523912 kB;SwapTotal: 0 kB;SwapFree: 0 kB; pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=0",
+      "during": "MemTotal: 8100512 kB;MemAvailable: 7484136 kB;SwapTotal: 0 kB;SwapFree: 0 kB; pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=0"
     },
-    "path" : "ubuntu-guest-vulkan-venus",
-    "taken" : "2026-12-30T09:09:18Z",
-    "workload" : {
-      "arguments" : [
+    "path": "ubuntu-guest-vulkan-venus",
+    "taken": "2026-12-30T09:09:18Z",
+    "workload": {
+      "arguments": [
         "-p",
         "512",
         "-n",
@@ -163,52 +162,52 @@
         "json",
         "-v"
       ],
-      "modelFile" : "Llama-2-7B-Q4_0.gguf",
-      "modelSHA256" : "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
-      "tool" : "container ghcr.io/ggml-org/llama.cpp@sha256:6a949aba52dc697ade078d4a6348eb5f15e1f396d226ab8e5d2a17c624a418e8, /app/llama bench",
-      "toolRevision" : "version: 1.2.0-dev (build 13499, commit 79513e8fb)",
-      "toolSHA256" : "310e5a8df922348caad9573309b0ac8c2be14a46533fee9b4ff0fbd55772059a"
+      "modelFile": "Llama-2-7B-Q4_0.gguf",
+      "modelSHA256": "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
+      "tool": "container ghcr.io/ggml-org/llama.cpp@sha256:6a949aba52dc697ade078d4a6348eb5f15e1f396d226ab8e5d2a17c624a418e8, /app/llama bench",
+      "toolRevision": "version: 1.2.0-dev (build 13499, commit 79513e8fb)",
+      "toolSHA256": "310e5a8df922348caad9573309b0ac8c2be14a46533fee9b4ff0fbd55772059a"
     }
   },
-  "result" : {
-    "gpu" : {
-      "observedBackend" : "vulkan-venus",
-      "reasons" : [
+  "result": {
+    "gpu": {
+      "observedBackend": "vulkan-venus",
+      "reasons": [
         "the tool placed 33 of 33 layers on a GPU device",
         "llama_prepare_model_devices: using device Vulkan0 (Virtio-GPU Venus (Apple M4)) (0000:00:02.0) - 16384 MiB free",
         "3545 MiB of the model's 3616 MiB are in buffers of the GPU device",
         "render-server worker 82654 of ubuntu-demo's QEMU on this Mac, started during the run spent 37.4 s on the GPU; the measured tests took 41.3 s"
       ],
-      "status" : "verified"
+      "status": "verified"
     },
-    "grade" : "pass",
-    "metrics" : [
+    "grade": "pass",
+    "metrics": [
       {
-        "baseline" : 252.255524,
-        "grade" : "pass",
-        "measured" : 196.94565,
-        "minimumPercent" : 60,
-        "name" : "PP512",
-        "ratioPercent" : 78.07387004932347,
-        "reason" : "78.07% of native Metal on this Mac, at least the minimum of 60%"
+        "baseline": 252.255524,
+        "grade": "pass",
+        "measured": 196.94565,
+        "minimumPercent": 60,
+        "name": "PP512",
+        "ratioPercent": 78.07387004932347,
+        "reason": "78.07% of native Metal on this Mac, at least the minimum of 60%"
       },
       {
-        "baseline" : 24.313688,
-        "grade" : "pass",
-        "measured" : 22.615998,
-        "minimumPercent" : 80,
-        "name" : "TG128",
-        "ratioPercent" : 93.01755455610025,
-        "reason" : "93.02% of native Metal on this Mac, at least the minimum of 80%"
+        "baseline": 24.313688,
+        "grade": "pass",
+        "measured": 22.615998,
+        "minimumPercent": 80,
+        "name": "TG128",
+        "ratioPercent": 93.01755455610025,
+        "reason": "93.02% of native Metal on this Mac, at least the minimum of 80%"
       }
     ],
-    "path" : "ubuntu-guest-vulkan-venus",
-    "qualifies" : true,
-    "reasons" : [
+    "path": "ubuntu-guest-vulkan-venus",
+    "qualifies": true,
+    "reasons": [
       "PP512: 78.07% of native Metal on this Mac, at least the minimum of 60%",
       "TG128: 93.02% of native Metal on this Mac, at least the minimum of 80%",
       "GPU check: vulkan-venus, verified"
     ]
   },
-  "schema" : 1
+  "schema": 2
 }

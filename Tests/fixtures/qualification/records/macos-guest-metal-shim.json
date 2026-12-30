@@ -1,116 +1,117 @@
 {
-  "files" : {
-    "bench.json" : "102fef935b2d623a32888691d63f7b3c0825db65ca9018fbf91b22e30e7b3181",
-    "bench.log" : "e0e32f999f2440545ea94ccd6194c94841630535b1e4a3cb10af93ebe94362cc"
+  "files": {
+    "bench.json": "102fef935b2d623a32888691d63f7b3c0825db65ca9018fbf91b22e30e7b3181",
+    "bench.log": "e0e32f999f2440545ea94ccd6194c94841630535b1e4a3cb10af93ebe94362cc"
   },
-  "id" : "macos-guest-metal-shim-20261230T090308Z",
-  "input" : {
-    "baseline" : {
-      "generationRate" : 24.313688,
-      "gpuVerified" : true,
-      "hardware" : {
-        "chip" : "M4",
-        "cpuCores" : 10,
-        "gpuCores" : 10,
-        "hostOS" : "macOS 27.3 (26C62)",
-        "memoryGiB" : 16,
-        "model" : "Mac16,1"
+  "id": "macos-guest-metal-shim-20261230T090308Z",
+  "input": {
+    "baseline": {
+      "generationRate": 24.313688,
+      "gpuVerified": true,
+      "hardware": {
+        "chip": "M4",
+        "cpuCores": 10,
+        "gpuCores": 10,
+        "hostOS": "macOS 27.3 (26C62)",
+        "memoryGiB": 16,
+        "model": "Mac16,1"
       },
-      "modelSHA256" : "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
-      "promptRate" : 252.255524,
-      "record" : "native-metal-20261230T085848Z"
+      "modelSHA256": "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
+      "promptRate": 252.255524,
+      "record": "native-metal-20261230T085848Z",
+      "referenceValid": true
     },
-    "bench" : {
-      "backends" : "MTL,BLAS",
-      "buildCommit" : "d2413cefa",
-      "buildNumber" : 13526,
-      "cpuInfo" : "Accelerate, Apple M4 (Virtual)",
-      "gpuInfo" : "Apple Paravirtual device",
-      "gpuLayers" : 99,
-      "modelSize" : 3791273984,
-      "modelType" : "llama 7B Q4_0",
-      "settings" : {
-        "cpu_mask" : "0x0",
-        "cpu_strict" : "false",
-        "devices" : "auto",
-        "embeddings" : "false",
-        "fit_min_ctx" : "0",
-        "fit_target" : "0",
-        "flash_attn" : "-1",
-        "lazy_mode" : "auto",
-        "load_mode" : "auto",
-        "main_gpu" : "0",
-        "model_filename" : "/Users/vmuser/models/Llama-2-7B-Q4_0.gguf",
-        "model_n_params" : "6738415616",
-        "n_batch" : "2048",
-        "n_cpu_moe" : "0",
-        "n_depth" : "0",
-        "n_threads" : "4",
-        "n_ubatch" : "512",
-        "no_host" : "false",
-        "no_kv_offload" : "false",
-        "no_op_offload" : "0",
-        "poll" : "50",
-        "repack" : "true",
-        "split_mode" : "layer",
-        "tensor_buft_overrides" : "none",
-        "tensor_split" : "0.00",
-        "type_k" : "f16",
-        "type_v" : "f16"
+    "bench": {
+      "backends": "MTL,BLAS",
+      "buildCommit": "d2413cefa",
+      "buildNumber": 13526,
+      "cpuInfo": "Accelerate, Apple M4 (Virtual)",
+      "gpuInfo": "Apple Paravirtual device",
+      "gpuLayers": 99,
+      "modelSize": 3791273984,
+      "modelType": "llama 7B Q4_0",
+      "settings": {
+        "cpu_mask": "0x0",
+        "cpu_strict": "false",
+        "devices": "auto",
+        "embeddings": "false",
+        "fit_min_ctx": "0",
+        "fit_target": "0",
+        "flash_attn": "-1",
+        "lazy_mode": "auto",
+        "load_mode": "auto",
+        "main_gpu": "0",
+        "model_filename": "/Users/vmuser/models/Llama-2-7B-Q4_0.gguf",
+        "model_n_params": "6738415616",
+        "n_batch": "2048",
+        "n_cpu_moe": "0",
+        "n_depth": "0",
+        "n_threads": "4",
+        "n_ubatch": "512",
+        "no_host": "false",
+        "no_kv_offload": "false",
+        "no_op_offload": "0",
+        "poll": "50",
+        "repack": "true",
+        "split_mode": "layer",
+        "tensor_buft_overrides": "none",
+        "tensor_split": "0.00",
+        "type_k": "f16",
+        "type_v": "f16"
       },
-      "tests" : [
+      "tests": [
         {
-          "averageRate" : 245.015873,
-          "deviation" : 4.815895,
-          "generatedTokens" : 0,
-          "nanoseconds" : [
+          "averageRate": 245.015873,
+          "deviation": 4.815895,
+          "generatedTokens": 0,
+          "nanoseconds": [
             2164876000,
             2081028083,
             2068673709,
             2072860958,
             2064176667
           ],
-          "promptTokens" : 512,
-          "rates" : [
+          "promptTokens": 512,
+          "rates": [
             236.503,
             246.032,
             247.502,
             247.002,
             248.041
           ],
-          "taken" : "2026-12-30T09:03:24Z"
+          "taken": "2026-12-30T09:03:24Z"
         },
         {
-          "averageRate" : 23.583983,
-          "deviation" : 0.422677,
-          "generatedTokens" : 128,
-          "nanoseconds" : [
+          "averageRate": 23.583983,
+          "deviation": 0.422677,
+          "generatedTokens": 128,
+          "nanoseconds": [
             5537882541,
             5418895292,
             5308459458,
             5513946833,
             5364847250
           ],
-          "promptTokens" : 0,
-          "rates" : [
+          "promptTokens": 0,
+          "rates": [
             23.1135,
             23.6211,
             24.1125,
             23.2139,
             23.859
           ],
-          "taken" : "2026-12-30T09:04:11Z"
+          "taken": "2026-12-30T09:04:11Z"
         }
       ]
     },
-    "evidence" : {
-      "device" : "llama_prepare_model_devices: using device MTL0 (Apple Paravirtual device) (unknown id) - 5461 MiB free",
-      "deviceBufferMiB" : 3545.33,
-      "gpuProcess" : "llama-bench (process 844 in mac-demo, from the guest's own GPU client list)",
-      "gpuSeconds" : 39.241885875,
-      "layersOnGPU" : 33,
-      "layersTotal" : 33,
-      "lines" : [
+    "evidence": {
+      "device": "llama_prepare_model_devices: using device MTL0 (Apple Paravirtual device) (unknown id) - 5461 MiB free",
+      "deviceBufferMiB": 3545.33,
+      "gpuProcess": "llama-bench (process 844 in mac-demo, from the guest's own GPU client list)",
+      "gpuSeconds": 39.241885875,
+      "layersOnGPU": 33,
+      "layersTotal": 33,
+      "lines": [
         "load_tensors: offloaded 33/33 layers to GPU",
         "load_tensors:   CPU_Mapped model buffer size =    70.31 MiB",
         "load_tensors:  MTL0_Mapped model buffer size =    70.33 MiB",
@@ -118,45 +119,43 @@
         "2026-12-30 01:03:21.534 llama-bench[844:5744] [LumeMetalCapabilities] Enabled for llama-bench (appleFamilyMax=1009 maxThreadgroupMemory=65536)",
         "llama_prepare_model_devices: using device MTL0 (Apple Paravirtual device) (unknown id) - 5461 MiB free"
       ],
-      "otherBufferMiB" : 70.31,
-      "process" : "llama-bench, process 844 in mac-demo",
-      "shimLoaded" : true
+      "otherBufferMiB": 70.31,
+      "process": "llama-bench, process 844 in mac-demo",
+      "shimLoaded": true
     },
-    "failures" : [
-
-    ],
-    "guest" : {
-      "base" : "macos-27-arm64-r1",
-      "baseTreeSHA256" : "3952cfc3af34286d3c0fa5a44e7442edab57f25833ea70885d38676ba3587dcf",
-      "builderCommit" : "512832b11965bb9b85f145b61bb96dae2a81df38",
-      "cpuCores" : 4,
-      "guestSignIn" : "vmuser",
-      "hostOverride" : "ForceUnrestrictedDeviceFeatureLevel=1",
-      "kind" : "macos",
-      "memoryMiB" : 8192,
-      "shimMode" : "on",
-      "shimRevision" : "f2d1982232bec88eaf0a0b032e77fc77c79377518f722518c790fda1a394bf4a",
-      "system" : "macOS 27.3 (26C62), arm64",
-      "virtualization" : "apple-virtualization"
+    "failures": [],
+    "guest": {
+      "base": "macos-27-arm64-r1",
+      "baseTreeSHA256": "3952cfc3af34286d3c0fa5a44e7442edab57f25833ea70885d38676ba3587dcf",
+      "builderCommit": "512832b11965bb9b85f145b61bb96dae2a81df38",
+      "cpuCores": 4,
+      "guestSignIn": "vmuser",
+      "hostOverride": "ForceUnrestrictedDeviceFeatureLevel=1",
+      "kind": "macos",
+      "memoryMiB": 8192,
+      "shimMode": "on",
+      "shimRevision": "f2d1982232bec88eaf0a0b032e77fc77c79377518f722518c790fda1a394bf4a",
+      "system": "macOS 27.3 (26C62), arm64",
+      "virtualization": "apple-virtualization"
     },
-    "hardware" : {
-      "chip" : "M4",
-      "cpuCores" : 10,
-      "gpuCores" : 10,
-      "hostOS" : "macOS 27.3 (26C62)",
-      "memoryGiB" : 16,
-      "model" : "Mac16,1",
-      "utmVersion" : "5.0.9"
+    "hardware": {
+      "chip": "M4",
+      "cpuCores": 10,
+      "gpuCores": 10,
+      "hostOS": "macOS 27.3 (26C62)",
+      "memoryGiB": 16,
+      "model": "Mac16,1",
+      "utmVersion": "5.0.9"
     },
-    "memory" : {
-      "after" : "System-wide memory free percentage: 85%; swap total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
-      "before" : "System-wide memory free percentage: 88%; swap total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
-      "during" : "System-wide memory free percentage: 85%; swap total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+    "memory": {
+      "after": "System-wide memory free percentage: 85%; swap total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
+      "before": "System-wide memory free percentage: 88%; swap total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
+      "during": "System-wide memory free percentage: 85%; swap total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
     },
-    "path" : "macos-guest-metal-shim",
-    "taken" : "2026-12-30T09:05:11Z",
-    "workload" : {
-      "arguments" : [
+    "path": "macos-guest-metal-shim",
+    "taken": "2026-12-30T09:05:11Z",
+    "workload": {
+      "arguments": [
         "-p",
         "512",
         "-n",
@@ -171,53 +170,53 @@
         "json",
         "-v"
       ],
-      "modelFile" : "Llama-2-7B-Q4_0.gguf",
-      "modelSHA256" : "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
-      "tool" : "/Users/vmuser/.local/share/mise/installs/github-ggml-org-llama-cpp/13526/llama-bench",
-      "toolRevision" : "version: 1.2.0-dev (build 13526, commit d2413cefa)",
-      "toolSHA256" : "4693c5c83a4513ec3a903ddd0edd2c26d8647d8cbf696483a51dbb386ee23f99"
+      "modelFile": "Llama-2-7B-Q4_0.gguf",
+      "modelSHA256": "1f85eb184e6a4e531e1419fe1a9c43dd4914ebadf4452c6b1f2cc829679fe8f4",
+      "tool": "/Users/vmuser/.local/share/mise/installs/github-ggml-org-llama-cpp/13526/llama-bench",
+      "toolRevision": "version: 1.2.0-dev (build 13526, commit d2413cefa)",
+      "toolSHA256": "4693c5c83a4513ec3a903ddd0edd2c26d8647d8cbf696483a51dbb386ee23f99"
     }
   },
-  "result" : {
-    "gpu" : {
-      "observedBackend" : "metal-shim",
-      "reasons" : [
+  "result": {
+    "gpu": {
+      "observedBackend": "metal-shim",
+      "reasons": [
         "the tool placed 33 of 33 layers on a GPU device",
         "llama_prepare_model_devices: using device MTL0 (Apple Paravirtual device) (unknown id) - 5461 MiB free",
         "3545 MiB of the model's 3616 MiB are in buffers of the GPU device",
         "the measured process ran with the capability shim",
         "llama-bench (process 844 in mac-demo, from the guest's own GPU client list) spent 39.2 s on the GPU; the measured tests took 37.6 s"
       ],
-      "status" : "verified"
+      "status": "verified"
     },
-    "grade" : "pass",
-    "metrics" : [
+    "grade": "pass",
+    "metrics": [
       {
-        "baseline" : 252.255524,
-        "grade" : "pass",
-        "measured" : 245.015873,
-        "minimumPercent" : 80,
-        "name" : "PP512",
-        "ratioPercent" : 97.13003272031418,
-        "reason" : "97.13% of native Metal on this Mac, at least the minimum of 80%"
+        "baseline": 252.255524,
+        "grade": "pass",
+        "measured": 245.015873,
+        "minimumPercent": 80,
+        "name": "PP512",
+        "ratioPercent": 97.13003272031418,
+        "reason": "97.13% of native Metal on this Mac, at least the minimum of 80%"
       },
       {
-        "baseline" : 24.313688,
-        "grade" : "pass",
-        "measured" : 23.583983,
-        "minimumPercent" : 80,
-        "name" : "TG128",
-        "ratioPercent" : 96.99878932393966,
-        "reason" : "97.00% of native Metal on this Mac, at least the minimum of 80%"
+        "baseline": 24.313688,
+        "grade": "pass",
+        "measured": 23.583983,
+        "minimumPercent": 80,
+        "name": "TG128",
+        "ratioPercent": 96.99878932393966,
+        "reason": "97.00% of native Metal on this Mac, at least the minimum of 80%"
       }
     ],
-    "path" : "macos-guest-metal-shim",
-    "qualifies" : true,
-    "reasons" : [
+    "path": "macos-guest-metal-shim",
+    "qualifies": true,
+    "reasons": [
       "PP512: 97.13% of native Metal on this Mac, at least the minimum of 80%",
       "TG128: 97.00% of native Metal on this Mac, at least the minimum of 80%",
       "GPU check: metal-shim, verified"
     ]
   },
-  "schema" : 1
+  "schema": 2
 }
