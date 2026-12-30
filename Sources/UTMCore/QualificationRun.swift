@@ -158,17 +158,27 @@ public final class Qualifier {
     public var progress: (String) -> Void = { _ in }
     /// How long one benchmark may take before it is ended and recorded as failed.
     public var timeoutSeconds: TimeInterval = 3600
+    /// How a wait between two looks at a process is spent; a test replaces it.
+    var pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     public init(runner: CommandRunner, data: DataRoot) { self.runner = runner; self.store = QualificationStore(data) }
 
     /// Ends the process a run left behind when it was ended at its time limit: the shell that started the tool is
-    /// gone by then and the tool is not. Only that one process is signalled, never a group. Returns what was done.
+    /// gone by then and the tool is not. Only that one process is signalled, never a group. It is asked to end,
+    /// then killed, and looked at again after each: a process that is still there afterwards is reported as such,
+    /// and its identifier is kept in the run's folder as `leftover-pid`. Returns what happened, or nil when
+    /// nothing was left.
     func endLeftover(_ folder: URL, _ what: String) -> String? {
         guard let pid = Files.text(folder.appendingPathComponent("pid")).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), pid > 1 else { return nil }
-        guard runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok else { return nil }
-        _ = runner.run("/bin/kill", ["\(pid)"], timeout: 10)
-        for _ in 0..<20 where runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok { Thread.sleep(forTimeInterval: 0.5) }
-        if runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok { _ = runner.run("/bin/kill", ["-9", "\(pid)"], timeout: 10) }
-        return "\(what) was still running after its time limit and was ended (process \(pid))"
+        func alive() -> Bool { runner.run("/bin/kill", ["-0", "\(pid)"], timeout: 10).ok }
+        func gone(after signal: [String]) -> Bool {
+            _ = runner.run("/bin/kill", signal + ["\(pid)"], timeout: 10)
+            for _ in 0..<20 { if !alive() { return true }; pause(0.5) }
+            return !alive()
+        }
+        guard alive() else { return nil }
+        if gone(after: []) || gone(after: ["-9"]) { return "\(what) was still running after its time limit and was ended (process \(pid))" }
+        try? Files.write("\(pid)\n", to: folder.appendingPathComponent("leftover-pid"), mode: 0o644)
+        return "\(what) was still running after its time limit and could not be ended: process \(pid) is still there, and the files of this run may still change"
     }
 
     /// What this Mac is, from the system's own answers.
@@ -281,19 +291,57 @@ public extension CopyManager {
         }
     }
 
-    /// Ends a benchmark that is still running in a guest and waits until it is gone: the container by its name,
-    /// otherwise the one process recorded in the run's folder. Returns what was done, or nil when nothing ran.
-    internal static func endGuestBenchmark(_ session: GuestSSH, remote: String, container: String?) -> String? {
-        let stop = endGuestBenchmarkCommand(remote: remote, container: container)
-        guard case .exited(0, let out, _) = session.run(stop, timeout: 120), out.contains("ended") else { return nil }
-        return "the benchmark was still running in the guest after its time limit and was ended"
+    /// What became of a benchmark that did not end by itself in a guest.
+    internal enum GuestStop: Equatable {
+        case nothingRan             // neither the container nor the recorded process was there
+        case ended                  // it was there, was stopped and is gone
+        case stillRunning           // it was still there after it was stopped and killed
+        case unknown(String)        // the guest could not be asked
+        /// Whether the run's folder in the guest, which holds the process identifier, may be removed.
+        var folderMayGo: Bool { self == .nothingRan || self == .ended }
+        var failure: String? {
+            switch self {
+            case .nothingRan: return nil
+            case .ended: return "the benchmark was still running in the guest after its time limit and was ended"
+            case .stillRunning: return "the benchmark was still running in the guest after its time limit and could not be ended; its folder with the process identifier is kept in the guest"
+            case .unknown(let why): return "it could not be found out whether the benchmark still runs in the guest (\(why)); its folder with the process identifier is kept in the guest"
+            }
+        }
+        /// From the last line the stop command prints, "state=<none|ended|running>"; anything else is no answer.
+        static func from(_ outcome: RemoteOutcome) -> GuestStop {
+            guard case .exited(0, let out, _) = outcome else { return .unknown(String(outcome.output.suffix(160))) }
+            switch out.split(separator: "\n").last.map(String.init) {
+            case "state=none": return .nothingRan
+            case "state=ended": return .ended
+            case "state=running": return .stillRunning
+            default: return .unknown("the answer was not understood")
+            }
+        }
+    }
+    /// Ends a benchmark that is still running in a guest and confirms that it is gone: the container by its name,
+    /// and the one process recorded in the run's folder. Each is stopped, killed if need be, and looked at again.
+    internal static func endGuestBenchmark(_ session: GuestSSH, remote: String, container: String?) -> GuestStop {
+        GuestStop.from(session.run(endGuestBenchmarkCommand(remote: remote, container: container), timeout: 120))
     }
     internal static func endGuestBenchmarkCommand(remote: String, container: String?) -> String {
-        let gone = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \"$p\" 2>/dev/null || break; sleep 0.5; done; kill -9 \"$p\" 2>/dev/null"
-        let process = "p=$(cat \(remote)/pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then kill \"$p\" 2>/dev/null; \(gone); echo ended; fi"
-        guard let container else { return process }
+        let wait = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \"$p\" 2>/dev/null || break; sleep 0.5; done"
+        let process = "p=$(cat \(remote)/pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then kill \"$p\" 2>/dev/null; \(wait); "
+            + "if kill -0 \"$p\" 2>/dev/null; then kill -9 \"$p\" 2>/dev/null; \(wait); fi; "
+            + "if kill -0 \"$p\" 2>/dev/null; then r=running; elif [ \"$r\" != running ]; then r=ended; fi; fi; echo \"state=$r\""
+        guard let container else { return "r=none; " + process }
         // The recorded process is the shell that started the container; the tool is the container.
-        return "if [ -n \"$(docker ps -q --filter name=^\(container)$)\" ]; then docker rm -f \(container) >/dev/null 2>&1; echo ended; fi; \(process)"
+        let listed = "[ -n \"$(docker ps -q --filter name=^\(container)$)\" ]"
+        return "r=none; if \(listed); then docker rm -f \(container) >/dev/null 2>&1; if \(listed); then r=running; else r=ended; fi; fi; " + process
+    }
+
+    /// One reading of a macOS guest's own GPU client list for the tool's process: "pid <n>", then the lines the
+    /// caller asked for, then the registry's listing. The command ends with `ioreg`, so its status is that
+    /// program's: a failed or cut-off query is no reading, whatever it printed before it failed.
+    internal static func guestClientReading(_ outcome: RemoteOutcome, extraLines: Int) -> (pid: Int, extra: [String], seconds: Double?)? {
+        guard case .exited(0, let out, _) = outcome else { return nil }
+        let lines = out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.count > extraLines + 1, lines[0].hasPrefix("pid "), let pid = Int(lines[0].dropFirst(4)), out.contains("+-o ") else { return nil }
+        return (pid, Array(lines.dropFirst().prefix(extraLines)), GPUClients.parse(out)[pid])
     }
 
     /// The reference benchmark in a running instance. The tool and the model are the caller's and are already in
@@ -404,12 +452,9 @@ public extension CopyManager {
         } else {
             // The guest's own registry lists the GPU time of the tool's process.
             sampler = PeakSampler(interval: 3) {
-                let out = session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ps eww -o command= -p $p 2>/dev/null | grep -c 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities'; \(memoryFacts); ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30).stdout
-                let lines = out.split(separator: "\n", omittingEmptySubsequences: false)
-                // No answer, or one without the registry's listing, is no reading.
-                guard lines.count > 3, lines[0].hasPrefix("pid "), let pid = Int(lines[0].dropFirst(4)), out.contains("+-o ") else { return nil }
-                lock.lock(); if let n = Int(lines[1]), shimSeen != true { shimSeen = n > 0 }; during = String(lines[2]); lock.unlock()
-                return GPUClients.parse(out)[pid].map { [pid: $0] } ?? [:]
+                guard let reading = CopyManager.guestClientReading(session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ps eww -o command= -p $p 2>/dev/null | grep -c 'DYLD_INSERT_LIBRARIES=[^ ]*LumeMetalCapabilities'; \(memoryFacts); ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30), extraLines: 2) else { return nil }
+                lock.lock(); if let n = Int(reading.extra[0]), shimSeen != true { shimSeen = n > 0 }; during = reading.extra[1]; lock.unlock()
+                return reading.seconds.map { [reading.pid: $0] } ?? [:]
             }
         }
         progress("running llama-bench in \(name): \(ReferenceWorkload.promptTokens) prompt tokens, \(ReferenceWorkload.generatedTokens) generated, \(ReferenceWorkload.repetitions) repetitions, \(ReferenceWorkload.delaySeconds) s rest before each test")
@@ -418,7 +463,11 @@ public extension CopyManager {
         let (peaks, readings) = sampler.stop()
         let status = session.run("cat \(remote)/status", timeout: 30).stdout
         // A run that did not end by itself has left its tool running in the guest: it is ended before anything is kept.
-        if status.isEmpty, let ended = CopyManager.endGuestBenchmark(session, remote: remote, container: { if case .container = tool { return container }; return nil }()) { failures.append(ended) }
+        var stop = GuestStop.nothingRan
+        if status.isEmpty {
+            stop = CopyManager.endGuestBenchmark(session, remote: remote, container: { if case .container = tool { return container }; return nil }())
+            if let said = stop.failure { failures.append(said) }
+        }
         if !ran.succeeded || status != "0" { failures.append("llama-bench ended with status \(status.isEmpty ? "unknown" : status)\(ran.succeeded ? "" : ": \(String(ran.output.suffix(200)))")") }
         // The tool's own output, kept as it wrote it.
         for file in ["bench.json", "bench.log"] {
@@ -458,7 +507,8 @@ public extension CopyManager {
                                        workload: WorkloadIdentity(modelFile: (model as NSString).lastPathComponent, modelSHA256: modelDigest, tool: toolText, toolSHA256: toolDigest, toolRevision: revision, arguments: arguments),
                                        bench: bench, evidence: evidence, baseline: baseline,
                                        memory: ["before": memoryBefore, "during": seenDuring, "after": session.run(memoryFacts, timeout: 30).stdout], failures: failures)
-        _ = session.run("rm -rf \(remote)", timeout: 60)
+        // The folder holds the process identifier: it goes only when nothing of the run is left in the guest.
+        if stop.folderMayGo { _ = session.run("rm -rf \(remote)", timeout: 60) }
         return try qualifier.finish(id, input, folder)
     }
 }
@@ -550,9 +600,8 @@ public extension CopyManager {
             // The program is a script of the environment's Python: that interpreter is the process that works.
             let command = "mkdir -p \(remote) && cd \(remote) && { ( exec \(start) > mlx.out 2> mlx.log ) & echo $! > pid; wait $!; echo $? > status; }"
             let sampler = PeakSampler(interval: 3) {
-                let out = session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30).stdout
-                guard let first = out.split(separator: "\n").first, first.hasPrefix("pid "), let pid = Int(first.dropFirst(4)), out.contains("+-o ") else { return nil }
-                return GPUClients.parse(out)[pid].map { [pid: $0] } ?? [:]
+                guard let reading = CopyManager.guestClientReading(session.run("p=$(cat \(remote)/pid 2>/dev/null); [ -n \"$p\" ] || exit 0; echo \"pid $p\"; ioreg \(GPUClients.command.joined(separator: " "))", timeout: 30), extraLines: 0) else { return nil }
+                return reading.seconds.map { [reading.pid: $0] } ?? [:]
             }
             qualifier.progress("running mlx_lm.benchmark in \(name): \(MLXWorkload.promptTokens) prompt tokens, \(MLXWorkload.generatedTokens) generated, \(MLXWorkload.trials) trials")
             sampler.start()
@@ -560,7 +609,8 @@ public extension CopyManager {
             let (peaks, readings) = sampler.stop()
             var failures: [String] = []
             let status = session.run("cat \(remote)/status", timeout: 30).stdout
-            if status.isEmpty, let ended = CopyManager.endGuestBenchmark(session, remote: remote, container: nil) { failures.append(ended) }
+            var stop = GuestStop.nothingRan
+            if status.isEmpty { stop = CopyManager.endGuestBenchmark(session, remote: remote, container: nil); if let said = stop.failure { failures.append(said) } }
             if !ran.succeeded || status != "0" { failures.append("mlx_lm.benchmark ended with status \(status.isEmpty ? "unknown" : status)") }
             var files: [String: String] = [:]
             for file in ["mlx.out", "mlx.log"] {
@@ -569,7 +619,7 @@ public extension CopyManager {
                 } else { failures.append("\(file) could not be read back from the guest") }
             }
             let pid = session.run("cat \(remote)/pid", timeout: 30).stdout
-            _ = session.run("rm -rf \(remote)", timeout: 60)
+            if stop.folderMayGo { _ = session.run("rm -rf \(remote)", timeout: 60) }
             let record = MLXRecord(id: id, taken: Stamp.iso(), hardware: try qualifier.hostHardware(utmVersion: try? vm.version()), guest: guest, weightsSHA256: digest, tool: benchmark, toolSHA256: toolDigest,
                                    runtime: runtime, arguments: MLXWorkload.arguments, output: Files.text(folder.appendingPathComponent("mlx.out")).flatMap { try? MLXBenchOutput.parse($0) },
                                    gpuProcess: "mlx_lm.benchmark (process \(pid) in \(name), from the guest's own GPU client list)", gpuSeconds: readings == 0 ? nil : (peaks.values.max() ?? 0), files: files, failures: failures)

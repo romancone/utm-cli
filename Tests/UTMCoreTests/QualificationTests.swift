@@ -689,11 +689,76 @@ enum Q {
         _ = try Qualifier(runner: clean, data: DataRoot(root)).native(tool: tool, model: model, reference: ReferenceReader(runner: clean))
         #expect(clean.called("/bin/kill") == 0)
     }
-    @Test func aGuestBenchmarkLeftRunningIsEndedByItsContainerOrItsOneProcess() {
+    @Test func aGuestBenchmarkLeftRunningIsEndedByItsContainerOrItsOneProcessAndTheEndIsConfirmed() {
         let program = CopyManager.endGuestBenchmarkCommand(remote: ".cache/utm-cli/qualification/x", container: nil)
-        #expect(program.hasPrefix("p=$(cat .cache/utm-cli/qualification/x/pid 2>/dev/null); ") && program.contains("kill \"$p\"") && program.contains("kill -9 \"$p\"") && program.hasSuffix("echo ended; fi"))
+        #expect(program.hasPrefix("r=none; p=$(cat .cache/utm-cli/qualification/x/pid 2>/dev/null); ") && program.hasSuffix("echo \"state=$r\""))
+        // Asked to end, killed, and looked at again after each; only the one process, never a group or a name.
+        #expect(program.contains("kill \"$p\" 2>/dev/null; for i in") && program.contains("then kill -9 \"$p\" 2>/dev/null; for i in") && program.contains("if kill -0 \"$p\" 2>/dev/null; then r=running; elif"))
         #expect(!program.contains("docker") && !program.contains("pkill") && !program.contains("kill -- -"))
         let container = CopyManager.endGuestBenchmarkCommand(remote: ".cache/utm-cli/qualification/x", container: "utm-qualification-1a2b3c4d")
-        #expect(container.contains("docker ps -q --filter name=^utm-qualification-1a2b3c4d$") && container.contains("docker rm -f utm-qualification-1a2b3c4d") && container.hasSuffix(program))
+        // The container is removed and looked for again: one that is still listed is still running.
+        let listed = "[ -n \"$(docker ps -q --filter name=^utm-qualification-1a2b3c4d$)\" ]"
+        #expect(container.hasPrefix("r=none; if \(listed); then docker rm -f utm-qualification-1a2b3c4d >/dev/null 2>&1; if \(listed); then r=running; else r=ended; fi; fi; p=$(cat"))
+        #expect(container.hasSuffix(String(program.dropFirst("r=none; ".count))))
+    }
+    @Test func whatBecameOfAGuestBenchmarkDecidesWhetherItsFolderWithTheProcessIdentifierGoes() {
+        typealias Stop = CopyManager.GuestStop
+        #expect(Stop.from(.exited(status: 0, stdout: "state=none\n", stderr: "")) == .nothingRan)
+        #expect(Stop.from(.exited(status: 0, stdout: "state=ended\n", stderr: "")) == .ended)
+        #expect(Stop.from(.exited(status: 0, stdout: "state=running\n", stderr: "")) == .stillRunning)
+        // A guest that could not be asked, or an answer that is not one, is not "nothing ran".
+        #expect(Stop.from(.transport("ssh: connect to host 127.0.0.1 port 2200: Connection refused")) == .unknown("ssh: connect to host 127.0.0.1 port 2200: Connection refused"))
+        #expect(Stop.from(.exited(status: 1, stdout: "", stderr: "sh: docker: not found")) == .unknown("sh: docker: not found"))
+        #expect(Stop.from(.exited(status: 0, stdout: "", stderr: "")) == .unknown("the answer was not understood"))
+        #expect(Stop.nothingRan.folderMayGo && Stop.ended.folderMayGo && !Stop.stillRunning.folderMayGo && !Stop.unknown("x").folderMayGo)
+        #expect(Stop.nothingRan.failure == nil && Stop.ended.failure?.hasSuffix("was ended") == true)
+        #expect(Stop.stillRunning.failure?.contains("could not be ended; its folder with the process identifier is kept") == true)
+        #expect(Stop.unknown("no route").failure?.contains("(no route); its folder with the process identifier is kept") == true)
+    }
+    @Test func aProcessThatSurvivesIsKilledAndOneThatSurvivesThatIsReportedWithItsIdentifierKept() throws {
+        let root = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        func run(survivesKill: Bool) throws -> (said: String?, signals: [[String]], folder: URL) {
+            let folder = root.appendingPathComponent(survivesKill ? "stubborn" : "killed")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("4242\n".utf8).write(to: folder.appendingPathComponent("pid"))
+            var killed = false, signals: [[String]] = []
+            let runner = ScriptedRunner { executable, arguments in
+                guard executable == "/bin/kill" else { return nil }
+                signals.append(arguments)
+                if arguments.first == "-9" { killed = true }
+                // It ignores the request to end; whether the kill ends it is the case.
+                return ProcessResult(status: arguments.first == "-0" && killed && !survivesKill ? 1 : 0)
+            }
+            let qualifier = Qualifier(runner: runner, data: DataRoot(root)); qualifier.pause = { _ in }
+            return (qualifier.endLeftover(folder, "llama-bench"), signals, folder)
+        }
+        let killed = try run(survivesKill: false)
+        #expect(killed.said == "llama-bench was still running after its time limit and was ended (process 4242)")
+        #expect(killed.signals.contains(["4242"]) && killed.signals.contains(["-9", "4242"]) && killed.signals.last == ["-0", "4242"])
+        #expect(!Files.exists(killed.folder.appendingPathComponent("leftover-pid")))
+        let stubborn = try run(survivesKill: true)
+        #expect(stubborn.said == "llama-bench was still running after its time limit and could not be ended: process 4242 is still there, and the files of this run may still change")
+        #expect(Files.text(stubborn.folder.appendingPathComponent("leftover-pid")) == "4242\n" && stubborn.signals.last == ["-0", "4242"])
+        // Nothing recorded, or nothing left: nothing is signalled.
+        let quiet = ScriptedRunner { e, a in e == "/bin/kill" ? ProcessResult(status: 1) : nil }
+        #expect(Qualifier(runner: quiet, data: DataRoot(root)).endLeftover(killed.folder, "llama-bench") == nil && quiet.calls.map(\.1) == [["-0", "4242"]])
+        #expect(Qualifier(runner: quiet, data: DataRoot(root)).endLeftover(root.appendingPathComponent("absent"), "llama-bench") == nil)
+    }
+    @Test func aFailedQueryOfAMacOSGuestsGPUClientListIsNoReadingWhateverItPrinted() {
+        let listing = "+-o AGXDeviceUserClient  <class AGXDeviceUserClient>\n  \"IOUserClientCreator\" = \"pid 960, llama-bench\"\n  \"AppUsage\" = ({\"API\"=\"Metal\",\"accumulatedGPUTime\"=2000000000})\n"
+        let whole = "pid 960\n1\nSystem-wide memory free percentage: 85%\n" + listing
+        let reading = CopyManager.guestClientReading(.exited(status: 0, stdout: whole, stderr: ""), extraLines: 2)
+        #expect(reading?.pid == 960 && reading?.seconds == 2 && reading?.extra == ["1", "System-wide memory free percentage: 85%"])
+        // The same text from a query that ended with an error: partial output is not a listing.
+        #expect(CopyManager.guestClientReading(.exited(status: 1, stdout: whole, stderr: "ioreg: error"), extraLines: 2) == nil)
+        #expect(CopyManager.guestClientReading(.transport("timed out"), extraLines: 2) == nil)
+        // A listing that was read and has no client of the tool is a reading, of nothing.
+        let empty = CopyManager.guestClientReading(.exited(status: 0, stdout: "pid 960\n0\nmemory\n+-o Root\n", stderr: ""), extraLines: 2)
+        #expect(empty?.pid == 960 && empty?.seconds == nil)
+        // No process yet, or no listing at all.
+        #expect(CopyManager.guestClientReading(.exited(status: 0, stdout: "", stderr: ""), extraLines: 2) == nil)
+        #expect(CopyManager.guestClientReading(.exited(status: 0, stdout: "pid 960\n0\nmemory\n", stderr: ""), extraLines: 2) == nil)
+        // The MLX reading has no lines between the process and the listing.
+        #expect(CopyManager.guestClientReading(.exited(status: 0, stdout: "pid 960\n" + listing, stderr: ""), extraLines: 0)?.seconds == 2)
     }
 }
