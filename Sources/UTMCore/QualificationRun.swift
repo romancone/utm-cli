@@ -290,9 +290,13 @@ public extension CopyManager {
         let minimum = ReferenceWorkload.minimumGuestMemoryMiB, allowance = 512
         // Both must hold where both are known: the allocation, and a guest that really has about that much.
         var memory = assignedMiB ?? (reportedMiB >= minimum - allowance ? max(reportedMiB, minimum) : reportedMiB)
-        if reportedMiB > 0, reportedMiB < minimum - allowance { memory = min(memory, reportedMiB) }
+        var has = "has \(memory) MiB"
+        if reportedMiB > 0, reportedMiB < minimum - allowance, reportedMiB < memory {
+            has = assignedMiB.map { "is given \($0) MiB and its guest reports \(reportedMiB) MiB" } ?? "reports \(reportedMiB) MiB"
+            memory = reportedMiB
+        }
         guard memory >= minimum else {
-            throw UTMError(.invalidInput, "\(name) has \(memory) MiB; the reference benchmark is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
+            throw UTMError(.invalidInput, "\(name) \(has); the reference benchmark is never run in a guest with less than \(minimum) MiB. Nothing was started", code: 2)
         }
         guard path.qualifies else { return }
         let how = "Measure native Metal on this Mac first: utm-cli init, or utm-cli qualify native. Nothing was started in \(name)"

@@ -583,6 +583,9 @@ enum Q {
         // The allocation alone is not enough when the running guest has far less: a change that the guest has not taken.
         #expect(throws: UTMError.self) { try check(assigned: 8192, reported: 3900) }
         #expect(throws: UTMError.self) { try check(assigned: 16384, reported: 5930) }
+        do { try check(assigned: 16384, reported: 5930); Issue.record("let through") } catch let e as UTMError {
+            #expect(e.message == "demo is given 16384 MiB and its guest reports 5930 MiB; the reference benchmark is never run in a guest with less than 8192 MiB. Nothing was started")
+        }
         // A guest whose own figure could not be read is judged by its allocation.
         try check(assigned: 8192, reported: 0)
         // A control is held to the same minimum.
