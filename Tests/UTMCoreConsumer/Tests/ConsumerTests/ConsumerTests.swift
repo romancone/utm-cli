@@ -444,6 +444,21 @@ import UTMCore
             #expect(result.reasons == record.result.reasons && result.metrics.map(\.reason) == record.result.metrics.map(\.reason))
         }
     }
+    /// UTM_QUALIFICATION_RECORDS names a folder of runs as `utm-cli` stored them (`<run>/record.json`): each is
+    /// evaluated here, and the result must be the one the CLI stored and shows. Without the variable nothing runs.
+    @Test func theRecordsOfThisMacGiveTheSameGradesAndReasonsHere() throws {
+        guard let folder = ProcessInfo.processInfo.environment["UTM_QUALIFICATION_RECORDS"] else { return }
+        let runs = try FileManager.default.contentsOfDirectory(atPath: folder).sorted().map { URL(fileURLWithPath: folder).appendingPathComponent($0).appendingPathComponent("record.json") }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        #expect(!runs.isEmpty)
+        var lines: [String] = []
+        for file in runs {
+            let record = try JSONDecoder().decode(QualificationRecord.self, from: Data(contentsOf: file))
+            let result = Qualification.evaluate(record.input)
+            #expect(result == record.result, "\(record.id)")
+            lines.append("\(record.id)\t\(result.grade.rawValue)\t\(result.gpu.status):\(result.gpu.observedBackend)\t\(result.reasons.joined(separator: " | "))")
+        }
+        if let out = ProcessInfo.processInfo.environment["UTM_QUALIFICATION_REPORT"] { try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: out)) }
+    }
     @Test func aConsumerSeesARegressionACPUFallbackAndAMissingReferenceInTheSameInputs() throws {
         let record = try JSONDecoder().decode(QualificationRecord.self, from: Data(contentsOf: Scratch.fixtures.appendingPathComponent("qualification/records/ubuntu-guest-vulkan-venus.json")))
         // The same run against a native baseline twice as fast: below the minimum for prompts.
