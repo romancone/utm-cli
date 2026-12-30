@@ -258,6 +258,10 @@ enum Q {
         #expect(part.grade == .fail && part.reasons.first == "GPU check failed: CPU fallback for 13 of 33 layers")
         let software = fallback { $0.device = "using device Vulkan0 (llvmpipe (LLVM 19.1.7, 128 bits))" }
         #expect(software.grade == .fail && software.gpu.observedBackend == "cpu")
+        // Every layer "offloaded" and the weights in host memory: what stock Metal does in a macOS guest.
+        let repacked = fallback { $0.deviceBufferMiB = 1.3; $0.otherBufferMiB = 3614.62 }
+        #expect(repacked.grade == .fail && repacked.gpu.status == "failed" && repacked.gpu.observedBackend == "cpu")
+        #expect(repacked.reasons.first == "GPU check failed: CPU fallback: 3615 MiB of the weights are in host memory buffers, not on the device")
         // It fails even when the run was no reference run for another reason too.
         var both = Q.guest(.debianGuestVenus, pp: 400, tg: 40, memoryMiB: 4096); both.evidence.layersOnGPU = 0
         #expect(Q.grade(both) == .fail)

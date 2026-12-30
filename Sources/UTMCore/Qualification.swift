@@ -505,7 +505,14 @@ public enum Qualification {
         guard let onDevice = e.deviceBufferMiB, let size = input.bench?.modelSize else { return out("unverified", ObservedBackend.unverified, seen + ["the tool's log does not show the model's weights in device buffers"]) }
         let weights = Double(size) / 1_048_576
         seen.append(String(format: "%.0f MiB of the model's %.0f MiB are in buffers of the GPU device", onDevice, weights))
-        guard onDevice >= QualificationThresholds.deviceBufferShare * weights else { return out("unverified", ObservedBackend.unverified, seen + ["that is less than \(Int(QualificationThresholds.deviceBufferShare * 100))% of the weights"]) }
+        guard onDevice >= QualificationThresholds.deviceBufferShare * weights else {
+            // Every layer is reported on the device and the weights are in the host's memory all the same: the
+            // work is done by the CPU. Stock Metal in a macOS guest does this.
+            if let other = e.otherBufferMiB, other >= QualificationThresholds.deviceBufferShare * weights {
+                return out("failed", ObservedBackend.cpu, seen + [String(format: "CPU fallback: %.0f MiB of the weights are in host memory buffers, not on the device", other)])
+            }
+            return out("unverified", ObservedBackend.unverified, seen + ["that is less than \(Int(QualificationThresholds.deviceBufferShare * 100))% of the weights"])
+        }
         var backend = expected
         if input.path.guest == .macos {
             guard let shim = e.shimLoaded else { return out("unverified", ObservedBackend.unverified, seen + ["it could not be found out whether the measured process ran with the capability shim"]) }

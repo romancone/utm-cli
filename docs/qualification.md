@@ -54,7 +54,7 @@ Speed never shows GPU use. The GPU check looks at the measured process only:
 | --- | --- | --- |
 | Layer placement | the tool's own log: `offloaded 33/33 layers to GPU` | every layer on a GPU device. None, or only some, is a CPU fallback and **fails** |
 | Device | the tool's own log: `using device …` | a Metal device natively and in a macOS guest; `Virtio-GPU Venus` in a Linux guest. A software renderer fails |
-| Device buffers | the tool's own log: `… model buffer size` | at least 90% of the model's weights in buffers of that device |
+| Device buffers | the tool's own log: `… model buffer size` | at least 90% of the model's weights in buffers of that device. Weights in host memory buffers instead are a CPU fallback and **fail**, even when every layer is reported on the device |
 | Capability shim | the shim's own line in the tool's log, else the process's environment | a macOS guest's shim path must run with it; the stock Metal control without it |
 | GPU time of the process | the system's GPU client list (`ioreg`, no privileges) | at least 25% of the measured time |
 
