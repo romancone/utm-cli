@@ -969,6 +969,15 @@ enum Shared {
 }
 
 @Suite struct ComposeServices {
+    @Test func aStartTaskThatEndedWithoutAnErrorIsNotAFailure() {
+        #expect(CopyManager.finishedCleanly("not running\nexit 0"))
+        #expect(!CopyManager.finishedCleanly("running\nexit 0"))                  // a server that runs again after an earlier run
+        #expect(!CopyManager.finishedCleanly("not running\nexit 1"))              // the start task failed
+        #expect(!CopyManager.finishedCleanly("not running\nexit (never exited)")) // never ran
+        #expect(!CopyManager.finishedCleanly("not running"))
+        #expect(!CopyManager.finishedCleanly(""))
+    }
+
     @Test func everyContainerOfEveryServiceCounts() {
         #expect(CopyManager.composeRuns("web 1 running\nworker 2 running running"))
         #expect(!CopyManager.composeRuns("web 1 running\nworker 2 running exited"))      // a second container that stopped
