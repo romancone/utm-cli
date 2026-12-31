@@ -92,9 +92,11 @@ public extension CopyManager {
         return lines.first != "running" && lines.contains("exit 0")
     }
     /// Whether a macOS application's start task ran to its end and nothing more is expected of it: the recipe
-    /// declares no interface, the guest starts it at login, and its last run ended with status 0.
-    internal static func startTaskCompleted(_ state: String, interfaces: Int?, startsAtBoot: Bool) -> Bool {
-        interfaces == 0 && startsAtBoot && finishedCleanly(state)
+    /// declares no interface, the guest starts it at login, the caller named no address to ask, and its last run
+    /// ended with status 0. A clean exit alone is never enough: with autostart off the base's starter ends with
+    /// status 0 without running the task, and an address the caller named is a request that is still owed.
+    internal static func startTaskCompleted(_ state: String, interfaces: Int?, startsAtBoot: Bool, addressGiven: Bool) -> Bool {
+        interfaces == 0 && startsAtBoot && !addressGiven && finishedCleanly(state)
     }
 
     /// A probe that never reached the guest says nothing about what it asks: the check is untested, not failed.
@@ -131,8 +133,8 @@ public extension CopyManager {
         // the guest prepared, and a start task that ended without an error is what such a recipe is expected to do.
         // Not when autostart is off: the base's starter then ends with status 0 without running the task. And not when
         // the caller named an address to ask: that request is still owed.
-        if r.kind == .macos, runs.succeeded, url == nil,
-           CopyManager.startTaskCompleted(state, interfaces: (try? r.plan?.interfaces())?.count, startsAtBoot: r.plan?.startsAtBoot == true) {
+        if r.kind == .macos, runs.succeeded,
+           CopyManager.startTaskCompleted(state, interfaces: (try? r.plan?.interfaces())?.count, startsAtBoot: r.plan?.startsAtBoot == true, addressGiven: url != nil) {
             return ReadinessCheck("service", .passed, "\(app.id) declares no interface and its start task ended without an error; nothing is left running", values: values)
         }
         let running = r.kind.isLinux ? CopyManager.composeRuns(state) : state.split(separator: "\n").first.map(String.init) == "running"

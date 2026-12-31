@@ -179,7 +179,7 @@ public struct Compatibility: Equatable, Codable {
         public let application: String                  // llama.cpp/b13499-r2
         public let applicationFiles: [String: String]   // SHA-256 of every file of the tested recipe, by name
         public let runtime: String                      // what ran the application in the guest
-        public let backend: String                      // the GPU path of the guest it ran on, as `GuestKind.computeBackend` names it
+        public let backend: String                      // the GPU path it ran on, one of `GuestKind.testedBackends`
         public let evidence: String                     // where the result is
         public init(base: String, baseInputs: [String: String], application: String, applicationFiles: [String: String], runtime: String, backend: String, evidence: String) {
             self.base = base; self.baseInputs = baseInputs; self.application = application; self.applicationFiles = applicationFiles
@@ -205,7 +205,7 @@ public struct Compatibility: Equatable, Codable {
             }
             for (k, v) in baseInputs.sorted(by: { $0.key < $1.key }) where mine[k] != v { out.append(mine[k] == nil ? "the base in hand does not show its \(k)" : "the \(k) of the base differs") }
             if base.guest.runtime != runtime { out.append("the runtime is \(base.guest.runtime)") }
-            if base.guest.computeBackend != backend { out.append("the guest's GPU path is \(base.guest.computeBackend)") }
+            if !base.guest.testedBackends.contains(backend) { out.append("a \(base.guest.rawValue) guest has no GPU path \(backend)") }
             return out
         }
     }

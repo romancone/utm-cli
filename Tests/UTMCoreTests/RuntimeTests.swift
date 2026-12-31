@@ -979,11 +979,19 @@ enum Shared {
     }
     @Test func aFinishedStartTaskCountsOnlyForAnEnvironmentTheGuestStarts() {
         let ended = "not running\nexit 0"
-        #expect(CopyManager.startTaskCompleted(ended, interfaces: 0, startsAtBoot: true))
-        #expect(!CopyManager.startTaskCompleted(ended, interfaces: 0, startsAtBoot: false))   // autostart off: the starter ended without running the task
-        #expect(!CopyManager.startTaskCompleted(ended, interfaces: 1, startsAtBoot: true))    // a server that stopped
-        #expect(!CopyManager.startTaskCompleted(ended, interfaces: nil, startsAtBoot: true))  // the interfaces could not be read
-        #expect(!CopyManager.startTaskCompleted("not running\nexit 1", interfaces: 0, startsAtBoot: true))
+        #expect(CopyManager.startTaskCompleted(ended, interfaces: 0, startsAtBoot: true, addressGiven: false))
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: 1, startsAtBoot: true, addressGiven: false))    // a server that stopped
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: nil, startsAtBoot: true, addressGiven: false))  // the interfaces could not be read
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 1", interfaces: 0, startsAtBoot: true, addressGiven: false))
+    }
+    @Test func aCleanExitAloneNeverPassesWithAutostartOff() {
+        // The base's starter ends with status 0 without running the task, so the exit says nothing about the task.
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 0", interfaces: 0, startsAtBoot: false, addressGiven: false))
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 0", interfaces: 0, startsAtBoot: false, addressGiven: true))
+    }
+    @Test func aCleanExitAloneNeverPassesWhenAnAddressWasGiven() {
+        // --service-url names a request that is still owed: the check goes on to ask it and does not stop at the exit.
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 0", interfaces: 0, startsAtBoot: true, addressGiven: true))
     }
 
     @Test func everyContainerOfEveryServiceCounts() {

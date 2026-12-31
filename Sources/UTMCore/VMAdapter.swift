@@ -139,6 +139,10 @@ public enum GuestKind: String, Codable, CaseIterable, Sendable {
     /// The GPU path this kind of guest offers a workload. Whether a workload used it is observed apart from
     /// this, in a benchmark's `backend`.
     public var computeBackend: String { isLinux ? "vulkan-venus" : "metal-shim" }
+    /// The GPU paths a recorded test of an application may name for this kind of guest. A macOS guest has two:
+    /// Metal through the base's capability shim, and stock Metal without it, which PyTorch's MPS runs on. Which
+    /// one a recipe ran on is the record's statement about that run, not what the base's own shim probe finds.
+    public var testedBackends: [String] { isLinux ? [ObservedBackend.vulkanVenus] : [ObservedBackend.metalShim, ObservedBackend.metal] }
     public var applicationFile: String { platform.applicationFile }
     public var runtime: String { platform.runtime }
     /// The algorithm of the one digest a base's source is pinned by.
