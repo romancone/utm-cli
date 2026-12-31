@@ -88,7 +88,7 @@ Every build takes explicit values (`--source-url`, `--build`, a digest, `--input
 Download the archive of a [release](https://github.com/romancone/utm-cli/releases), compare its SHA-256 with the one on the release page, unpack it and put the program on your `PATH`. It needs an Apple Silicon Mac and stock [UTM](https://mac.getutm.app/) 5.0.9 or later.
 
 ```sh
-V=0.5.0
+V=0.6.0
 curl -fLO "https://github.com/romancone/utm-cli/releases/download/v$V/utm-cli-$V-macos-arm64.tar.gz"
 shasum -a 256 "utm-cli-$V-macos-arm64.tar.gz"
 tar -xzf "utm-cli-$V-macos-arm64.tar.gz"
