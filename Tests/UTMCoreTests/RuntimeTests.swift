@@ -969,6 +969,31 @@ enum Shared {
 }
 
 @Suite struct ComposeServices {
+    @Test func aStartTaskThatEndedWithoutAnErrorIsNotAFailure() {
+        #expect(CopyManager.finishedCleanly("not running\nexit 0"))
+        #expect(!CopyManager.finishedCleanly("running\nexit 0"))                  // a server that runs again after an earlier run
+        #expect(!CopyManager.finishedCleanly("not running\nexit 1"))              // the start task failed
+        #expect(!CopyManager.finishedCleanly("not running\nexit (never exited)")) // never ran
+        #expect(!CopyManager.finishedCleanly("not running"))
+        #expect(!CopyManager.finishedCleanly(""))
+    }
+    @Test func aFinishedStartTaskCountsOnlyForAnEnvironmentTheGuestStarts() {
+        let ended = "not running\nexit 0"
+        #expect(CopyManager.startTaskCompleted(ended, interfaces: 0, startsAtBoot: true, addressGiven: false))
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: 1, startsAtBoot: true, addressGiven: false))    // a server that stopped
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: nil, startsAtBoot: true, addressGiven: false))  // the interfaces could not be read
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 1", interfaces: 0, startsAtBoot: true, addressGiven: false))
+    }
+    @Test func aCleanExitAloneNeverPassesWithAutostartOff() {
+        // The base's starter ends with status 0 without running the task, so the exit says nothing about the task.
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 0", interfaces: 0, startsAtBoot: false, addressGiven: false))
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 0", interfaces: 0, startsAtBoot: false, addressGiven: true))
+    }
+    @Test func aCleanExitAloneNeverPassesWhenAnAddressWasGiven() {
+        // --service-url names a request that is still owed: the check goes on to ask it and does not stop at the exit.
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 0", interfaces: 0, startsAtBoot: true, addressGiven: true))
+    }
+
     @Test func everyContainerOfEveryServiceCounts() {
         #expect(CopyManager.composeRuns("web 1 running\nworker 2 running running"))
         #expect(!CopyManager.composeRuns("web 1 running\nworker 2 running exited"))      // a second container that stopped

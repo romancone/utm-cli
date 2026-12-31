@@ -253,7 +253,15 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         }
         #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(runtime: "Docker Compose")).verdict == .untested)
         #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(backend: "vulkan-venus")).verdict == .untested)
+        #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(backend: "mps")).verdict == .untested)
         #expect(Compatibility.evaluate(base: base, application: tested, tested: changed(inputs: [:])).verdict == .untested)
+        // A run on stock Metal, as PyTorch's MPS makes it, is a tested run of a macOS guest and is reported as such;
+        // the same record with other files or another base input is no evidence, and a Linux guest has no such path.
+        let stock = Compatibility.evaluate(base: base, application: tested, tested: changed(backend: "metal"))
+        #expect(stock.verdict == .verified && stock.reason.contains("with mise on metal:") && !stock.reason.contains("metal-shim"))
+        #expect(Compatibility.evaluate(base: base, application: edited, tested: changed(backend: "metal")).verdict == .untested)
+        #expect(Compatibility.evaluate(base: Self.pinned(s.base, restore: String(repeating: "d", count: 64)), application: tested, tested: changed(backend: "metal")).verdict == .untested)
+        #expect(GuestKind.ubuntu.testedBackends == ["vulkan-venus"] && GuestKind.debian.testedBackends == ["vulkan-venus"] && GuestKind.macos.testedBackends == ["metal-shim", "metal"])
         // A record that names only some inputs matches every base with those: it is not an exact match.
         let partial = Compatibility.evaluate(base: base, application: tested, tested: changed(inputs: ["restore_build": "26C62"]))
         #expect(partial.verdict == .untested && partial.reason.contains("does not name the restore_sha256"))

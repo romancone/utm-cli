@@ -85,6 +85,20 @@ public extension CopyManager {
         }
     }
 
+    /// Whether launchd reports a job that is not running and whose last run ended with status 0. `state` is what
+    /// the service probe prints: the job's state, then "exit <status>" once it has run.
+    internal static func finishedCleanly(_ state: String) -> Bool {
+        let lines = state.split(separator: "\n").map(String.init)
+        return lines.first != "running" && lines.contains("exit 0")
+    }
+    /// Whether a macOS application's start task ran to its end and nothing more is expected of it: the recipe
+    /// declares no interface, the guest starts it at login, the caller named no address to ask, and its last run
+    /// ended with status 0. A clean exit alone is never enough: with autostart off the base's starter ends with
+    /// status 0 without running the task, and an address the caller named is a request that is still owed.
+    internal static func startTaskCompleted(_ state: String, interfaces: Int?, startsAtBoot: Bool, addressGiven: Bool) -> Bool {
+        interfaces == 0 && startsAtBoot && !addressGiven && finishedCleanly(state)
+    }
+
     /// A probe that never reached the guest says nothing about what it asks: the check is untested, not failed.
     internal static func notAsked(_ check: String, _ outcome: RemoteOutcome) -> ReadinessCheck? {
         guard case .transport(let why) = outcome else { return nil }
@@ -103,12 +117,27 @@ public extension CopyManager {
         // Every service the declaration names is expected; a service with no container at all is listed as missing.
         // One line for each service: its name, how many containers the declaration wants, and the state of every one it has.
         case .ubuntu, .debian: runs = session.run("cd .local/share/utm-cli/application && c=$(docker compose config --format json) && for s in $(docker compose config --services); do echo \"$s $(printf '%s' \"$c\" | jq -r --arg s \"$s\" '.services[$s] | (.deploy.replicas // .scale // 1)') $(docker compose ps --all --format '{{.State}}' \"$s\" | tr '\\n' ' ')\"; done", timeout: 60)
-        case .macos: runs = session.run("launchctl print gui/$(id -u)/org.utm.base.app | sed -n 's/^[[:space:]]*state = //p' | head -1", timeout: 30)
+        // The first state and the first exit status launchd prints for the job, one to a line.
+        case .macos: runs = session.run("launchctl print gui/$(id -u)/org.utm.base.app | awk '/^[[:space:]]*state = / && !s { sub(/^[[:space:]]*state = /, \"\"); print; s = 1 } /^[[:space:]]*last exit code = / && !e { sub(/^[[:space:]]*last exit code = /, \"exit \"); print; e = 1 }'", timeout: 30)
         }
         let state = runs.stdout
-        values["state"] = state.replacingOccurrences(of: "\n", with: "; ")
-        let running = r.kind.isLinux ? CopyManager.composeRuns(state) : state == "running"
+        if r.kind == .macos {
+            let lines = state.split(separator: "\n").map(String.init)
+            values["state"] = lines.first ?? ""
+            if let exit = lines.first(where: { $0.hasPrefix("exit ") }) { values["last_exit"] = String(exit.dropFirst(5)) }
+        } else {
+            values["state"] = state.replacingOccurrences(of: "\n", with: "; ")
+        }
         if let lost = CopyManager.notAsked("service", runs) { return lost }
+        // An application that declares no interface serves nothing, so its start task may end: it is an environment
+        // the guest prepared, and a start task that ended without an error is what such a recipe is expected to do.
+        // Not when autostart is off: the base's starter then ends with status 0 without running the task. And not when
+        // the caller named an address to ask: that request is still owed.
+        if r.kind == .macos, runs.succeeded,
+           CopyManager.startTaskCompleted(state, interfaces: (try? r.plan?.interfaces())?.count, startsAtBoot: r.plan?.startsAtBoot == true, addressGiven: url != nil) {
+            return ReadinessCheck("service", .passed, "\(app.id) declares no interface and its start task ended without an error; nothing is left running", values: values)
+        }
+        let running = r.kind.isLinux ? CopyManager.composeRuns(state) : state.split(separator: "\n").first.map(String.init) == "running"
         guard runs.succeeded, running else { return ReadinessCheck("service", .failed, "\(app.id) is not running: \(runs.output)", values: values) }
         guard let url else { return ReadinessCheck("service", .passed, "\(app.id) runs; no address was given to ask", values: values) }
         values["url"] = url
