@@ -977,6 +977,14 @@ enum Shared {
         #expect(!CopyManager.finishedCleanly("not running"))
         #expect(!CopyManager.finishedCleanly(""))
     }
+    @Test func aFinishedStartTaskCountsOnlyForAnEnvironmentTheGuestStarts() {
+        let ended = "not running\nexit 0"
+        #expect(CopyManager.startTaskCompleted(ended, interfaces: 0, startsAtBoot: true))
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: 0, startsAtBoot: false))   // autostart off: the starter ended without running the task
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: 1, startsAtBoot: true))    // a server that stopped
+        #expect(!CopyManager.startTaskCompleted(ended, interfaces: nil, startsAtBoot: true))  // the interfaces could not be read
+        #expect(!CopyManager.startTaskCompleted("not running\nexit 1", interfaces: 0, startsAtBoot: true))
+    }
 
     @Test func everyContainerOfEveryServiceCounts() {
         #expect(CopyManager.composeRuns("web 1 running\nworker 2 running running"))
