@@ -38,7 +38,7 @@ Instances
       --package-update, --package-upgrade   Linux first boot: refresh the package index, install upgrades (each off)
       run again with the same inputs to finish an interrupted creation
       A new instance's account is vmuser, an administrator of the guest, reached with the instance's key
-  utm-cli start <name> [--port <guest>=<local>]... [--check <interface>=<path>]... [--show] [--no-app]
+  utm-cli start <name> [--port <guest>=<local>]... [--show] [--no-app]
                                                boots, waits for SSH, hands the application to the guest, forwards
                                                each of its interfaces to this Mac's loopback and prints the
                                                addresses; run again to reopen a missing forward. --port fixes the
@@ -46,9 +46,10 @@ Instances
                                                --no-app leaves the application for later.
                                                An interface is reported as reachable when its address answers at
                                                all, and as verified only on a 2xx answer (a WebSocket: on the
-                                               switch of protocols). --check names a path under an interface's
-                                               address that answers 2xx only when it works, e.g. API=/models; it
-                                               is kept for restart, status and replace until --no-checks
+                                               switch of protocols). A recipe may declare a check for an
+                                               interface (UTM_CHECK_API=/models beside UTM_VAR_API): that path
+                                               under the address is then asked by start, status, restart and
+                                               replace, and the address given to clients stays the same
   utm-cli status <name> [--service-url <url>]  power, connectivity, SSH, storage, service, acceleration, settings,
                                                interfaces with their addresses, workspace, guide
   utm-cli stop <name> [--force]                asks the guest to shut down; --force may cut its power if it does not
@@ -60,7 +61,7 @@ Instances
                                                the old one is stopped, the new one started and checked, and only
                                                then is the old one removed. Settings the new recipe takes are kept.
                                                Every interface of the new VM must be verified, so one whose
-                                               address takes no plain request needs --check <interface>=<path>.
+                                               address takes no plain request needs a check in its recipe.
                                                A VM with a drive attached from outside is not replaced, and
                                                neither is one whose new plan has autostart off
   utm-cli ssh <name> [command...]

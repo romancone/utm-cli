@@ -32,7 +32,6 @@ public struct CopyRecord: Codable, Equatable {
     public var fixedPorts: [String: Int]? = nil   // client ports the user fixed, by guest port; a client-side choice only
     public var guide: String? = nil        // where the application's guide is, as the caller named it at creation
     public var lastPorts: [Int: Int]? = nil       // the client port each guest port last had, tried first when a forward is opened again
-    public var checks: [String: String]? = nil    // the caller's check of an interface, by its name: a path under its address
     public var login: String? = nil        // the instance's account; nil in a record written before every guest used the same name
     public var workspace: WorkspaceState? = nil   // the Web mode as last switched through this program; the guest holds the truth
 }
@@ -578,15 +577,14 @@ public final class CopyManager {
     /// to the guest here, apart from the first boot; with `application` false that step is left for a later
     /// start, for a guest that first needs something the application reads.
     @discardableResult
-    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420, application wanted: Bool = true, ports: [Int: Int]? = nil, checks: [String: String]? = nil, readySeconds: Int = 0) throws -> StartResult {
-        try exclusively(name) { try startLocked(name, show: show, waitSeconds: waitSeconds, application: wanted, ports: ports, checks: checks, readySeconds: readySeconds) }
+    public func start(_ name: String, show: Bool = false, waitSeconds: Int = 420, application wanted: Bool = true, ports: [Int: Int]? = nil, readySeconds: Int = 0) throws -> StartResult {
+        try exclusively(name) { try startLocked(name, show: show, waitSeconds: waitSeconds, application: wanted, ports: ports, readySeconds: readySeconds) }
     }
-    /// `ports` fixes client ports by guest port, replacing what was fixed before; nil keeps it. `checks` names, by
-    /// interface, a path under its address that answers only when it works, replacing what was named before; nil
-    /// keeps it. `readySeconds` is how long to wait for every interface to be reached; the instance stays up either way.
-    func startLocked(_ name: String, show: Bool, waitSeconds: Int, application wanted: Bool, ports: [Int: Int]? = nil, checks: [String: String]? = nil, readySeconds: Int = 0) throws -> StartResult {
+    /// `ports` fixes client ports by guest port, replacing what was fixed before; nil keeps it. An interface is
+    /// asked at the check its recipe declares, or at its own address when the recipe declares none; a caller names
+    /// no check. `readySeconds` is how long to wait for every interface to be reached; the instance stays up either way.
+    func startLocked(_ name: String, show: Bool, waitSeconds: Int, application wanted: Bool, ports: [Int: Int]? = nil, readySeconds: Int = 0) throws -> StartResult {
         var r = try ready(name)
-        if let checks { try InterfaceProbe.validate(checks: checks, interfaces: try r.plan?.interfaces() ?? []) }
         if let ports {
             // Checked before anything boots: a port that cannot be had is the user's to change first. A port this
             // instance's own forward of the same guest port holds is its to keep; any other holder is a conflict.
@@ -646,7 +644,6 @@ public final class CopyManager {
             if ports?.isEmpty == true { try closeForwards(&r); r.lastPorts = nil }
             do { try openForwards(&r, session: session) }
             catch { r.fixedPorts = earlier; try? save(r); throw error }
-            if let checks { r.checks = checks.isEmpty ? nil : checks; try save(r) }
             connections = try connectionsLocked(r, session: session)
             // Waited for: every interface reached without a failure. Whether one that was only reached works is
             // not known here and is not waited for: more time would not show it.
@@ -757,7 +754,8 @@ public final class CopyManager {
                 let got = InterfaceProbe.webSocket(status: status(probe, ["--http1.1", "-H", "Connection: Upgrade", "-H", "Upgrade: websocket", "-H", "Sec-WebSocket-Version: 13", "-H", "Sec-WebSocket-Key: \(Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString())"]))
                 return made(address, f.clientPort, got.state, got.detail)
             default:
-                let check = r.checks?[i.name]
+                // The check is the selected recipe's, read with its interfaces; nothing kept with the instance names one.
+                let check = i.check
                 let got = InterfaceProbe.http(status: status(InterfaceProbe.checked(address, check)), path: i.path, check: check)
                 return made(address, f.clientPort, got.state, got.detail)
             }
@@ -846,12 +844,12 @@ public final class CopyManager {
 
     /// Stops an instance, waits until the adapter confirms it is stopped, and only then starts it again.
     @discardableResult
-    public func restart(_ name: String, allowForce: Bool = false, show: Bool = false, waitSeconds: Int = 420, checks: [String: String]? = nil, readySeconds: Int = 0) throws -> (stop: StopOutcome, start: StartResult) {
+    public func restart(_ name: String, allowForce: Bool = false, show: Bool = false, waitSeconds: Int = 420, readySeconds: Int = 0) throws -> (stop: StopOutcome, start: StartResult) {
         // One operation from the request to shut down to the accepted key: nothing else gets at the instance in between.
         try exclusively(name) {
             let how = try stopLocked(name, allowForce: allowForce)
             guard try vm.status(try ready(name).id) == "stopped" else { throw UTMError(.state, "\(name) is not confirmed stopped; it is not started again") }
-            return (how, try startLocked(name, show: show, waitSeconds: waitSeconds, application: true, checks: checks, readySeconds: readySeconds))
+            return (how, try startLocked(name, show: show, waitSeconds: waitSeconds, application: true, readySeconds: readySeconds))
         }
     }
 
@@ -1051,10 +1049,9 @@ public final class CopyManager {
     ///
     /// Refused before anything is made: an instance with data attached from outside (this program cannot hand
     /// such data over or verify its mount), and a plan with an interface this program has no means to verify.
-    /// `checks` names, by interface, a path under its address that answers only when it works; nil keeps the
-    /// checks the old instance was started with, for the interfaces the new one still has.
+    /// The new instance's interfaces are asked at the checks of the new recipe; nothing of the old instance's is carried over.
     public func replace(_ old: String, plan: LaunchPlan, base: VerifiedBase, applicationFolder: URL?, options: CreateOptions = CreateOptions(),
-                        show: Bool = false, checks: [String: String]? = nil, readySeconds: Int = 900) throws -> Replacement {
+                        show: Bool = false, readySeconds: Int = 900) throws -> Replacement {
         guard plan.name != old else { throw UTMError(.invalidInput, "the replacement needs a name of its own: a new instance is a new machine, and \(old) exists until the new one is verified", code: 2) }
         return try exclusively(old) {
             let earlier = try ready(old)
@@ -1072,8 +1069,6 @@ public final class CopyManager {
                 throw UTMError(.notPermitted, "\(old) has \(attached.count == 1 ? "a drive" : "\(attached.count) drives") attached that \(attached.count == 1 ? "is" : "are") not part of its base (\(attached.map { $0.image.isEmpty ? $0.identifier : $0.image }.joined(separator: ", "))). Handing attached data over to a replacement, and verifying its mount there, is not supported: \(old) is not replaced and nothing was changed. Detach the data yourself first if the new VM does not need it")
             }
             let interfaces = try plan.interfaces()
-            let wanted = try checks ?? (earlier.checks ?? [:]).filter { c in interfaces.contains { $0.name == c.key && ($0.scheme == "http" || $0.scheme == "https") } }
-            try InterfaceProbe.validate(checks: wanted, interfaces: interfaces)
             if let blind = interfaces.first(where: { $0.scheme == "tcp" }) {
                 throw UTMError(.notPermitted, "the interface \(blind.name) is a tcp port, which this program can reach but not verify, so it could not verify the replacement: \(old) is not replaced and nothing was changed")
             }
@@ -1122,13 +1117,13 @@ public final class CopyManager {
                 try verifyOld()
                 _ = try stopLocked(old, allowForce: false)
                 afterStop(old)
-                let started = try startLocked(plan.name, show: show, waitSeconds: 420, application: true, checks: wanted, readySeconds: readySeconds)
+                let started = try startLocked(plan.name, show: show, waitSeconds: 420, application: true, readySeconds: readySeconds)
                 if plan.application != nil {
                     guard try ready(plan.name).applied != nil else { throw UTMError(.guest, "the application of \(plan.name) was not handed to its guest") }
                     // Every interface, each on its own: one that works does not stand for another that does not.
                     if let failed = started.connections?.first(where: { !$0.ready }) {
                         let rest = (started.connections ?? []).filter { $0.name != failed.name }.map { "\($0.name) \($0.state.rawValue)" }
-                        throw UTMError(.guest, "the replacement \(plan.name) started, but its interface \(failed.name) is not verified after \(readySeconds) s: \(failed.detail)\(rest.isEmpty ? "" : " (\(rest.joined(separator: ", ")))")\(failed.state == .reachable ? ". A replacement is kept only when every interface is seen to work: name a check for \(failed.name), as the application guide gives it" : "")")
+                        throw UTMError(.guest, "the replacement \(plan.name) started, but its interface \(failed.name) is not verified after \(readySeconds) s: \(failed.detail)\(rest.isEmpty ? "" : " (\(rest.joined(separator: ", ")))")\(failed.state == .reachable ? ". A replacement is kept only when every interface is seen to work, and the recipe declares no check for \(failed.name) that could show it" : "")")
                     }
                 }
                 verified = started

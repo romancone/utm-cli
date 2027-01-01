@@ -98,6 +98,8 @@ utm-cli version
 
 The commands that the [recipe catalog](https://romancone.github.io/utm-recipes/) writes need version 0.5.0 or later: Debian, the shared Linux applications, `utm-cli build --base` and `utm-cli workspace` are new in it.
 
+**Version 0.7.0 checks an API by itself.** A recipe declares the request that shows an interface works, as `UTM_CHECK_<NAME>=/path` beside `UTM_VAR_<NAME>` in its `.env.example`; for the model servers of the catalog that is `UTM_CHECK_API=/models`. `start`, `status`, `restart` and `replace` ask that path and report the interface as verified on a 2xx answer, with nothing to type. The options `--check <interface>=<path>` and `--no-checks` are removed: a command that still carries one is refused as an unknown option, and a check that an earlier version kept with a VM is no longer read. For a recipe of your own, put the path into its `.env.example` instead. Earlier versions still run the same recipes: they make no such check and hand `UTM_CHECK_*` to the application as a setting it does not read. Use 0.7.0 or later to have the check.
+
 Or build it from this repository:
 
 ```sh

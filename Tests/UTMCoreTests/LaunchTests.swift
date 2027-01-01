@@ -552,12 +552,40 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         #expect(InterfaceProbe.webSocket(status: 502).state == .failing && InterfaceProbe.webSocket(status: 0).state == .unreachable)
         let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let interfaces = try recipe(.macos, env: "PORT=1\nUTM_VAR_API={PORT}/v1\nUTM_VAR_EVENTS=ws://{PORT}/events\nUTM_VAR_RAW=tcp://{PORT}\n", in: dir).app.interfaces(overrides: [:])
-        try InterfaceProbe.validate(checks: ["API": "/models"], interfaces: interfaces)
+        #expect(interfaces.allSatisfy { $0.check == nil })
         // One separator between the address and the check, whatever the declared path ends with.
         #expect(InterfaceProbe.checked("http://127.0.0.1:8080/", "/health") == "http://127.0.0.1:8080/health")
         #expect(InterfaceProbe.checked("http://127.0.0.1:8080/v1", "/models") == "http://127.0.0.1:8080/v1/models" && InterfaceProbe.checked("http://127.0.0.1:8080/v1/", "/models") == "http://127.0.0.1:8080/v1/models")
         #expect(InterfaceProbe.checked("http://127.0.0.1:8080/", nil) == "http://127.0.0.1:8080/")
-        for bad in [["OTHER": "/x"], ["API": "models"], ["API": "/a b"], ["EVENTS": "/x"], ["RAW": "/x"]] { #expect(Shared.kind { try InterfaceProbe.validate(checks: bad, interfaces: interfaces) } == .invalidInput, "\(bad)") }
+    }
+    @Test func aRecipeDeclaresTheCheckOfAnInterface() throws {
+        let dir = try Fixture.temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let base = "PORT=8080\nUTM_VAR_API={PORT}/v1\nUTM_VAR_UI=https://{PORT}/\nUTM_VAR_EVENTS=ws://{PORT}/events\nUTM_VAR_RAW=tcp://{PORT}\n"
+        // The check stands beside its interface, before or after it; the other interfaces have none.
+        for text in [base + "UTM_CHECK_API=/models\n", "UTM_CHECK_API=/models\n" + base] {
+            let app = try recipe(.macos, env: text, in: dir).app
+            #expect(try app.interfaceDeclarations().map(\.check) == ["/models", nil, nil, nil])
+            // The address a client gets is the interface's own, under an override of the port too; only the request goes to the check.
+            let moved = try #require(try app.interfaces(overrides: ["PORT": "8181"]).first)
+            #expect(moved.check == "/models" && moved.address(clientPort: 8181) == "http://127.0.0.1:8181/v1")
+            #expect(InterfaceProbe.checked(moved.address(clientPort: 8181), moved.check) == "http://127.0.0.1:8181/v1/models")
+            // Metadata: no setting, nothing for the workload, nothing a caller may give or mark.
+            #expect(try !app.workloadEnvironment(overrides: [:]).text.contains("UTM_CHECK_") && !app.workloadEnvironment(overrides: [:]).text.contains("UTM_VAR_"))
+            #expect(Shared.kind { _ = try LaunchInputs.prepare(application: app, overrides: [("UTM_CHECK_API", "/health")]) } == .invalidInput)
+            #expect(Shared.kind { _ = try LaunchInputs.prepare(application: app, file: [("UTM_CHECK_UI", "/")]) } == .invalidInput)
+            #expect(Shared.kind { _ = try LaunchInputs.prepare(application: app, secrets: ["UTM_CHECK_API"]) } == .invalidInput)
+        }
+        #expect(try recipe(.macos, env: base + "UTM_CHECK_UI=/index.html?x=1\n", in: dir).app.interfaces(overrides: [:]).map(\.check) == [nil, "/index.html?x=1", nil, nil])
+        // Refused: no such interface, an interface that is not HTTP(S), an empty path, a whole address, another host or port, a way out of the path, twice.
+        for bad in ["UTM_CHECK_OTHER=/x", "UTM_CHECK_EVENTS=/x", "UTM_CHECK_RAW=/x", "UTM_CHECK_API=", "UTM_CHECK_API=models", "UTM_CHECK_API=http://127.0.0.1:9/models", "UTM_CHECK_API=https://example.org/",
+                    "UTM_CHECK_API=//example.org/models", "UTM_CHECK_API=/a b", "UTM_CHECK_API=/@example.org", "UTM_CHECK_API=/../admin", "UTM_CHECK_API=/a/../../b", "UTM_CHECK_API=/x#y", "UTM_CHECK_API=/a\\b",
+                    "UTM_CHECK_API=/models\nUTM_CHECK_API=/health", "UTM_CHECK_=/x"] {
+            let app = try recipe(.macos, env: base + bad + "\n", in: dir).app
+            #expect(Shared.kind { _ = try app.interfaces(overrides: [:]) } == .invalidInput, "\(bad)")
+            #expect(Shared.kind { _ = try LaunchInputs.prepare(application: app) } == .invalidInput, "\(bad)")
+        }
+        // A comment declares nothing.
+        #expect(try recipe(.macos, env: base + "# UTM_CHECK_API=/models\n", in: dir).app.interfaces(overrides: [:]).allSatisfy { $0.check == nil })
     }
     @Test func eachInterfaceIsReportedOnItsOwn() throws {
         let w = try World()
@@ -571,25 +599,47 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         w.statuses = ["/v1": "404", "/": "415"]
         c = try w.s.m.connections("demo")
         #expect(c.map(\.state) == [.reachable, .reachable, .reachable] && c.allSatisfy { !$0.ready } && c[0].detail.contains("not verified") && c[1].detail.contains("415"))
-        // A check the caller names decides for its interface alone: partial availability is reported as such.
-        w.statuses = ["/v1/models": "200", "/": "415"]
-        c = try #require(try w.s.m.start("demo", waitSeconds: 5, checks: ["API": "/models"]).connections)
-        #expect(c.map(\.state) == [.verified, .reachable, .reachable] && c[0].detail.contains("/models"))
-        // A check under an address that ends with a slash asks one path, not `//props`.
-        w.statuses = ["/v1": "404", ":28080/props": "200", "/": "415"]
-        c = try #require(try w.s.m.start("demo", waitSeconds: 5, checks: ["UI": "/props"]).connections)
-        #expect(c.map(\.state) == [.reachable, .verified, .reachable] && w.asked.contains { $0.last?.hasSuffix(":28080/props") == true } && !w.asked.contains { $0.last?.contains("//props") == true })
-        w.statuses = ["/v1/models": "200", "/": "415"]
-        _ = try w.s.m.start("demo", waitSeconds: 5, checks: ["API": "/models"])
-        #expect(try w.s.m.load("demo").checks == ["API": "/models"] && w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
-        // The check is kept: a later look uses it, and a check that does not pass is a failure, not a doubt.
-        w.statuses = ["/v1/models": "404", "/": "200"]
-        #expect(try w.s.m.connections("demo").map(\.state) == [.failing, .verified, .reachable])
-        _ = try w.s.m.start("demo", waitSeconds: 5, checks: [:])
-        #expect(try w.s.m.load("demo").checks == nil)
-        #expect(Shared.kind { _ = try w.s.m.start("demo", waitSeconds: 5, checks: ["NONE": "/x"]) } == .invalidInput)
         w.listens = false
         #expect(try w.s.m.connections("demo").allSatisfy { $0.state == .unreachable && !$0.listening })
+    }
+    @Test func theCheckOfTheSelectedRecipeDecidesOnStartStatusAndRestart() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: Self.env + "UTM_CHECK_API=/models\nUTM_CHECK_UI=/props\n", in: w.dir))
+        // The API's own address answers 404 and the page's 415; the checks are what is asked, and they decide each for its interface.
+        w.statuses = ["/v1": "404", "/v1/models": "200", ":28080/props": "404", "/": "415"]
+        var c = try #require(try w.s.m.start("demo", waitSeconds: 5).connections)
+        #expect(c.map(\.state) == [.verified, .failing, .reachable] && c[0].detail.contains("/v1/models") && c[1].detail.contains("did not pass"))
+        // The client's address is the interface's own; one separator joins it to the check, whatever it ends with.
+        #expect(c[0].address == "http://127.0.0.1:28080/v1" && c[1].address == "http://127.0.0.1:28080/")
+        #expect(w.asked.contains { $0.last?.hasSuffix("/v1/models") == true } && w.asked.contains { $0.last?.hasSuffix(":28080/props") == true } && !w.asked.contains { $0.last?.contains("//props") == true })
+        // No request other than a plain GET of the check: no method, header or body of the recipe's.
+        #expect(!w.asked.contains { $0.contains("-X") || $0.contains("-H") || $0.contains("-d") })
+        // A later look and a restart ask the same, with nothing given by the caller.
+        w.statuses = ["/v1": "404", "/v1/models": "200", ":28080/props": "200", "/": "415"]
+        #expect(try w.s.m.connections("demo").map(\.state) == [.verified, .verified, .reachable])
+        c = try #require(try w.s.m.restart("demo", waitSeconds: 5).start.connections)
+        #expect(c.map(\.state) == [.verified, .verified, .reachable])
+        w.statuses = ["/v1": "200", "/v1/models": "404", ":28080/props": "200", "/": "200"]
+        #expect(try w.s.m.connections("demo").map(\.state) == [.failing, .verified, .reachable])
+    }
+    @Test func aCheckKeptByAnEarlierVersionIsReadAndNeverUsed() throws {
+        let w = try World()
+        try w.create("demo", try recipe(.macos, env: Self.env, in: w.dir))
+        _ = try w.s.m.start("demo", waitSeconds: 5)
+        // The record of an instance that was started with --check by an earlier version: it names a path for the API.
+        let file = w.s.m.directory("demo").appendingPathComponent("copy.json")
+        var record = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        record["checks"] = ["API": "/models", "GONE": "/x"]
+        try JSONSerialization.data(withJSONObject: record).write(to: file)
+        // It loads, and its recipe declares no check: the interface's own address is asked, not the kept path.
+        w.asked = []
+        w.statuses = ["/v1": "404", "/v1/models": "200", "/": "200"]
+        #expect(try w.s.m.load("demo").name == "demo")
+        #expect(try w.s.m.connections("demo").map(\.state) == [.reachable, .verified, .reachable])
+        #expect(!w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
+        let c = try #require(try w.s.m.restart("demo", waitSeconds: 5).start.connections)
+        #expect(c.map(\.state) == [.reachable, .verified, .reachable] && !w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
+
     }
     @Test func aWebSocketInterfaceIsVerifiedOnlyByTheHandshake() throws {
         let w = try World()
@@ -639,18 +689,22 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         // The API's own address answers 404, as an API base address does. Everything else works.
         w.statuses = ["/v1": "404"]
         do { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0); Issue.record("a replacement that was only reached was kept") }
-        catch let e as UTMError { #expect(e.message.contains("API is not verified") && e.message.contains("name a check") && e.message.contains("UI verified") && e.message.contains("runs again")) }
+        catch let e as UTMError { #expect(e.message.contains("API is not verified") && e.message.contains("declares no check") && e.message.contains("UI verified") && e.message.contains("runs again")) }
         #expect(w.s.vm.machines[old.id]?.status == "started" && w.s.vm.machines.count == 1 && !Files.exists(w.s.m.directory("next")) && !w.s.vm.deleted.contains(old.id))
-        // With the caller's check the same replacement is verified; a check that fails keeps the original, whatever else works.
+        // The replacement recipe declares the check, and it decides: one that fails keeps the original, whatever else works.
+        let checked = try recipe(.macos, env: Self.web + "UTM_CHECK_API=/models\n", in: w.dir, name: "demo-checked")
         w.statuses = ["/v1": "404", "/v1/models": "500"]
-        #expect(Shared.kind { _ = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: r.folder, checks: ["API": "/models"], readySeconds: 0) } == .guest)
+        #expect(Shared.kind { _ = try w.s.m.replace("demo", plan: try w.plan("next", checked.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: checked.folder, readySeconds: 0) } == .guest)
         #expect(w.s.vm.machines[old.id]?.status == "started" && !Files.exists(w.s.m.directory("next")))
         w.statuses = ["/v1": "404", "/v1/models": "200"]
-        let done = try w.s.m.replace("demo", plan: try w.plan("next", r.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: r.folder, checks: ["API": "/models"], readySeconds: 0)
+        let done = try w.s.m.replace("demo", plan: try w.plan("next", checked.app, ["PORT": "28092"]), base: w.s.base, applicationFolder: checked.folder, readySeconds: 0)
         #expect(done.removed == "demo" && done.start.connections?.allSatisfy(\.ready) == true && w.s.vm.deleted.last == old.id)
-        // The check stays with the new instance, and goes over to the next replacement by itself.
-        #expect(try w.s.m.load("next").checks == ["API": "/models"])
-        #expect(try w.s.m.replace("next", plan: try w.plan("third", r.app, ["PORT": "28093"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0).removed == "next")
+        // The client's address follows the port override; the check went to the same port.
+        #expect(done.start.connections?.first?.address?.hasSuffix("/v1") == true && w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
+        // The check is the new recipe's own: a replacement by the recipe without one has nothing to verify its API by and is not kept.
+        do { _ = try w.s.m.replace("next", plan: try w.plan("third", r.app, ["PORT": "28093"]), base: w.s.base, applicationFolder: r.folder, readySeconds: 0); Issue.record("the old instance's check went over to another recipe") }
+        catch let e as UTMError { #expect(e.message.contains("declares no check")) }
+        #expect(try w.s.m.replace("next", plan: try w.plan("third", checked.app, ["PORT": "28093"]), base: w.s.base, applicationFolder: checked.folder, readySeconds: 0).removed == "next")
     }
     @Test func aPlanThatCannotBeVerifiedAndAnInstanceWithAttachedDataAreRefusedBeforeAnythingIsMade() throws {
         let w = try World()

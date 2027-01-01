@@ -140,22 +140,8 @@ func portArguments(_ a: Arguments) throws -> [Int: Int]? {
     }
     return out
 }
-/// `NAME=PATH` pairs: for an interface, a path under its address that answers 2xx only when the interface works.
-/// Nil when none was given.
-func checkArguments(_ a: Arguments) throws -> [String: String]? {
-    let pairs = a.all("check")
-    guard !pairs.isEmpty else { return nil }
-    var out: [String: String] = [:]
-    for p in pairs {
-        guard let eq = p.firstIndex(of: "="), eq != p.startIndex else { throw UTMError("--check takes <interface>=<path>, for example API=/models: \(p)", code: 2) }
-        let name = String(p[..<eq]), path = String(p[p.index(after: eq)...])
-        if let before = out[name], before != path { throw UTMError("--check was given twice for \(name); give it once", code: 2) }
-        out[name] = path
-    }
-    return out
-}
 /// What a start came to for the exit status: an autostarted application with an interface that was not reached,
-/// that failed, or whose check did not pass.
+/// that failed, or whose check, as its recipe declares it, did not pass.
 func startFailed(_ connections: [Connection]?, autostart: Bool) -> Bool { autostart && connections?.contains(where: { !$0.reached }) == true }
 /// What the user is told before an instance with an application is made: the effective public overrides, what
 /// is known about the pair, and what becomes of its data.
@@ -186,7 +172,7 @@ func showConnections(_ name: String, _ connections: [Connection]?, guide: String
     for c in connections { say("  \(c.name.padding(toLength: 10, withPad: " ", startingAt: 0)) \(c.address ?? "no address")  \(interfaceWord(c)): \(c.detail)") }
     let bad = connections.filter { !$0.reached }.map(\.name), unverified = connections.filter { $0.state == .reachable }.map(\.name)
     if !bad.isEmpty { say("\(name): \(bad.joined(separator: ", ")) not ready. The VM and SSH stay up: utm-cli status \(name) shows the state again, utm-cli ssh \(name) opens a shell in the guest, utm-cli start \(name) reopens missing forwards") }
-    if !unverified.isEmpty { say("\(name): \(unverified.joined(separator: ", ")) reached on this Mac, but not seen to work: an answer from the address alone does not show it. Make the guide's first request\(guide == nil ? "" : " (below)"), or let start verify it with --check <interface>=<path>") }
+    if !unverified.isEmpty { say("\(name): \(unverified.joined(separator: ", ")) reached on this Mac, but not seen to work: an answer from the address alone does not show it. The recipe declares no check for \(unverified.count == 1 ? "it" : "them"): make the guide's first request\(guide == nil ? "" : " (below)")") }
     if bad.isEmpty, unverified.isEmpty { say("\(name): every interface is verified on this Mac.") }
     if bad.isEmpty { say("The addresses are on this Mac's loopback only; they stay until: utm-cli stop \(name)") }
     if let guide { say("guide: \(guide)") }
@@ -248,9 +234,9 @@ func createCommand(_ argv: [String]) throws {
 /// `replace <name> --as <new name>`: a new VM with other settings or another recipe revision, in place of an
 /// existing one. Whatever is not named stays: the base, the resources, the recipe and the settings it accepts.
 func replaceCommand(_ argv: [String]) throws {
-    let usage = "replace <name> --as <new name> [--app <application>/<revision> | --app-dir <folder>] \(launchUsage) [--unset KEY]... [--no-autostart | --autostart] [--cpu-cores <n>] [--memory-mib <n>] [--check <interface>=<path>]... [--ready-seconds <n>] [--show] [--json]"
+    let usage = "replace <name> --as <new name> [--app <application>/<revision> | --app-dir <folder>] \(launchUsage) [--unset KEY]... [--no-autostart | --autostart] [--cpu-cores <n>] [--memory-mib <n>] [--ready-seconds <n>] [--show] [--json]"
     let a = try Arguments(argv, options: catalogOptions.union(launchOptions).union(["as", "app", "app-dir", "cpu-cores", "memory-mib", "ready-seconds"]),
-                          flags: ["no-autostart", "autostart", "show", "json"], repeated: launchRepeated.union(["unset", "check"]))
+                          flags: ["no-autostart", "autostart", "show", "json"], repeated: launchRepeated.union(["unset"]))
     let old = try one(a, usage), name = try a.required("as")
     guard a.value("app") == nil || a.value("app-dir") == nil else { throw UTMError("give --app or --app-dir, not both", code: 2) }
     guard !(a.flag("no-autostart") && a.flag("autostart")) else { throw UTMError("give --autostart or --no-autostart, not both", code: 2) }
@@ -304,7 +290,7 @@ func replaceCommand(_ argv: [String]) throws {
         o.publicKey = URL(fileURLWithPath: supplied)
         say("\(name) takes the same SSH public key as \(old): \(supplied)")
     }
-    let r = try s.copies.replace(old, plan: plan, base: base, applicationFolder: applicationFolder, options: o, show: a.flag("show"), checks: try checkArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
+    let r = try s.copies.replace(old, plan: plan, base: base, applicationFolder: applicationFolder, options: o, show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
     if a.flag("json") { try printJSON(r.start); return }
     say("\(name) replaces \(r.removed): ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s; \(r.removed) was removed after \(name) was verified")
     showConnections(name, r.start.connections, guide: guide)
@@ -316,8 +302,8 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
     let s = Session()
     switch verb {
     case "start":
-        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "auto-ports", "no-checks", "json"], repeated: ["port", "check"])
-        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--auto-ports] [--check <interface>=<path>]... [--no-checks] [--ready-seconds <n>] [--show] [--no-app] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["show", "no-app", "auto-ports", "json"], repeated: ["port"])
+        let name = try one(a, "start <name> [--port <guest port>=<port on this Mac>]... [--auto-ports] [--ready-seconds <n>] [--show] [--no-app] [--json]")
         try requireUTM()
         var ports = try portArguments(a)
         if a.flag("auto-ports") {
@@ -325,12 +311,7 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
             ports = [:]         // no port is fixed any more
         }
         if ports != nil, a.flag("no-app") { throw UTMError("--port and --auto-ports choose the ports of the application's forwards; with --no-app none is opened", code: 2) }
-        var checks = try checkArguments(a)
-        if a.flag("no-checks") {
-            guard checks == nil else { throw UTMError("give --check or --no-checks, not both", code: 2) }
-            checks = [:]        // no check is kept any more
-        }
-        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: ports, checks: checks, readySeconds: try a.number("ready-seconds") ?? 900)
+        let r = try s.copies.start(name, show: a.flag("show"), application: !a.flag("no-app"), ports: ports, readySeconds: try a.number("ready-seconds") ?? 900)
         // The exit status says the same with and without --json: an autostarted application with an interface that was not reached, failed, or did not pass its check is a failure.
         let unready = startFailed(r.connections, autostart: try s.copies.load(name).plan?.startsAtBoot == true)
         if a.flag("json") { try printJSON(r); if unready { exit(1) }; return }
@@ -348,10 +329,10 @@ func instanceCommand(_ verb: String, _ argv: [String]) throws {
         if a.flag("json") { try printJSON(["outcome": how.description, "graceful": how.graceful ? "true" : "false"]); return }
         say("\(name): \(how.description)")
     case "restart":
-        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["force", "show", "json"], repeated: ["check"])
-        let name = try one(a, "restart <name> [--force] [--show] [--check <interface>=<path>]... [--ready-seconds <n>] [--json]")
+        let a = try Arguments(argv, options: ["ready-seconds"], flags: ["force", "show", "json"])
+        let name = try one(a, "restart <name> [--force] [--show] [--ready-seconds <n>] [--json]")
         try requireUTM()
-        let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"), checks: try checkArguments(a), readySeconds: try a.number("ready-seconds") ?? 900)
+        let r = try s.copies.restart(name, allowForce: a.flag("force"), show: a.flag("show"), readySeconds: try a.number("ready-seconds") ?? 900)
         let unready = startFailed(r.start.connections, autostart: try s.copies.load(name).plan?.startsAtBoot == true)
         if a.flag("json") { try printJSON(r.start); if unready { exit(1) }; return }
         say("\(name): \(r.stop.description); started again and ready for SSH at \(r.start.address):\(r.start.port) after \(r.start.seconds) s")
