@@ -21,7 +21,7 @@ Instances
       --base <base>            a base of the catalog, e.g. ubuntu-26.04-arm64-r1 or debian-13-arm64-r1 (downloaded
                                and verified) or macos-27-arm64-r1 (the one built on this Mac); or the path of a
                                local bundle, which needs no catalog
-      --app <app>/<revision>   an application of the catalog, e.g. llama.cpp/b13499-r1; without it, a bare guest.
+      --app <app>/<revision>   an application of the catalog, e.g. llama.cpp/b13499-r2; without it, a bare guest.
                                Ubuntu and Debian share the Linux applications
       --app-dir <folder>       an application folder of your own: compose.yaml for Linux, mise.toml for macOS
       --env KEY=VALUE          override one setting of the application; every other keeps the recipe's default.
