@@ -3,15 +3,34 @@ import Foundation
 /// One interface an application offers to clients, as its `.env.example` declares it:
 /// `UTM_VAR_<NAME>={PORT_VARIABLE}/path`, with an optional scheme in front, or `tcp://{PORT_VARIABLE}`.
 /// The declaration is metadata: it is never a setting and never reaches the workload.
+///
+/// An HTTP or HTTPS interface may have one check beside it, `UTM_CHECK_<NAME>=/path`: a path under the
+/// interface's address that answers 2xx only when the interface works. It is metadata too.
 public struct InterfaceDeclaration: Codable, Equatable {
     public static let prefix = "UTM_VAR_"
+    public static let checkPrefix = "UTM_CHECK_"
     public static let schemes = ["http", "https", "ws", "wss", "tcp"]
     public let name: String             // API for UTM_VAR_API
     public let scheme: String           // http when the declaration names none
     public let portVariable: String     // the setting that holds the guest port
     public let path: String             // "/v1", "/" or "" (always "" for tcp)
+    public var check: String? = nil     // "/models" for UTM_CHECK_API=/models; nil when the recipe declares none
 
-    public static func isMetadata(_ key: String) -> Bool { key.hasPrefix(prefix) }
+    public static func isMetadata(_ key: String) -> Bool { key.hasPrefix(prefix) || key.hasPrefix(checkPrefix) }
+
+    /// Refuses a check that is not a path under the interface's own address. The request goes to the address the
+    /// interface has and nowhere else: no scheme, no host, no port and no way out of the path.
+    public static func validate(check path: String, key: String) throws {
+        guard !path.isEmpty else { throw UTMError(.invalidInput, "\(key) is empty; a check is a path that starts with /, such as /models") }
+        guard !path.contains("://") else { throw UTMError(.invalidInput, "\(key) is a whole address; a check is a path under the interface's own address and cannot name another") }
+        guard path.hasPrefix("/"), !path.hasPrefix("//") else { throw UTMError(.invalidInput, "\(key) must be a path that starts with one /; it is added to the interface's own address") }
+        guard !path.contains(where: { $0.isWhitespace || $0 == "\\" || $0 == "@" || $0 == "#" }), !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+            throw UTMError(.invalidInput, "\(key) holds a character a check path cannot have (a space, \\, @ or #)")
+        }
+        guard !path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0].split(separator: "/").contains("..") else {
+            throw UTMError(.invalidInput, "\(key) leaves the interface's path with ..; a check is a path under the interface's address")
+        }
+    }
 
     /// Reads one declaration. Anything that is not exactly the documented form is refused with what was found.
     public init(key: String, value: String) throws {
@@ -39,11 +58,35 @@ public struct InterfaceDeclaration: Codable, Equatable {
     }
 
     /// The declarations of an environment file, in its order. Comments are never read.
-    public static func all(in defaults: EnvFile) throws -> [InterfaceDeclaration] {
+    ///
+    /// `stored` reads the recipe an existing instance was made from. Such a recipe was accepted by the version that
+    /// made the instance, which knew no checks and took a `UTM_CHECK_*` line as an ordinary default. A line there
+    /// that is no valid check of a declared interface is therefore left out, not refused: the instance keeps
+    /// starting, and its interface is asked at its own address. A recipe read for a new instance is held to the rule.
+    public static func all(in defaults: EnvFile, stored: Bool = false) throws -> [InterfaceDeclaration] {
         var out: [InterfaceDeclaration] = []
-        for e in defaults.entries where isMetadata(e.key) {
+        for e in defaults.entries where e.key.hasPrefix(prefix) {
             guard !out.contains(where: { $0.name == String(e.key.dropFirst(prefix.count)) }) else { throw UTMError(.invalidInput, "\(e.key) is declared twice") }
             out.append(try InterfaceDeclaration(key: e.key, value: e.value))
+        }
+        // The checks, wherever in the file they stand: each belongs to one declared HTTP or HTTPS interface.
+        var seen: Set<String> = []
+        for e in defaults.entries where e.key.hasPrefix(checkPrefix) {
+            do {
+                let name = String(e.key.dropFirst(checkPrefix.count))
+                guard seen.insert(name).inserted else { throw UTMError(.invalidInput, "\(e.key) is declared twice") }
+                guard let at = out.firstIndex(where: { $0.name == name }) else {
+                    throw UTMError(.invalidInput, "\(e.key) is a check of the interface \(name), which the file does not declare with \(prefix)\(name)")
+                }
+                guard out[at].scheme == "http" || out[at].scheme == "https" else { throw UTMError(.invalidInput, "\(e.key): a check is an HTTP request; the interface \(name) is \(out[at].scheme)") }
+                // The check is added to the interface's path as it is written. After a query or a fragment it would
+                // be part of that and not a path: the request would never reach the check.
+                guard !out[at].path.contains("?"), !out[at].path.contains("#") else {
+                    throw UTMError(.invalidInput, "\(e.key): the address of the interface \(name) ends in a query or a fragment, and a check cannot be added to that; declare the interface with a plain path")
+                }
+                try validate(check: e.value, key: e.key)
+                out[at].check = e.value
+            } catch { if !stored { throw error } }
         }
         return out
     }
@@ -53,19 +96,20 @@ public struct InterfaceDeclaration: Codable, Equatable {
 public struct Interface: Codable, Equatable {
     public let name: String, scheme: String, path: String
     public let guestPort: Int
+    public var check: String? = nil     // the recipe's check of this interface: a path under its address
     /// The address a client uses, built from the port that is actually forwarded on the client.
     public func address(clientPort: Int) -> String { "\(scheme)://127.0.0.1:\(clientPort)\(path)" }
 }
 
 public extension ApplicationRecipe {
     /// The interfaces the recipe declares, or none.
-    func interfaceDeclarations() throws -> [InterfaceDeclaration] { try defaultsFile.map(InterfaceDeclaration.all(in:)) ?? [] }
+    func interfaceDeclarations(stored: Bool = false) throws -> [InterfaceDeclaration] { try defaultsFile.map { try InterfaceDeclaration.all(in: $0, stored: stored) } ?? [] }
 
     /// The declared interfaces with their guest ports under these overrides. A declaration whose port variable
     /// has no value, or a value that is not a port, is an error: an address is never guessed.
-    func interfaces(overrides: [String: String]) throws -> [Interface] {
+    func interfaces(overrides: [String: String], stored: Bool = false) throws -> [Interface] {
         let effective = try environment(overrides: overrides)
-        return try interfaceDeclarations().map { d in
+        return try interfaceDeclarations(stored: stored).map { d in
             guard let raw = effective.value(d.portVariable) else {
                 throw UTMError(.invalidInput, "\(id): the interface \(d.name) refers to {\(d.portVariable)}, which .env.example does not set")
             }
@@ -73,7 +117,7 @@ public extension ApplicationRecipe {
                 // The value is not repeated.
                 throw UTMError(.invalidInput, "\(id): the value of \(d.portVariable) is not a port (1 to 65535), so the interface \(d.name) has no address", code: 2)
             }
-            return Interface(name: d.name, scheme: d.scheme, path: d.path, guestPort: port)
+            return Interface(name: d.name, scheme: d.scheme, path: d.path, guestPort: port, check: d.check)
         }
     }
     /// The environment file the workload gets: the effective settings without the interface metadata, and
@@ -120,7 +164,7 @@ public struct LaunchInputs: Equatable {
     public static func refuseMalformedSecrets(_ secrets: [String]) throws {
         for (index, marker) in secrets.enumerated() {
             guard !EnvFile.validKey(marker) else {
-                guard !InterfaceDeclaration.isMetadata(marker) else { throw UTMError(.invalidInput, "\(marker) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and is no secret", code: 2) }
+                guard !InterfaceDeclaration.isMetadata(marker) else { throw UTMError(.invalidInput, "\(marker) is reserved: \(InterfaceDeclaration.prefix)* and \(InterfaceDeclaration.checkPrefix)* describe the recipe's interfaces and are no secrets", code: 2) }
                 continue
             }
             let which = secrets.count == 1 ? "the secret marker" : "secret marker \(index + 1) of \(secrets.count)"
@@ -146,7 +190,9 @@ public struct LaunchInputs: Equatable {
         for e in file + overrides {
             guard EnvFile.validKey(e.key) else { throw UTMError(.invalidInput, "\(e.key) is not a variable name", code: 2) }
             guard !InterfaceDeclaration.isMetadata(e.key) else {
-                throw UTMError(.invalidInput, "\(e.key) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and cannot be overridden. Change the port setting it refers to instead", code: 2)
+                throw UTMError(.invalidInput, e.key.hasPrefix(InterfaceDeclaration.checkPrefix)
+                    ? "\(e.key) is reserved: \(InterfaceDeclaration.checkPrefix)* is the recipe's own check of an interface and cannot be set or overridden"
+                    : "\(e.key) is reserved: \(InterfaceDeclaration.prefix)* describes the recipe's interfaces and cannot be overridden. Change the port setting it refers to instead", code: 2)
             }
             settings[e.key] = e.value
         }
@@ -160,10 +206,15 @@ public struct LaunchInputs: Equatable {
 public extension LaunchPlan {
     /// The overrides in effect. A plan holds no value for a marked name; one read from a record of an earlier
     /// version that did is left out here, so it is neither shown nor handed to a guest nor carried further.
-    var publicSettings: [String: String] { settings.filter { !(secrets ?? []).contains($0.key) } }
+    /// The same holds for a name that became metadata after the instance was made: an earlier version took
+    /// `UTM_CHECK_*` as a variable of the user's own. It is no setting now and never becomes a check.
+    var publicSettings: [String: String] { settings.filter { !(secrets ?? []).contains($0.key) && !InterfaceDeclaration.isMetadata($0.key) } }
     /// The same overrides as command arguments, in a stable order.
     var publicArguments: [String] { publicSettings.sorted { $0.key < $1.key }.flatMap { ["--env", "\($0.key)=\($0.value)"] } }
-    func interfaces() throws -> [Interface] { try application?.interfaces(overrides: publicSettings) ?? [] }
+    /// The interfaces of the plan's own recipe, as an instance made from it has them. A plan is made only from a
+    /// recipe that was read by the rule (`Planner.plan`, `LaunchInputs.prepare`); one kept with an earlier instance
+    /// is read as that instance's.
+    func interfaces() throws -> [Interface] { try application?.interfaces(overrides: publicSettings, stored: true) ?? [] }
 }
 
 /// Whether an application can run on a base, decided before anything is created, and what is known about the
@@ -274,7 +325,7 @@ public struct PortForward: Codable, Equatable {
 public struct Connection: Codable, Equatable {
     public enum State: String, Codable {
         case unreachable    // no forward, nothing listening, or no response
-        case failing        // it responded and the response is a failure: a server error, or the caller's check did not pass
+        case failing        // it responded and the response is a failure: a server error, or the recipe's check did not pass
         case reachable      // it was reached; nothing shows that it works
         case verified       // a request that succeeds only on a working interface succeeded
     }
@@ -292,33 +343,24 @@ public struct Connection: Codable, Equatable {
 }
 
 /// What one request to an interface showed. This program knows no application: it asks the declared address, or
-/// a path under it that the caller names, and reads only the status.
+/// the path under it that the recipe declares as its check, and reads only the status.
 public enum InterfaceProbe {
-    /// A caller's check: a path under an interface's address that answers 2xx only when the interface works.
-    public static func validate(checks: [String: String], interfaces: [Interface]) throws {
-        for (name, path) in checks.sorted(by: { $0.key < $1.key }) {
-            guard let i = interfaces.first(where: { $0.name == name }) else {
-                throw UTMError(.invalidInput, "a check was given for \(name), which is no interface of this application; it has \(interfaces.isEmpty ? "none" : interfaces.map(\.name).joined(separator: ", "))", code: 2)
-            }
-            guard i.scheme == "http" || i.scheme == "https" else { throw UTMError(.invalidInput, "a check is an HTTP request; the interface \(name) is \(i.scheme)", code: 2) }
-            guard path.hasPrefix("/"), !path.contains(where: { $0.isWhitespace }) else { throw UTMError(.invalidInput, "the check of \(name) is a path that starts with /, added to the interface's address: \(path)", code: 2) }
-        }
-    }
-    /// The address a check asks: the interface's address and the path, joined by one separator.
+    /// The address a check asks: the interface's address and the path, joined by one separator. The address a
+    /// client is given stays the interface's own.
     public static func checked(_ address: String, _ check: String?) -> String {
         guard let check else { return address }
         return (address.hasSuffix("/") ? String(address.dropLast()) : address) + check
     }
-    /// The state an HTTP status stands for. `check` is the caller's path, when the request was the caller's.
+    /// The state an HTTP status stands for. `check` is the recipe's path, when the request went to it.
     public static func http(status: Int, path: String, check: String?) -> (state: Connection.State, detail: String) {
-        let at = check.map { "the check \($0)" } ?? "\(path.isEmpty ? "/" : path)"
+        let at = check.map { "the recipe's check \(path)\($0)" } ?? "\(path.isEmpty ? "/" : path)"
         switch status {
         case 200..<300: return (.verified, "answers (HTTP \(status) at \(at))")
         case 0: return (.unreachable, "listens, but gave no response within 8 s")
         case 500...: return (.failing, "responded with a failure (HTTP \(status) at \(at)); it may still be loading")
         default:
             if check != nil { return (.failing, "the check did not pass (HTTP \(status) at \(at))") }
-            return (.reachable, "not verified: HTTP \(status) at \(at) is no working answer, and this program cannot tell a wrong route from an address that takes no plain request. Make the guide's first request, or name a path that answers only when it works with --check")
+            return (.reachable, "not verified: HTTP \(status) at \(at) is no working answer, and this program cannot tell a wrong route from an address that takes no plain request. Make the guide's first request")
         }
     }
     /// The state the answer to a WebSocket handshake stands for: only the switch of protocols is a working answer.

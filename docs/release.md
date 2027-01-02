@@ -27,6 +27,8 @@ program was built from, so it is always the notice of the pinned revision.
   [utm-recipes](https://github.com/romancone/utm-recipes) that this version was tested with, in the layout this
   version reads. A program released with another commit there cannot list or use the catalog without
   `--catalog-commit`.
+- The release commit changes three lines and nothing else: `BuilderIdentity.version`, `Published.catalogCommit`, and
+  the version in the install commands of `README.md` (`V=`).
 
 ## Steps
 

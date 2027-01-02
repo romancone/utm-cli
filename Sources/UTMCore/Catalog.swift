@@ -69,8 +69,8 @@ public struct ApplicationRecipe: Codable, Equatable {
     public static let maximumFiles = 3
     public let os: Platform
     public let name: String             // llama.cpp
-    public let revision: String?        // b13499-r1; nil for a folder outside a catalog
-    public let catalogPath: String?     // apps/linux/llama.cpp/b13499-r1
+    public let revision: String?        // b13499-r2; nil for a folder outside a catalog
+    public let catalogPath: String?     // apps/linux/llama.cpp/b13499-r2
     public let catalogCommit: String?
     public let files: [File]            // sorted by name
     public let defaults: String?        // the text of .env.example

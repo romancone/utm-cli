@@ -2,6 +2,8 @@
 
 Build, run and remotely access AI virtual machines on your Mac.
 
+**Start here.** [Run VMs locally](#6-run-vms-locally) takes you from the installed program to a model that answers in a VM, in four commands.
+
 **What works today.** The local commands: build or download a base, create Ubuntu, Debian and macOS VMs from it, start, stop, restart, inspect, benchmark and remove them, and switch JupyterLab on and off in them ([section 6](#6-run-vms-locally)); the same logic as a Swift library ([section 7](#7-use-the-library)); and remote access for one person per VM through `utm-cli access` ([section 3](#3-share-a-vm-with-one-person)).
 
 ## 1. Project and licensing
@@ -98,6 +100,10 @@ utm-cli version
 
 The commands that the [recipe catalog](https://romancone.github.io/utm-recipes/) writes need version 0.5.0 or later: Debian, the shared Linux applications, `utm-cli build --base` and `utm-cli workspace` are new in it.
 
+**Version 0.7.0 checks an API by itself.** A recipe declares the request that shows an interface works, as `UTM_CHECK_<NAME>=/path` beside `UTM_VAR_<NAME>` in its `.env.example`; for the model servers of the catalog that is `UTM_CHECK_API=/models`. `start`, `status`, `restart` and `replace` ask that path and report the interface as verified on a 2xx answer, with nothing to type. The options `--check <interface>=<path>` and `--no-checks` are removed: a command that still carries one is refused as an unknown option, and a check that an earlier version kept with a VM is no longer read. For a recipe of your own, put the path into its `.env.example` instead. Earlier versions still run the same recipes: they make no such check and hand `UTM_CHECK_*` to the application as a setting it does not read. Use 0.7.0 or later to have the check. The check comes from the recipe, so it also needs a catalog commit whose recipes declare it: the default catalog of the released 0.7.0 does, and a program built from this repository before that release reads an earlier catalog unless `--catalog-commit` names a newer one.
+
+A VM that an earlier version started keeps working. Its environment file in the VM still holds the `UTM_CHECK_*` line that the earlier version wrote there, so `status` of 0.7.0 says once that the settings changed and the guest has not taken them yet: `utm-cli start <name>` or `restart` hands the application over again, without that line, and nothing else changes.
+
 Or build it from this repository:
 
 ```sh
@@ -114,12 +120,18 @@ mkdir -p ~/bin && cp "$B/release/utm-cli" ~/bin/
 
 ```sh
 utm-cli catalog list
-utm-cli create lab --base ubuntu-26.04-arm64-r1
-utm-cli start lab
-utm-cli status lab
-utm-cli ssh lab
-utm-cli workspace lab web
+utm-cli build --base debian-13-arm64-r1 --output ~/utm-data/images/debian-13-arm64/r1
+utm-cli create llama --base ~/utm-data/images/debian-13-arm64/r1/debian-13-arm64-r1.utm --app llama.cpp/b13499-r2
+utm-cli start llama
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}],"max_tokens":800}'
+utm-cli status llama
+utm-cli ssh llama
+utm-cli workspace llama web
 ```
+
+That is a Debian VM with llama.cpp on the GPU of the Mac: `build` makes the base once (it needs `qemu-img`, for example `brew install qemu`), `start` lets llama.cpp download a small public model in the VM and prints the address of its API on this Mac, and the request returns the model's answer as JSON. Use the address that `start` printed if it is not port 8080. Leave `--app` out for a plain VM.
+
 
 `create` takes an exact base and, if you want one, an exact application from the [utm-recipes](https://github.com/romancone/utm-recipes) catalog, or local folders with no catalog at all. A published Linux base is downloaded once and verified before it is unpacked, or you build it on this Mac and name its bundle; a macOS base is the one you built on this Mac. Ubuntu and Debian share the Linux applications. Every VM is a copy with its own identity, SSH key and disk, and its owner is an administrator in it: the account `vmuser` in every new VM. `workspace <name> web` switches JupyterLab on in the VM and brings it to this Mac's loopback address through SSH; `workspace <name> cli` switches it off again. `stop` asks the guest to shut down and cuts the power only with `--force`. `status` reports power, connectivity, SSH, storage, service, acceleration and benchmark separately. `bench` measures a request you declare and records the GPU's load. No command knows a particular application or model. See [the walkthrough](docs/walkthrough.md).
 

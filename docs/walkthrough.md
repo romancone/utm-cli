@@ -41,36 +41,42 @@ It prints the bases and applications of the [recipe catalog](https://github.com/
 ```text
 ubuntu
   base         ubuntu-26.04-arm64-r1    published archive, downloaded and verified, or built on this Mac
-  application  llama.cpp/b13499-r1    settings: LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
+  application  llama.cpp/b13499-r2    settings: COMPOSE_PROFILES, MODEL_URL, LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
+  application  stable-diffusion/5.3.1-r1    settings: MODEL_URL, MODEL_FILE, MODEL_SHA256, STEPS, PORT, LOG_LEVEL
 
 debian
   base         debian-13-arm64-r1    published archive, downloaded and verified, or built on this Mac
-  application  llama.cpp/b13499-r1    settings: LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
+  application  llama.cpp/b13499-r2    settings: COMPOSE_PROFILES, MODEL_URL, LLAMA_MODEL, MODELS_DIR, CONTEXT_SIZE, LLAMA_PORT, LOG_VERBOSITY
+  application  stable-diffusion/5.3.1-r1    settings: MODEL_URL, MODEL_FILE, MODEL_SHA256, STEPS, PORT, LOG_LEVEL
 
 macos
   base         macos-27-arm64-r1    built on this Mac from Apple's restore image
-  application  llama.cpp/b13526-r1    settings: MODEL_PATH, CONTEXT_SIZE, PORT, METAL_SHIM, LOG_VERBOSITY
-  application  mlx-lm/0.32.2-r1    settings: MODEL_PATH, PORT, METAL_SHIM
+  application  comfyui/0.50.0-r1    settings: MODEL_URL, PORT
+  application  llama.cpp/b13526-r2    settings: MODEL_URL, MODEL_PATH, CONTEXT_SIZE, PORT, METAL_SHIM, LOG_VERBOSITY
+  application  mlx-lm/0.32.2-r2    settings: MODEL, MODEL_PATH, PORT, METAL_SHIM
+  application  pytorch/2.16.0-r1    settings: none declared
 ```
 
-Ubuntu and Debian share the Linux applications, so the same application is listed for both. `--os ubuntu`, `--os debian` or `--os macos` lists one guest. The catalog is read at the commit this version was tested with. `--catalog-commit <sha>` reads another published commit and `--catalog <folder>` a local checkout.
+The list shows every revision the catalog holds at that commit; it may be longer than this one. Ubuntu and Debian share the Linux applications, so the same application is listed for both. `--os ubuntu`, `--os debian` or `--os macos` lists one guest. The catalog is read at the commit this version was tested with. `--catalog-commit <sha>` reads another published commit and `--catalog <folder>` a local checkout.
 
 ## 3. An Ubuntu or Debian VM
 
-The two Linux guests work the same way. The examples use Ubuntu; for Debian the base is `debian-13-arm64-r1`.
+The two Linux guests work the same way. Build the base on your Mac once and name its bundle; the examples use Debian, and for Ubuntu the base is `ubuntu-26.04-arm64-r1`.
 
 ```bash
-utm-cli create lab --base ubuntu-26.04-arm64-r1
+utm-cli build --base debian-13-arm64-r1 --output ~/utm-data/images/debian-13-arm64/r1
+utm-cli create lab --base ~/utm-data/images/debian-13-arm64/r1/debian-13-arm64-r1.utm
 utm-cli start lab
 utm-cli ssh lab
 ```
 
-`create` looks for a published release of exactly that base. It downloads the archive once, compares it with its manifest and the catalog's pins before it unpacks anything, and keeps the unpacked base read-only in `~/utm-data/images/`. Later VMs are made from that base without a download. If there is no such release, or its files do not match the catalog's pins, nothing else stands in. Build the base on your Mac instead and name its bundle:
+The catalog offers a download for Debian only, and only while a published release matches the Debian recipe exactly. With the base's id in place of a bundle, `create` looks for that release:
 
 ```bash
-utm-cli build --base ubuntu-26.04-arm64-r1 --output ~/utm-data/images/ubuntu-26.04-arm64/r1
-utm-cli create lab --base ~/utm-data/images/ubuntu-26.04-arm64/r1/ubuntu-26.04-arm64-r1.utm
+utm-cli create lab --base debian-13-arm64-r1
 ```
+
+It downloads the archive once, compares it with its manifest and the catalog's pins before it unpacks anything, and keeps the unpacked base read-only in `~/utm-data/images/`. Later VMs are made from that base without a download. If there is no such release, or its files do not match the catalog's pins, nothing else stands in and `create` says so: use your own build.
 
 `build --base` reads the official source image, its build and digest and the build document from the catalog, verifies the image before anything boots, and writes a sealed bundle, an archive and its records. [The Linux image builder](linux-image-builder.md) has the details and the form with explicit values.
 
@@ -81,7 +87,7 @@ You are `vmuser` in the VM, with `sudo` without a password and Docker. SSH takes
 Choose the resources when you create a VM; the base stays as it is:
 
 ```bash
-utm-cli create small --base ubuntu-26.04-arm64-r1 --cpu-cores 2 --memory-mib 4096
+utm-cli create small --base debian-13-arm64-r1 --cpu-cores 2 --memory-mib 4096
 ```
 
 A Linux VM's first boot installs no updates. `--package-update` refreshes the package index and `--package-upgrade` installs pending upgrades; each is its own switch.
@@ -131,63 +137,69 @@ Add `--json` to `create`, `start`, `stop`, `status`, `list` or `bench` to get th
 
 ## 6. An application
 
-An application is chosen when the VM is created. This example is llama.cpp; the CLI knows nothing about it beyond its recipe folder. Bring your own GGUF model: nothing downloads one.
+An application is chosen when the VM is created. This example is llama.cpp; the CLI knows nothing about it beyond its recipe folder. The recipe needs no model from you: with its defaults llama.cpp downloads a small public model (1.3 GB) in the VM on first start.
 
 **Ubuntu or Debian**
 
 ```bash
-utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r1 --env LLAMA_MODEL=/models/model.gguf
-utm-cli start llama --no-app
-utm-cli ssh llama 'sudo install -d -o vmuser -g vmuser /srv/models'
-utm-cli put llama ~/Downloads/model.gguf /srv/models/model.gguf
+utm-cli create llama --base debian-13-arm64-r1 --app llama.cpp/b13499-r2
 utm-cli start llama
-utm-cli status llama --service-url http://127.0.0.1:8080/health
 ```
 
 **macOS**
 
 ```bash
-utm-cli create llama-mac --base macos-27-arm64-r1 --app llama.cpp/b13526-r1 --env MODEL_PATH=/Users/vmuser/models/model.gguf
-utm-cli start llama-mac --no-app
-utm-cli ssh llama-mac 'mkdir -p models'
-utm-cli put llama-mac ~/Downloads/model.gguf models/model.gguf
+utm-cli create llama-mac --base macos-27-arm64-r1 --app llama.cpp/b13526-r2
 utm-cli start llama-mac
-utm-cli status llama-mac --service-url http://127.0.0.1:8080/health
 ```
 
-`start --no-app` boots the VM without the application, so you can put the model in first. The next `start` hands the recipe and its settings to the guest: Docker Compose runs it in a Linux guest, mise in macOS. The Linux applications are the same for Ubuntu and Debian: name either base with the same `--app`. The service answers once the model is loaded; until then `status` shows the service check as failed with HTTP 503.
-
-The API listens inside the VM only and has no authentication. The `r1` revisions above declare no interfaces, so nothing is forwarded for them: ask them in the VM with `utm-cli ssh`, or forward the port with your own `ssh -L`. The rest of this section is for a recipe that declares its interfaces, such as the `r2` revisions below (`--app llama.cpp/b13499-r2`). For those, `start` forwards every declared interface to this Mac's loopback address and prints the addresses; `status` shows them again, and a second `start` reopens a forward that ended:
+`start` hands the recipe and its settings to the guest: Docker Compose runs it in a Linux guest, mise in macOS. The Linux applications are the same for Ubuntu and Debian: name either base with the same `--app`. Name the bundle of a base you built instead of its id where no download exists (section 3). `start` then forwards every interface the recipe declares to this Mac's loopback address and prints the addresses; `status` shows them again, and a second `start` reopens a forward that ended:
 
 ```
-  API        http://127.0.0.1:8080/v1  reachable: not verified: HTTP 404 at /v1 is no working answer, ...
+  API        http://127.0.0.1:8080/v1  verified: answers (HTTP 200 at the recipe's check /v1/models)
   WEB_UI     http://127.0.0.1:8080/  verified: answers (HTTP 200 at /)
 ```
 
-Reaching an interface and seeing it work are reported apart. `verified` means a request succeeded that succeeds only on a working interface: a 2xx answer at the declared address, or the switch of protocols for a WebSocket. `reachable` means the address answered and nothing shows that it works: the base address of an API answers 404 to a plain request whether or not a model is loaded. `failing` is a server error or a check that did not pass, and `not reachable` is no answer at all. `start` ends with an error for an interface that is failing or not reachable.
-
-utm-cli knows no application, so the request that proves an interface is yours to name, and the application's guide gives it: `--check <interface>=<path>` adds the path to the interface's address and expects a 2xx answer.
+The API listens inside the VM only and has no authentication; the addresses above exist on this Mac's loopback only. Ask the model something:
 
 ```bash
-utm-cli start llama --check API=/models
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}],"max_tokens":800}'
 ```
 
-The check is kept for `restart`, `status` and `replace` until `start --no-checks`. A model that answers a real request is still the only proof of inference; the next command makes one.
+The answer is JSON with the text in `choices[0].message.content`. The default model reasons before it answers and the reasoning counts against `max_tokens`, so a small limit returns an empty answer; 800 was enough here. `http://127.0.0.1:8080/` is a chat page in the browser.
+
+Reaching an interface and seeing it work are reported apart. `verified` means a request succeeded that succeeds only on a working interface: a 2xx answer at the declared address or at the recipe's check, or the switch of protocols for a WebSocket. `reachable` means the address answered and nothing shows that it works: the base address of an API answers 404 to a plain request whether or not a model is loaded. `failing` is a server error or a recipe's check that did not pass, and `not reachable` is no answer at all. `start` ends with an error for an interface that is failing or not reachable.
+
+utm-cli knows no application, so the request that proves an interface comes from its recipe. Beside `UTM_VAR_API=http://{LLAMA_PORT}/v1` the recipe declares `UTM_CHECK_API=/models`: `start`, `status`, `restart` and `replace` then ask `/v1/models` with a plain GET and call the interface verified on a 2xx answer. The address you are given stays `/v1`. Nothing is typed for this, and the command on a catalog page is a plain `utm-cli start`. An interface without a declared check is asked at its own address. A check is a path under the interface's own address: it cannot name another host or port, and it is no setting, so `--env` cannot change it. The check shows that the API answers; a model that answers a real request, as above, is the only proof of inference, and utm-cli never runs one as a check.
+
+If the port is in use on the Mac, another one is taken and printed. `utm-cli start llama --port 8080=18080` fixes the local port of a guest port, and `--auto-ports` lets them be chosen again; neither changes anything in the VM. One local port for two guest ports is refused. A port that another program on the Mac serves is never taken, whichever address that program listens on. A recipe declares its interfaces in `.env.example` as `UTM_VAR_<NAME>={PORT_VARIABLE}/path`, and may add one `UTM_CHECK_<NAME>=/path` for an HTTP or HTTPS interface.
+
+### Your own model
+
+The same revisions take a model file of yours instead of the download. Settings are fixed when a VM is created, so this is a VM of its own, with its own name. Put the file into the VM before the application starts: `start --no-app` boots the VM without it.
 
 ```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}]}'
+utm-cli create llama-own --base debian-13-arm64-r1 --app llama.cpp/b13499-r2 --env COMPOSE_PROFILES=file --env LLAMA_MODEL=/models/model.gguf
+utm-cli start llama-own --no-app
+utm-cli ssh llama-own 'sudo install -d -o vmuser -g vmuser /srv/models'
+utm-cli put llama-own ~/Downloads/model.gguf /srv/models/model.gguf
+utm-cli start llama-own
 ```
 
-If the port is in use on the Mac, another one is taken and printed. `utm-cli start llama --port 8080=18080` fixes the local port of a guest port, and `--auto-ports` lets them be chosen again; neither changes anything in the VM. One local port for two guest ports is refused. A port that another program on the Mac serves is never taken, whichever address that program listens on. A recipe declares its interfaces in `.env.example` as `UTM_VAR_<NAME>={PORT_VARIABLE}/path`.
-
-### A ready-to-use application
-
-The `r2` revisions need no model from you: with their defaults the application downloads a small public model in the VM on first start.
+In macOS the setting is `MODEL_PATH`:
 
 ```bash
-utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2
-utm-cli start llama
+utm-cli create llama-mac-own --base macos-27-arm64-r1 --app llama.cpp/b13526-r2 --env MODEL_PATH=/Users/vmuser/models/model.gguf
+utm-cli start llama-mac-own --no-app
+utm-cli ssh llama-mac-own 'mkdir -p models'
+utm-cli put llama-mac-own ~/Downloads/model.gguf models/model.gguf
+utm-cli start llama-mac-own
 ```
+
+The API answers once the model is loaded; until then `start` waits and `status` shows the state. Each application's guide in the catalog has its own settings and steps.
+
+### What is known about a combination
 
 `create` says what is known about the combination before it makes anything. It is called tested only when the catalog records a run of exactly these recipe files on a base made from the same inputs, with the same runtime (`docs/results/tested.toml` in the catalog). The record also says which GPU path the application ran on: on macOS, `metal-shim` or stock `metal`, which is what PyTorch uses. The names of a base and a recipe alone prove nothing, so a recipe you edited, a local folder or a base built from other inputs is announced as untested. A combination that cannot work, such as a macOS recipe on a Linux base, is refused. For a base that was downloaded the record must also name that archive's SHA-256 and its builder commit: a run on the inputs alone is a run on another build, and does not make the download tested.
 
@@ -198,10 +210,10 @@ The [catalog](https://romancone.github.io/utm-recipes/) has a page for every rev
 A recipe declares its settings with defaults (`utm-cli catalog list` names them). They are given when the VM is created, in this order: the recipe's `.env.example`, then `--env-file <file>`, then each `--env KEY=VALUE`. Every setting you do not name keeps its default.
 
 ```bash
-utm-cli create llama --base ubuntu-26.04-arm64-r1 --app llama.cpp/b13499-r2 --env CONTEXT_SIZE=8192 --env LLAMA_PORT=9090
+utm-cli create llama --base debian-13-arm64-r1 --app llama.cpp/b13499-r2 --env CONTEXT_SIZE=8192 --env LLAMA_PORT=9090
 ```
 
-- **What is accepted.** A setting the recipe declares. In a macOS guest also a variable of your own, because mise hands the whole environment file to the application. In a Linux guest a variable the Compose file does not read is refused, because Compose would not hand it on. `UTM_VAR_*` is the recipe's interface metadata and cannot be overridden.
+- **What is accepted.** A setting the recipe declares. In a macOS guest also a variable of your own, because mise hands the whole environment file to the application. In a Linux guest a variable the Compose file does not read is refused, because Compose would not hand it on. `UTM_VAR_*` and `UTM_CHECK_*` are the recipe's interface metadata and cannot be overridden.
 - **Secrets.** utm-cli takes, keeps and delivers no secret. The public default models need none. For a model that needs a credential, connect to the VM with `utm-cli ssh` and set the credential there with the application's own tools; the application's guide has the steps. `--secret NAME` only marks a variable as one you set in the VM: `create` and `status` show its name, and a value for it in `--env` or `--env-file` is refused before anything is made. A marked name gets no line at all in the application's environment file in the VM, not even the recipe's default, so an application that needs the variable does not start until you have set it there. A setting that holds the port of an interface cannot be marked. The owner of the Mac can read everything in a VM, and the VM or the application may keep a credential on its disk once you entered it. A credential is not carried to a replacement: set it again in the new VM.
 - **Autostart.** The guest starts the application at every boot. `--no-autostart` prepares it and leaves starting it to you, in the guest; `start` prints the command. It then stays off after every boot, a reboot from inside the guest included, until you start it again: in a Linux guest utm-cli puts a `compose.override.yaml` next to the recipe's file that sets every service's restart policy to `no`.
 
@@ -212,7 +224,7 @@ utm-cli replace llama --as llama2 --env CONTEXT_SIZE=16384
 utm-cli replace llama2 --as llama3 --unset CONTEXT_SIZE --app llama.cpp/b13499-r2
 ```
 
-`replace` makes the new VM, stops the old one, starts the new one and requires every interface to be verified, not merely reached. Only then is the old VM removed. So an interface whose address takes no plain request needs its check: `--check API=/models`, or the one the old VM was started with, which is carried over. If the new VM cannot be verified, it is stopped and removed and the old one runs again; if the new VM cannot be confirmed stopped, the old one stays stopped and the message says what to do, so the two never run side by side. Once the new VM is verified it is never rolled back: if removing the old VM then fails, the new one keeps running and the message says what is left of the old one. No other command gets at the new VM's name while the replacement runs. With autostart off nothing would run that could be verified, so `replace` refuses: make the new VM with `create --no-autostart`, check it yourself and remove the old one. A recipe with a `tcp://` interface cannot be verified and is not replaced this way. A VM that has a drive attached that is neither its base's nor its first-boot disk is not replaced either: handing attached data over to another VM is not supported, and nothing is changed. The settings the new recipe accepts are carried over; the ones it does not accept are named. A public key you gave with `--key` is the key of the new VM too. The new VM has a new disk: a model the application downloaded is downloaded again.
+`replace` makes the new VM, stops the old one, starts the new one and requires every interface to be verified, not merely reached. Only then is the old VM removed. So an interface whose address takes no plain request needs a check in the new recipe; nothing is carried over from the old VM. If the new VM cannot be verified, it is stopped and removed and the old one runs again; if the new VM cannot be confirmed stopped, the old one stays stopped and the message says what to do, so the two never run side by side. Once the new VM is verified it is never rolled back: if removing the old VM then fails, the new one keeps running and the message says what is left of the old one. No other command gets at the new VM's name while the replacement runs. With autostart off nothing would run that could be verified, so `replace` refuses: make the new VM with `create --no-autostart`, check it yourself and remove the old one. A recipe with a `tcp://` interface cannot be verified and is not replaced this way. A VM that has a drive attached that is neither its base's nor its first-boot disk is not replaced either: handing attached data over to another VM is not supported, and nothing is changed. The settings the new recipe accepts are carried over; the ones it does not accept are named. A public key you gave with `--key` is the key of the new VM too. The new VM has a new disk: a model the application downloaded is downloaded again.
 
 ### Your own application
 
@@ -228,7 +240,7 @@ services:
     ports:
       - 127.0.0.1:${WHOAMI_PORT:-8081}:8080
 EOF
-utm-cli create web --base ubuntu-26.04-arm64-r1 --app-dir ~/whoami --env WHOAMI_NAME=web
+utm-cli create web --base debian-13-arm64-r1 --app-dir ~/whoami --env WHOAMI_NAME=web
 utm-cli start web
 utm-cli status web --service-url http://127.0.0.1:8081/
 ```
@@ -291,7 +303,7 @@ The result names two different things: what the guest offers (Vulkan through Ven
 Every input can be a local path, and then nothing is fetched:
 
 ```bash
-utm-cli create lab2 --base ~/utm-data/images/ubuntu-26.04-arm64/r1/ubuntu-26.04-arm64-r1.utm --app-dir ~/whoami
+utm-cli create lab2 --base ~/utm-data/images/debian-13-arm64/r1/debian-13-arm64-r1.utm --app-dir ~/whoami
 ```
 
 A Linux base on disk is one you built, with its build report (`<base>.build.json`) next to it, or one that `utm-cli base get <base>` unpacked from a verified published archive, with the record of that verification next to it. A macOS base has the manifest of its build next to it. `utm-cli base verify <bundle.utm>` reads every file of a base and compares it with that record.

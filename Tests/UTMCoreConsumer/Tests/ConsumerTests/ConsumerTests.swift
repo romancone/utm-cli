@@ -94,6 +94,30 @@ import UTMCore
         #expect(environment.value("ECHO_EXTRA") == "y" && environment.value("ECHO_TEXT") == "hello" && environment.value("ECHO_PORT") == "8080")
         #expect(environment.text.contains("# The text the service answers with."))
     }
+    @Test func aRecipesCheckReachesALibraryCallerWithItsInterfaces() throws {
+        // A recipe as a host service reads it: a folder with the guest's file and an example environment.
+        let folder = try Scratch.folder().appendingPathComponent("api"); defer { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "services:\n  a:\n    image: x@sha256:\(String(repeating: "0", count: 64))\n    ports: [\"127.0.0.1:${PORT:-8080}:80\"]\n".write(to: folder.appendingPathComponent("compose.yaml"), atomically: true, encoding: .utf8)
+        func load(_ env: String) throws -> ApplicationRecipe {
+            try env.write(to: folder.appendingPathComponent(".env.example"), atomically: true, encoding: .utf8)
+            return try ApplicationRecipe.load(folder: folder, os: .linux)
+        }
+        let app = try load("PORT=8080\nUTM_VAR_API=http://{PORT}/v1\nUTM_CHECK_API=/models\nUTM_VAR_UI={PORT}/\n")
+        // The check comes with the interface, with no argument of the caller's, and follows an override of the port.
+        let api = try #require(try app.interfaces(overrides: ["PORT": "8090"]).first)
+        #expect(api.check == "/models" && api.guestPort == 8090 && api.address(clientPort: 18090) == "http://127.0.0.1:18090/v1")
+        #expect(InterfaceProbe.checked(api.address(clientPort: 18090), api.check) == "http://127.0.0.1:18090/v1/models")
+        #expect(try app.interfaces(overrides: [:]).map(\.check) == ["/models", nil])
+        // Metadata never reaches the workload and is no input of a caller.
+        #expect(try !app.workloadEnvironment(overrides: [:]).text.contains("UTM_CHECK_"))
+        #expect(throws: UTMError.self) { _ = try LaunchInputs.prepare(application: app, overrides: [(key: "UTM_CHECK_API", value: "/health")]) }
+        // A check that names another address, or no interface of the recipe, is refused when the recipe is read for launch.
+        for bad in ["UTM_CHECK_API=http://127.0.0.1:9/models", "UTM_CHECK_API=//example.org/x", "UTM_CHECK_API=", "UTM_CHECK_OTHER=/x"] {
+            let broken = try load("PORT=8080\nUTM_VAR_API=http://{PORT}/v1\n\(bad)\n")
+            #expect(throws: UTMError.self, "\(bad)") { _ = try LaunchInputs.prepare(application: broken) }
+        }
+    }
     @Test func whatDoesNotGoTogetherIsRefusedBeforeAnythingIsMade() throws {
         let host = try Host()
         let catalog = try CatalogSnapshot(root: Scratch.fixtures.appendingPathComponent("catalog"))
