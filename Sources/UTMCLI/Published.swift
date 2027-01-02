@@ -6,7 +6,7 @@ import UTMCore
 struct Published {
     static let repository = "romancone/utm-recipes"
     /// The catalog this version was tested with. `--catalog-commit` names another, `--catalog` a local folder.
-    static let catalogCommit = "e152b8d80e926102629e1377356b522a67d19bfd"
+    static let catalogCommit = "10bd33af53f997a958f5fc005e48aec5caa16007"
     let runner: CommandRunner
     let data: DataRoot
     let progress: (String) -> Void

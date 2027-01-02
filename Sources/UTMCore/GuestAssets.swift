@@ -3,7 +3,7 @@ import UTMBuildIdentity
 
 /// The identity of this build of the library: fixed when it was compiled, not read from a checkout at run time.
 public struct BuilderIdentity: Codable, Equatable {
-    public static let version = "0.6.0"
+    public static let version = "0.7.0"
     public let version: String
     public let commit: String?          // nil: built outside a Git checkout
     public let clean: Bool?             // nil: not known
