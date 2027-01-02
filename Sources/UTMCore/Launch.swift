@@ -58,7 +58,12 @@ public struct InterfaceDeclaration: Codable, Equatable {
     }
 
     /// The declarations of an environment file, in its order. Comments are never read.
-    public static func all(in defaults: EnvFile) throws -> [InterfaceDeclaration] {
+    ///
+    /// `stored` reads the recipe an existing instance was made from. Such a recipe was accepted by the version that
+    /// made the instance, which knew no checks and took a `UTM_CHECK_*` line as an ordinary default. A line there
+    /// that is no valid check of a declared interface is therefore left out, not refused: the instance keeps
+    /// starting, and its interface is asked at its own address. A recipe read for a new instance is held to the rule.
+    public static func all(in defaults: EnvFile, stored: Bool = false) throws -> [InterfaceDeclaration] {
         var out: [InterfaceDeclaration] = []
         for e in defaults.entries where e.key.hasPrefix(prefix) {
             guard !out.contains(where: { $0.name == String(e.key.dropFirst(prefix.count)) }) else { throw UTMError(.invalidInput, "\(e.key) is declared twice") }
@@ -67,14 +72,21 @@ public struct InterfaceDeclaration: Codable, Equatable {
         // The checks, wherever in the file they stand: each belongs to one declared HTTP or HTTPS interface.
         var seen: Set<String> = []
         for e in defaults.entries where e.key.hasPrefix(checkPrefix) {
-            let name = String(e.key.dropFirst(checkPrefix.count))
-            guard seen.insert(name).inserted else { throw UTMError(.invalidInput, "\(e.key) is declared twice") }
-            guard let at = out.firstIndex(where: { $0.name == name }) else {
-                throw UTMError(.invalidInput, "\(e.key) is a check of the interface \(name), which the file does not declare with \(prefix)\(name)")
-            }
-            guard out[at].scheme == "http" || out[at].scheme == "https" else { throw UTMError(.invalidInput, "\(e.key): a check is an HTTP request; the interface \(name) is \(out[at].scheme)") }
-            try validate(check: e.value, key: e.key)
-            out[at].check = e.value
+            do {
+                let name = String(e.key.dropFirst(checkPrefix.count))
+                guard seen.insert(name).inserted else { throw UTMError(.invalidInput, "\(e.key) is declared twice") }
+                guard let at = out.firstIndex(where: { $0.name == name }) else {
+                    throw UTMError(.invalidInput, "\(e.key) is a check of the interface \(name), which the file does not declare with \(prefix)\(name)")
+                }
+                guard out[at].scheme == "http" || out[at].scheme == "https" else { throw UTMError(.invalidInput, "\(e.key): a check is an HTTP request; the interface \(name) is \(out[at].scheme)") }
+                // The check is added to the interface's path as it is written. After a query or a fragment it would
+                // be part of that and not a path: the request would never reach the check.
+                guard !out[at].path.contains("?"), !out[at].path.contains("#") else {
+                    throw UTMError(.invalidInput, "\(e.key): the address of the interface \(name) ends in a query or a fragment, and a check cannot be added to that; declare the interface with a plain path")
+                }
+                try validate(check: e.value, key: e.key)
+                out[at].check = e.value
+            } catch { if !stored { throw error } }
         }
         return out
     }
@@ -91,13 +103,13 @@ public struct Interface: Codable, Equatable {
 
 public extension ApplicationRecipe {
     /// The interfaces the recipe declares, or none.
-    func interfaceDeclarations() throws -> [InterfaceDeclaration] { try defaultsFile.map(InterfaceDeclaration.all(in:)) ?? [] }
+    func interfaceDeclarations(stored: Bool = false) throws -> [InterfaceDeclaration] { try defaultsFile.map { try InterfaceDeclaration.all(in: $0, stored: stored) } ?? [] }
 
     /// The declared interfaces with their guest ports under these overrides. A declaration whose port variable
     /// has no value, or a value that is not a port, is an error: an address is never guessed.
-    func interfaces(overrides: [String: String]) throws -> [Interface] {
+    func interfaces(overrides: [String: String], stored: Bool = false) throws -> [Interface] {
         let effective = try environment(overrides: overrides)
-        return try interfaceDeclarations().map { d in
+        return try interfaceDeclarations(stored: stored).map { d in
             guard let raw = effective.value(d.portVariable) else {
                 throw UTMError(.invalidInput, "\(id): the interface \(d.name) refers to {\(d.portVariable)}, which .env.example does not set")
             }
@@ -199,7 +211,10 @@ public extension LaunchPlan {
     var publicSettings: [String: String] { settings.filter { !(secrets ?? []).contains($0.key) && !InterfaceDeclaration.isMetadata($0.key) } }
     /// The same overrides as command arguments, in a stable order.
     var publicArguments: [String] { publicSettings.sorted { $0.key < $1.key }.flatMap { ["--env", "\($0.key)=\($0.value)"] } }
-    func interfaces() throws -> [Interface] { try application?.interfaces(overrides: publicSettings) ?? [] }
+    /// The interfaces of the plan's own recipe, as an instance made from it has them. A plan is made only from a
+    /// recipe that was read by the rule (`Planner.plan`, `LaunchInputs.prepare`); one kept with an earlier instance
+    /// is read as that instance's.
+    func interfaces() throws -> [Interface] { try application?.interfaces(overrides: publicSettings, stored: true) ?? [] }
 }
 
 /// Whether an application can run on a base, decided before anything is created, and what is known about the

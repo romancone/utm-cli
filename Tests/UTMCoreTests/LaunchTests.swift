@@ -580,9 +580,17 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         for bad in ["UTM_CHECK_OTHER=/x", "UTM_CHECK_EVENTS=/x", "UTM_CHECK_RAW=/x", "UTM_CHECK_API=", "UTM_CHECK_API=models", "UTM_CHECK_API=http://127.0.0.1:9/models", "UTM_CHECK_API=https://example.org/",
                     "UTM_CHECK_API=//example.org/models", "UTM_CHECK_API=/a b", "UTM_CHECK_API=/@example.org", "UTM_CHECK_API=/../admin", "UTM_CHECK_API=/a/../../b", "UTM_CHECK_API=/x#y", "UTM_CHECK_API=/a\\b",
                     "UTM_CHECK_API=/models\nUTM_CHECK_API=/health", "UTM_CHECK_=/x"] {
+            // The recipe of an instance that exists already is not refused for such a line: the line is left out.
+            #expect(try recipe(.macos, env: base + bad + "\n", in: dir).app.interfaces(overrides: [:], stored: true).map(\.check).contains("/health") == false, "\(bad)")
             let app = try recipe(.macos, env: base + bad + "\n", in: dir).app
             #expect(Shared.kind { _ = try app.interfaces(overrides: [:]) } == .invalidInput, "\(bad)")
             #expect(Shared.kind { _ = try LaunchInputs.prepare(application: app) } == .invalidInput, "\(bad)")
+        }
+        // An interface whose address ends in a query or a fragment takes no check: the path would not be asked.
+        for address in ["{PORT}/v1?x=1", "{PORT}/v1#top"] {
+            let app = try recipe(.macos, env: "PORT=8080\nUTM_VAR_API=\(address)\nUTM_CHECK_API=/models\n", in: dir).app
+            #expect(Shared.kind { _ = try app.interfaces(overrides: [:]) } == .invalidInput, "\(address)")
+            #expect(try app.interfaces(overrides: [:], stored: true).map(\.check) == [nil], "\(address)")
         }
         // A comment declares nothing.
         #expect(try recipe(.macos, env: base + "# UTM_CHECK_API=/models\n", in: dir).app.interfaces(overrides: [:]).allSatisfy { $0.check == nil })
@@ -641,6 +649,12 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         w.asked = []
         w.statuses = ["/v1": "404", "/v1/models": "200", "/": "200"]
         #expect(try w.s.m.load("demo").name == "demo")
+        // The recipe kept with the instance may itself hold such a name as a default of that time, for no interface at all.
+        var application = try #require(plan["application"] as? [String: Any])
+        application["defaults"] = (application["defaults"] as? String ?? "") + "UTM_CHECK_OTHER=custom\n"
+        plan["application"] = application
+        record["plan"] = plan
+        try JSONSerialization.data(withJSONObject: record).write(to: file)
         // The kept names are no settings any more: the plan still gives its interfaces and its environment, without them.
         let kept = try #require(try w.s.m.load("demo").plan)
         #expect(kept.publicSettings.isEmpty && kept.publicArguments.isEmpty)
