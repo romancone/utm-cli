@@ -177,24 +177,24 @@ If the port is in use on the Mac, another one is taken and printed. `utm-cli sta
 
 ### Your own model
 
-The same revisions take a model file of yours instead of the download. Put the file into the VM before the application starts: `start --no-app` boots the VM without it.
+The same revisions take a model file of yours instead of the download. Settings are fixed when a VM is created, so this is a VM of its own, with its own name. Put the file into the VM before the application starts: `start --no-app` boots the VM without it.
 
 ```bash
-utm-cli create llama --base debian-13-arm64-r1 --app llama.cpp/b13499-r2 --env COMPOSE_PROFILES=file --env LLAMA_MODEL=/models/model.gguf
-utm-cli start llama --no-app
-utm-cli ssh llama 'sudo install -d -o vmuser -g vmuser /srv/models'
-utm-cli put llama ~/Downloads/model.gguf /srv/models/model.gguf
-utm-cli start llama
+utm-cli create llama-own --base debian-13-arm64-r1 --app llama.cpp/b13499-r2 --env COMPOSE_PROFILES=file --env LLAMA_MODEL=/models/model.gguf
+utm-cli start llama-own --no-app
+utm-cli ssh llama-own 'sudo install -d -o vmuser -g vmuser /srv/models'
+utm-cli put llama-own ~/Downloads/model.gguf /srv/models/model.gguf
+utm-cli start llama-own
 ```
 
 In macOS the setting is `MODEL_PATH`:
 
 ```bash
-utm-cli create llama-mac --base macos-27-arm64-r1 --app llama.cpp/b13526-r2 --env MODEL_PATH=/Users/vmuser/models/model.gguf
-utm-cli start llama-mac --no-app
-utm-cli ssh llama-mac 'mkdir -p models'
-utm-cli put llama-mac ~/Downloads/model.gguf models/model.gguf
-utm-cli start llama-mac
+utm-cli create llama-mac-own --base macos-27-arm64-r1 --app llama.cpp/b13526-r2 --env MODEL_PATH=/Users/vmuser/models/model.gguf
+utm-cli start llama-mac-own --no-app
+utm-cli ssh llama-mac-own 'mkdir -p models'
+utm-cli put llama-mac-own ~/Downloads/model.gguf models/model.gguf
+utm-cli start llama-mac-own
 ```
 
 The API answers once the model is loaded; until then `start` waits and `status` shows the state. Each application's guide in the catalog has its own settings and steps.

@@ -742,7 +742,7 @@ public final class CopyManager {
             let address = i.address(clientPort: f.clientPort)
             guard listening else { return made(address, f.clientPort, .unreachable, "the forward is open, but nothing listens on the guest port \(i.guestPort) yet") }
             func status(_ url: String, _ extra: [String] = []) -> Int {
-                Int(runner.run("/usr/bin/curl", ["-sS", "-k", "--compressed", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}"] + extra + [url], timeout: 15).out) ?? 0
+                Int(runner.run("/usr/bin/curl", ["-sS", "-k", "--globoff", "--compressed", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}"] + extra + [url], timeout: 15).out) ?? 0
             }
             switch i.scheme {
             case "tcp":

@@ -194,7 +194,9 @@ public struct LaunchInputs: Equatable {
 public extension LaunchPlan {
     /// The overrides in effect. A plan holds no value for a marked name; one read from a record of an earlier
     /// version that did is left out here, so it is neither shown nor handed to a guest nor carried further.
-    var publicSettings: [String: String] { settings.filter { !(secrets ?? []).contains($0.key) } }
+    /// The same holds for a name that became metadata after the instance was made: an earlier version took
+    /// `UTM_CHECK_*` as a variable of the user's own. It is no setting now and never becomes a check.
+    var publicSettings: [String: String] { settings.filter { !(secrets ?? []).contains($0.key) && !InterfaceDeclaration.isMetadata($0.key) } }
     /// The same overrides as command arguments, in a stable order.
     var publicArguments: [String] { publicSettings.sorted { $0.key < $1.key }.flatMap { ["--env", "\($0.key)=\($0.value)"] } }
     func interfaces() throws -> [Interface] { try application?.interfaces(overrides: publicSettings) ?? [] }

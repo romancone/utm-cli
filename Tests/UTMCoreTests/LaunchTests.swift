@@ -612,6 +612,8 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         // The client's address is the interface's own; one separator joins it to the check, whatever it ends with.
         #expect(c[0].address == "http://127.0.0.1:28080/v1" && c[1].address == "http://127.0.0.1:28080/")
         #expect(w.asked.contains { $0.last?.hasSuffix("/v1/models") == true } && w.asked.contains { $0.last?.hasSuffix(":28080/props") == true } && !w.asked.contains { $0.last?.contains("//props") == true })
+        // One literal address per check: curl expands no brackets or braces of a path.
+        #expect(w.asked.allSatisfy { $0.contains("--globoff") })
         // No request other than a plain GET of the check: no method, header or body of the recipe's.
         #expect(!w.asked.contains { $0.contains("-X") || $0.contains("-H") || $0.contains("-d") })
         // A later look and a restart ask the same, with nothing given by the caller.
@@ -630,11 +632,20 @@ func recipe(_ os: Platform, env: String, in dir: URL, name: String = "demo-app")
         let file = w.s.m.directory("demo").appendingPathComponent("copy.json")
         var record = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         record["checks"] = ["API": "/models", "GONE": "/x"]
+        // The same earlier version took UTM_CHECK_* as a variable of the user's own and kept it with the plan's settings.
+        var plan = try #require(record["plan"] as? [String: Any])
+        plan["settings"] = ["UTM_CHECK_API": "/models", "UTM_CHECK_OTHER": "http://example.org/"]
+        record["plan"] = plan
         try JSONSerialization.data(withJSONObject: record).write(to: file)
         // It loads, and its recipe declares no check: the interface's own address is asked, not the kept path.
         w.asked = []
         w.statuses = ["/v1": "404", "/v1/models": "200", "/": "200"]
         #expect(try w.s.m.load("demo").name == "demo")
+        // The kept names are no settings any more: the plan still gives its interfaces and its environment, without them.
+        let kept = try #require(try w.s.m.load("demo").plan)
+        #expect(kept.publicSettings.isEmpty && kept.publicArguments.isEmpty)
+        #expect(try kept.interfaces().allSatisfy { $0.check == nil })
+        #expect(try kept.application?.workloadEnvironment(overrides: kept.publicSettings).text.contains("UTM_CHECK_") == false)
         #expect(try w.s.m.connections("demo").map(\.state) == [.reachable, .verified, .reachable])
         #expect(!w.asked.contains { $0.last?.hasSuffix("/v1/models") == true })
         let c = try #require(try w.s.m.restart("demo", waitSeconds: 5).start.connections)
